@@ -175,6 +175,37 @@
 </figure>
 </div>
 
+<h2 id="infiniband-vs-roce">Native InfiniBand (56G FDR) vs. RoCE v1 (56 GbE)</h2>
+<p>Measured back-to-back on the exact same dual-port Mellanox ConnectX-3 HCA (<code>mlx4_0</code> port 1 native <strong>56 Gbps FDR InfiniBand</strong> via IPoIB vs. port 2 <strong>56 GbE RoCE v1</strong>) against Valkey 9.2.0. Native InfiniBand shaves another <strong>~0.55–0.70 µs</strong> off small-command wire latency, pushing Java 25 <code>PING</code> down to <strong>7.18 µs p50</strong> (<code>3.63 µs</code> min, <strong>129k ops/s</strong>) and C11 pipelined <code>PING</code> to <strong>1.86M ops/s</strong>:</p>
+<div class="charts">
+<figure class="chart" id="b-ib-vs-roce-lat">
+<figcaption><h3>PING p50 latency: InfiniBand vs. RoCE v1 (pipe=1)</h3><p>microseconds; shorter is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Fabric &amp; Client</th><th scope="col">p50 latency</th></tr></thead>
+<tbody>
+<tr class="us" data-len="0.8457"><th scope="row">Java 25 — InfiniBand 56G FDR</th><td>7.18 µs (129,040 ops/s)</td></tr>
+<tr class="tcp" data-len="0.9105"><th scope="row">Java 25 — RoCE v1 56 GbE</th><td>7.73 µs (121,636 ops/s)</td></tr>
+<tr class="us" data-len="0.9317"><th scope="row">C11 — InfiniBand 56G FDR</th><td>7.91 µs (124,281 ops/s)</td></tr>
+<tr class="tcp" data-len="1.0000"><th scope="row">C11 — RoCE v1 56 GbE</th><td>8.49 µs (117,272 ops/s)</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="b-ib-vs-roce-ops">
+<figcaption><h3>Pipelined C11 PING throughput: InfiniBand vs. RoCE v1</h3><p>operations/sec (single connection); longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Fabric &amp; Pipeline</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">InfiniBand 56G FDR (pipe=64)</th><td>1,860,195 ops/s (32.53 µs)</td></tr>
+<tr class="tcp" data-len="0.9902"><th scope="row">RoCE v1 56 GbE (pipe=64)</th><td>1,841,965 ops/s (33.03 µs)</td></tr>
+<tr class="us" data-len="0.6418"><th scope="row">InfiniBand 56G FDR (pipe=16)</th><td>1,193,787 ops/s (12.59 µs)</td></tr>
+<tr class="tcp" data-len="0.6072"><th scope="row">RoCE v1 56 GbE (pipe=16)</th><td>1,129,524 ops/s (13.28 µs)</td></tr>
+</tbody></table></div>
+</figure>
+</div>
+<p class="chart-notes">On heavier server-CPU-bound commands (<code>GET 64B</code>, <code>SET 64B</code>, <code>GET 1 KiB</code>), Valkey 9.2.0 execution time dominates the ~0.55 µs link-layer delta, so InfiniBand (<code>9.64 µs</code> GET 1 KiB / <code>1.10M ops/s</code> GET p=64) and RoCE v1 (<code>9.79 µs</code> / <code>1.13M ops/s</code>) perform within ~1–3% of each other.</p>
+
 <h2 id="reproduce">Reproduce these benchmarks</h2>
 <p>Start Valkey 9.2.0 with <code>valkey-rdma.so</code> on Server A:</p>
 <pre><code class="language-sh">valkey-server --loadmodule /path/to/valkey-rdma.so \

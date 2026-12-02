@@ -77,6 +77,10 @@ Lettuce benchmarked with **`io.lettuce:lettuce-core:7.9.0.RELEASE`** + **`netty-
 
 </details>
 
+### Native InfiniBand (56G FDR) vs. RoCE v1 (56 GbE)
+
+Measured back-to-back on the same dual-port ConnectX-3 HCA (`mlx4_0` port 1 native 56G FDR InfiniBand vs. port 2 56 GbE RoCE v1) against Valkey 9.2.0: native InfiniBand shaves **~0.55–0.70 µs** off small-command latency (**7.18 µs p50 / 3.63 µs min / 129,040 ops/s** Java 25 `PING p=1`; **7.91 µs p50 / 124,281 ops/s** C11 `PING p=1`; **1,860,195 ops/s** C11 `PING p=64`), while heavier commands (`GET`/`SET`) perform within ~1–3% across both fabrics.
+
 ---
 
 ## Quick Examples
