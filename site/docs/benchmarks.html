@@ -118,33 +118,61 @@
 
 <h2 id="iouring-vs-epoll">TCP engine: <code>io_uring</code> vs <code>epoll</code></h2>
 <p>Collapsing synchronous TCP round-trips from 5 syscalls down to <strong>1 <code>io_uring_enter()</code> syscall</strong> (linked <code>SEND</code> + <code>RECV</code> + fixed fd + <code>IORING_ENTER_EXT_ARG</code> timeout) yielded an <strong>18.8%</strong> throughput jump on C TCP <code>pipe=1</code> and cut Java TCP p99 from <code>42.40 µs</code> down to <code>36.81 µs</code>:</p>
-<div class="table-wrap">
-<table>
-<thead>
-<tr><th>C TCP Workload</th><th class="num">Original 5-syscall epoll</th><th class="num">Optimized 3-syscall epoll</th><th class="num">1-syscall <code>io_uring</code></th></tr>
-</thead>
+<div class="charts">
+<figure class="chart" id="b-tcp-p1">
+<figcaption><h3>C TCP PING throughput (pipe=1)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Backend</th><th scope="col">ops/sec</th></tr></thead>
 <tbody>
-<tr><td>PING (pipe=1)</td><td class="num">35,018 ops/s (27.45 µs)</td><td class="num">39,524 ops/s (25.04 µs)</td><td class="num"><strong>41,600 ops/s (23.58 µs)</strong></td></tr>
-<tr><td>PING (pipe=16)</td><td class="num">449,785 ops/s (33.66 µs)</td><td class="num">488,069 ops/s (31.66 µs)</td><td class="num"><strong>476,361 ops/s (32.41 µs)</strong></td></tr>
-<tr><td>PING (pipe=64)</td><td class="num">1,077,121 ops/s (54.81 µs)</td><td class="num">1,153,420 ops/s (49.81 µs)</td><td class="num"><strong>1,224,387 ops/s (48.34 µs)</strong></td></tr>
-</tbody>
-</table>
+<tr class="tcp" data-len="1.0000"><th scope="row">1-syscall io_uring</th><td>41,600 ops/s (23.58 µs)</td></tr>
+<tr data-len="0.9501"><th scope="row">3-syscall epoll</th><td>39,524 ops/s (25.04 µs)</td></tr>
+<tr data-len="0.8418"><th scope="row">5-syscall epoll (orig)</th><td>35,018 ops/s (27.45 µs)</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="b-tcp-p64">
+<figcaption><h3>C TCP pipelined PING throughput (pipe=64)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Backend</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="tcp" data-len="1.0000"><th scope="row">1-syscall io_uring</th><td>1,224,387 ops/s (48.34 µs)</td></tr>
+<tr data-len="0.9420"><th scope="row">3-syscall epoll</th><td>1,153,420 ops/s (49.81 µs)</td></tr>
+<tr data-len="0.8797"><th scope="row">5-syscall epoll (orig)</th><td>1,077,121 ops/s (54.81 µs)</td></tr>
+</tbody></table></div>
+</figure>
 </div>
 
 <h2 id="cross-language">C, Java, Rust &amp; Python comparison</h2>
 <p>Because every binding shares the same C11 engine, Rust, Python, Java, and C all achieve single-digit microsecond RDMA latencies (~8–10 µs p50) and 3× higher single-connection throughput over RDMA than over TCP:</p>
-<div class="table-wrap">
-<table>
-<thead>
-<tr><th>Client</th><th class="num">RDMA PING p=1</th><th class="num">RDMA GET 64B p=1</th><th class="num">RDMA Pipelined</th><th class="num">TCP PING p=1</th></tr>
-</thead>
+<div class="charts">
+<figure class="chart" id="b-xlang-lat">
+<figcaption><h3>RDMA PING p50 latency across languages (pipe=1)</h3><p>microseconds; shorter is better (vs 38.22 µs Lettuce TCP)</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">p50 latency</th></tr></thead>
 <tbody>
-<tr><td><strong>C</strong> (<code>zettuce-c</code>)</td><td class="num">107,580 ops/s (8.54 µs)</td><td class="num">—</td><td class="num">1,674,872 ops/s (p=64)</td><td class="num">41,600 ops/s (23.58 µs)</td></tr>
-<tr><td><strong>Java 25</strong> (<code>zettuce-java</code>)</td><td class="num">121,371 ops/s (7.98 µs)</td><td class="num">111,023 ops/s (9.22 µs)</td><td class="num">1,171,494 ops/s (GET p=64)</td><td class="num">41,665 ops/s (23.55 µs)</td></tr>
-<tr><td><strong>Rust</strong> (<code>zettuce-rs</code>)</td><td class="num">96,077 ops/s (10.00 µs)</td><td class="num">87,699 ops/s (10.74 µs)</td><td class="num">780,881 ops/s (p=16)</td><td class="num">32,154 ops/s (30.19 µs)</td></tr>
-<tr><td><strong>Python</strong> (<code>py-zettuce</code>)</td><td class="num">97,338 ops/s (9.33 µs)</td><td class="num">88,930 ops/s (10.73 µs)</td><td class="num">860,728 ops/s (p=16)</td><td class="num">31,417 ops/s (30.81 µs)</td></tr>
-</tbody>
-</table>
+<tr class="us" data-len="0.2088"><th scope="row">Java 25 FFM (zettuce-java)</th><td>7.98 µs (121k ops/s)</td></tr>
+<tr class="us" data-len="0.2234"><th scope="row">C11 (zettuce-c)</th><td>8.54 µs (108k ops/s)</td></tr>
+<tr class="us" data-len="0.2441"><th scope="row">Python C-Ext (py-zettuce)</th><td>9.33 µs (97k ops/s)</td></tr>
+<tr class="us" data-len="0.2616"><th scope="row">Rust FFI (zettuce-rs)</th><td>10.00 µs (96k ops/s)</td></tr>
+<tr data-len="1.0000"><th scope="row">Lettuce 7.9 (Epoll TCP)</th><td>38.22 µs (24k ops/s)</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="b-xlang-pipe">
+<figcaption><h3>RDMA pipelined throughput across languages</h3><p>operations/sec (single connection); longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">C11 (zettuce-c, p=64)</th><td>1,674,872 ops/s</td></tr>
+<tr class="us" data-len="0.6995"><th scope="row">Java 25 FFM (GET p=64)</th><td>1,171,494 ops/s</td></tr>
+<tr class="us" data-len="0.5139"><th scope="row">Python C-Ext (p=16)</th><td>860,728 ops/s</td></tr>
+<tr class="us" data-len="0.4662"><th scope="row">Rust FFI (p=16)</th><td>780,881 ops/s</td></tr>
+</tbody></table></div>
+</figure>
 </div>
 
 <h2 id="reproduce">Reproduce these benchmarks</h2>

@@ -41,6 +41,11 @@ Lettuce benchmarked with **`io.lettuce:lettuce-core:7.9.0.RELEASE`** + **`netty-
 
 ### Java 25 Head-to-Head: Zettuce RDMA vs Zettuce TCP (`io_uring`) vs Lettuce 7.9.0 (Epoll TCP)
 
+![Zettuce vs Lettuce 7.9.0 benchmark bar charts](site/assets/bench-java-vs-lettuce.svg)
+
+<details>
+<summary>Full Java 25 head-to-head table</summary>
+
 | Workload | Lettuce 7.9.0 (Netty Epoll TCP) | Zettuce Java TCP (`io_uring`) | Zettuce Java RDMA | Zettuce TCP vs Lettuce | Zettuce RDMA vs Lettuce |
 |---|---:|---:|---:|---:|---:|
 | **PING (`pipe=1`)** | 23,661 ops/s (38.22 µs p50 / 81.12 µs p99) | **41,665 ops/s** (23.55 µs p50 / 36.81 µs p99) | **121,371 ops/s** (7.98 µs p50 / 9.72 µs p99) | **1.76×** (2.20× lower p99) | **5.13×** (8.35× lower p99) |
@@ -54,7 +59,14 @@ Lettuce benchmarked with **`io.lettuce:lettuce-core:7.9.0.RELEASE`** + **`netty-
 
 *\*Measured on Zettuce's `epoll` TCP path before the `io_uring` upgrade (`io_uring` adds another ~8–9% on `pipe=1`).*
 
+</details>
+
 ### Cross-Language Performance (Valkey 9.2.0, Two Servers)
+
+![Cross-language Zettuce RDMA benchmark bar charts](site/assets/bench-cross-lang.svg)
+
+<details>
+<summary>Full cross-language numbers table</summary>
 
 | Client | RDMA `PING` p=1 | RDMA `GET 64B` p=1 | RDMA Pipelined | Zettuce TCP `PING` p=1 | Zettuce TCP Pipelined |
 |---|---:|---:|---:|---:|---:|
@@ -62,6 +74,8 @@ Lettuce benchmarked with **`io.lettuce:lettuce-core:7.9.0.RELEASE`** + **`netty-
 | **Java 25 (`zettuce-java`)** | **121,371 ops/s** (7.98 µs) | **111,023 ops/s** (9.22 µs) | **1,171,494 ops/s** (GET p=64) | **41,665 ops/s** (23.55 µs, `io_uring`) | **678,387 ops/s** (GET p=64) |
 | **Rust (`zettuce-rs`)** | **96,077 ops/s** (10.00 µs) | **87,699 ops/s** (10.74 µs) | **780,881 ops/s** (p=16) | **32,154 ops/s** (30.19 µs) | **389,556 ops/s** (p=16) |
 | **Python (`py-zettuce`)** | **97,338 ops/s** (9.33 µs) | **88,930 ops/s** (10.73 µs) | **860,728 ops/s** (p=16) | **31,417 ops/s** (30.81 µs) | **372,675 ops/s** (p=16) |
+
+</details>
 
 ---
 

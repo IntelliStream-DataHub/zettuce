@@ -422,7 +422,7 @@
                         io.unobserve(entries[j].target);
                     }
                 }
-            }, { threshold: 0.25 });
+            }, { threshold: 0.05 });
             for (i = 0; i < figs.length; i++) io.observe(figs[i]);
         }
         var lastW = window.innerWidth, timer = 0;
