@@ -59,7 +59,10 @@ def detect_rdma_ip() -> Optional[str]:
             if not ndevs.is_dir():
                 continue
             for gid in sorted(ndevs.iterdir()):
-                iface = gid.read_text().strip()
+                try:
+                    iface = gid.read_text().strip()
+                except OSError:
+                    continue
                 if not iface:
                     continue
                 try:

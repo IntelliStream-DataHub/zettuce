@@ -688,22 +688,7 @@ static int64_t wait_rx_bytes(valkey_rdma_engine_t *eng, uint32_t previous_avail,
     }
 
     if (UNLIKELY(valkey_rdma_conn_transport(c) == VALKEY_TRANSPORT_TCP)) {
-        int64_t avail = valkey_rdma_rx_poll(c);
-        if (avail < 0 || avail > (int64_t)previous_avail) {
-            return avail;
-        }
-        int32_t tmo = timeout_ms > 0 ? timeout_ms : eng->io_timeout_ms;
-        struct epoll_event ev;
-        int epfd = valkey_rdma_epoll_fd(c);
-        int n = epoll_wait(epfd, &ev, 1, tmo);
-        if (n < 0) {
-            return (errno == EINTR) ? (int64_t)previous_avail : VALKEY_RDMA_FFM_ERR;
-        }
-        if (n == 0) {
-            return VALKEY_RDMA_FFM_TIMEOUT;
-        }
-        avail = valkey_rdma_rx_poll(c);
-        return avail;
+        return valkey_rdma_tcp_rx_wait_more(c, previous_avail, timeout_ms > 0 ? timeout_ms : eng->io_timeout_ms);
     }
 
     /* Waiting for more bytes beyond previous_avail for an incomplete RDMA frame */
@@ -877,6 +862,13 @@ static void accumulate_conn_metrics(valkey_rdma_engine_t *eng) {
     }
 }
 
+static inline int64_t engine_tx_and_poll(valkey_rdma_engine_t *eng, uint32_t total) {
+    if (UNLIKELY(valkey_rdma_conn_transport(eng->conn) == VALKEY_TRANSPORT_TCP)) {
+        return valkey_rdma_tcp_send_and_recv(eng->conn, total, eng->io_timeout_ms);
+    }
+    return valkey_rdma_tx_commit_and_poll(eng->conn, total, FAST_SPIN_ITERS);
+}
+
 static int32_t exec_raw_no_sniff(valkey_rdma_engine_t *eng,
                                  int32_t argc,
                                  const void *const *argv,
@@ -888,7 +880,7 @@ static int32_t exec_raw_no_sniff(valkey_rdma_engine_t *eng,
     uint8_t *dst = try_reserve_tx(eng, total);
     if (LIKELY(dst != NULL)) {
         encode_resp_argv(dst, argc, argv, argv_lens);
-        int64_t rc = valkey_rdma_tx_commit_and_poll(eng->conn, total, FAST_SPIN_ITERS);
+        int64_t rc = engine_tx_and_poll(eng, total);
         if (UNLIKELY(rc < 0)) {
             eng_set_error(eng, "%s", valkey_rdma_last_error(eng->conn));
             return (int32_t)rc;
@@ -1224,7 +1216,7 @@ int32_t valkey_rdma_resp_fuzz_one(const uint8_t *buf, size_t len) {
 
 static inline int32_t commit_and_read(valkey_rdma_engine_t *eng, uint32_t tx_len, valkey_rdma_reply_t *out) {
     eng->m_commands_total++;
-    int64_t rc = valkey_rdma_tx_commit_and_poll(eng->conn, tx_len, FAST_SPIN_ITERS);
+    int64_t rc = engine_tx_and_poll(eng, tx_len);
     if (UNLIKELY(rc < 0)) {
         eng->m_commands_failed++;
         eng_set_error(eng, "%s", valkey_rdma_last_error(eng->conn));
@@ -1674,7 +1666,7 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
     if (eng->batch_tx_bytes > 0) {
         uint32_t bytes = eng->batch_tx_bytes;
         eng->batch_tx_bytes = 0;
-        int64_t rc = valkey_rdma_tx_commit_and_poll(eng->conn, bytes, FAST_SPIN_ITERS);
+        int64_t rc = engine_tx_and_poll(eng, bytes);
         if (UNLIKELY(rc < 0)) {
             eng->batch_count = 0;
             eng->m_commands_failed += count;

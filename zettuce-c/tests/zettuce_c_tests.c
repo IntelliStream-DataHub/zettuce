@@ -565,17 +565,31 @@ static void test_tcp_transport_session_replay_and_metrics(void) {
 
     /* 2. VALKEY_TRANSPORT_AUTO fallback: RDMA fails on closed port 1 -> falls back to TCP on `port` */
     valkey_rdma_engine_t *auto_eng = valkey_rdma_engine_connect_ex(
-        "127.0.0.1", 1, NULL, 16384, 500, 3000, 0, 0, VALKEY_TRANSPORT_AUTO, port, err, sizeof(err));
+        "127.0.0.1", 1, NULL, 16384, 500, 3000, 1, 0, VALKEY_TRANSPORT_AUTO, port, err, sizeof(err));
     CHECK(auto_eng != NULL, err);
     CHECK(valkey_rdma_engine_transport(auto_eng) == VALKEY_TRANSPORT_TCP, "AUTO fell back to TCP");
+    int uring_active = valkey_rdma_conn_uses_iouring(valkey_rdma_engine_conn(auto_eng));
     CHECK(valkey_rdma_cmd_ping(auto_eng) == 0, "AUTO fallback TCP PING");
+    CHECK(valkey_rdma_batch_ping_exec(auto_eng, 8) == 8, "AUTO fallback TCP batch_ping_exec(8)");
     valkey_rdma_engine_close(auto_eng);
+
+    /* 3. Explicit epoll fallback (ZETTUCE_TCP_NO_IOURING=1) */
+    setenv("ZETTUCE_TCP_NO_IOURING", "1", 1);
+    valkey_rdma_engine_t *ep_eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 16384, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    unsetenv("ZETTUCE_TCP_NO_IOURING");
+    CHECK(ep_eng != NULL, err);
+    CHECK(valkey_rdma_conn_uses_iouring(valkey_rdma_engine_conn(ep_eng)) == 0, "epoll fallback disables io_uring");
+    CHECK(valkey_rdma_cmd_ping(ep_eng) == 0, "epoll fallback TCP PING");
+    CHECK(valkey_rdma_batch_ping_exec(ep_eng, 8) == 8, "epoll fallback TCP batch_ping_exec(8)");
+    valkey_rdma_engine_close(ep_eng);
 
     ctx.stop = 1;
     pthread_join(th, NULL);
     close(lfd);
     pthread_mutex_destroy(&ctx.mu);
-    printf("  [PASS] test_tcp_transport_session_replay_and_metrics (TCP + AUTO fallback + AUTH/SELECT replay + MULTI + metrics)\n");
+    printf("  [PASS] test_tcp_transport_session_replay_and_metrics (TCP io_uring=%d + epoll fallback + AUTO + AUTH/SELECT replay + MULTI + metrics)\n",
+           uring_active);
 }
 
 int main(void) {

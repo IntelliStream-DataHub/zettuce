@@ -197,8 +197,30 @@ valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
 void valkey_rdma_close(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn);
+int32_t valkey_rdma_conn_uses_iouring(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_get_metrics(valkey_rdma_conn_t *conn, valkey_rdma_metrics_t *out);
 const char *valkey_rdma_last_error(valkey_rdma_conn_t *conn);
+
+/*
+ * valkey_rdma_tcp_send_and_recv
+ *      Fused TCP transmit + receive in a single io_uring_enter() syscall
+ *      (IOSQE_IO_LINK SEND + RECV + LINK_TIMEOUT) when Linux io_uring is
+ *      available, falling back cleanly to send() + epoll_wait() + recv().
+ *
+ * Returns unread RX bytes (> 0), 0 if none yet, or negative error/timeout/EOF.
+ */
+int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
+                                      uint32_t length,
+                                      int32_t timeout_ms);
+
+/*
+ * valkey_rdma_tcp_rx_wait_more
+ *      Wait until unread TCP RX bytes exceed `previous_avail` using io_uring
+ *      (single syscall) or epoll fallback.
+ */
+int64_t valkey_rdma_tcp_rx_wait_more(valkey_rdma_conn_t *conn,
+                                     uint32_t previous_avail,
+                                     int32_t timeout_ms);
 
 /*
  * -------------------------------------------------------------------------
