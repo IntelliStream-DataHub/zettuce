@@ -33,9 +33,10 @@ jobs:
           cp -r site/. "$out/"
           touch "$out/.nojekyll"
           v=$(printf %s "$GITHUB_SHA" | cut -c1-7)
+          fmt=$(git rev-parse --show-object-format)
           find "$out" -name '*.html' -exec sed -i -E "s#(assets/[A-Za-z0-9_.-]+\.(css|js))\"#\1?v=$v\"#g" {} +
           cd "$out"
-          git init -q -b gh-pages
+          git init -q --object-format="$fmt" -b gh-pages
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
