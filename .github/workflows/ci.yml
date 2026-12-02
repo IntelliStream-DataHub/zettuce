@@ -21,6 +21,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
+          git config --global --add safe.directory '*'
           FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
           git init -q --object-format="$FMT" .
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
@@ -28,7 +29,7 @@ jobs:
           git checkout -q --detach FETCH_HEAD
 
       - name: Set up JDK 25
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "25"
@@ -36,7 +37,8 @@ jobs:
       - name: Install system build & server packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc make python3-dev maven
+          sudo apt-get install -y --no-install-recommends \
+            gcc make libibverbs-dev librdmacm-dev python3-dev maven
           if apt-cache show valkey-server >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends valkey-server
           else
@@ -66,14 +68,15 @@ jobs:
       - name: Install AlmaLinux 10 toolchain & Valkey
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            git gcc make python3-devel java-25-openjdk-devel maven cargo rust \
-            libasan libubsan valkey
+            git gcc make rdma-core-devel python3-devel java-25-openjdk-devel \
+            maven cargo rust libasan libubsan valkey
 
       - name: Checkout repository (SHA-1 / SHA-256 compatible)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
+          git config --global --add safe.directory '*'
           FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
           git init -q --object-format="$FMT" .
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
@@ -102,7 +105,8 @@ jobs:
       - name: Install Fedora toolchain & Valkey
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            git gcc make python3-devel maven cargo rust libasan libubsan valkey
+            git gcc make rdma-core-devel python3-devel maven cargo rust \
+            libasan libubsan valkey
           dnf install -y --setopt=install_weak_deps=False java-25-openjdk-devel || \
             dnf install -y --setopt=install_weak_deps=False java-latest-openjdk-devel
 
@@ -111,6 +115,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
+          git config --global --add safe.directory '*'
           FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
           git init -q --object-format="$FMT" .
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
@@ -138,6 +143,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
+          git config --global --add safe.directory '*'
           FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
           git init -q --object-format="$FMT" .
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
