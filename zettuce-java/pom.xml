@@ -10,6 +10,7 @@
     <packaging>jar</packaging>
 
     <name>Zettuce Java (Zero-Copy Valkey-over-RDMA FFM Client)</name>
+    <url>https://intellistream-datahub.github.io/zettuce/</url>
     <description>
         Zero-dependency Java 22+ Foreign Function &amp; Memory (FFM) Valkey-over-RDMA client
         backed by zettuce-c (libvalkey_rdma_ffm.so). No Netty, no Lettuce, no Reactor required.
