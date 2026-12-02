@@ -1,10 +1,10 @@
 # Zettuce (Zero-Copy Lettuce)
 
-**Zettuce** is a high-performance, modern alternative to the Java **Lettuce** library for **Valkey** (and Redis-compatible servers).
+**Zettuce** is a high-performance, modern alternative to the Java **Lettuce** library for **Valkey** and **Redis**.
 
 It replaces Lettuce's heavy Netty/Reactor stack with a single, zero-dependency C11 networking engine (`zettuce-c`) accessed directly through **Java 22+ Panama FFM** — and exposes the exact same fast engine to **C**, **Rust**, and **Python**.
 
-It works both over **RDMA** (RoCE / InfiniBand) for single-digit microsecond latency **and** over **standard TCP** (powered by Linux `io_uring` with automatic `epoll` fallback), so you don't even need RDMA hardware to get a major speedup over Lettuce.
+It works over **RDMA** (RoCE / InfiniBand with Valkey) for single-digit microsecond latency **and** over **standard TCP** (powered by Linux `io_uring` with automatic `epoll` fallback) and **Unix domain sockets** (`AF_UNIX`) for both **Valkey and Redis** (since Redis has no RDMA support) — so even on plain TCP with Redis or Valkey, you get a major speedup over Lettuce.
 
 ---
 
@@ -17,7 +17,7 @@ It works both over **RDMA** (RoCE / InfiniBand) for single-digit microsecond lat
   - No Netty, no Project Reactor, no transitive dependency tree, and no event-loop thread-handoff latency or `ByteBuf` GC churn.
   - The entire Java client is a tiny (~90 KB) zero-dependency JAR using Java's built-in Foreign Function & Memory (FFM) API.
 - **RDMA, TCP, Unix sockets, and `AUTO` fallback in one client**
-  - Use `RDMA` on RDMA-capable clusters, `TCP` on standard networks/containers, `UNIX` (`AF_UNIX`, e.g., `/var/run/valkey/valkey.sock` or `unix:///...`) for co-located same-host Valkey instances, or `AUTO` to try RDMA first and seamlessly fall back to TCP.
+  - Use `RDMA` on RDMA-capable **Valkey** clusters (Redis has no RDMA support), `TCP` on standard networks/containers with **Valkey or Redis**, `UNIX` (`AF_UNIX`, e.g., `/var/run/valkey/valkey.sock`, `/var/run/redis/redis.sock`, or `unix:///...`) for co-located same-host instances, or `AUTO` to try RDMA first and seamlessly fall back to TCP.
   - On Linux containers where `io_uring` is restricted by seccomp, TCP and Unix sockets automatically fall back to `epoll`.
 - **One consistent engine for Java, C, Rust, and Python**
   - Share the exact same protocol parser, pipelined batching, Cluster routing, Sentinel discovery, Pub/Sub, and metrics across polyglot microservices (Python's C-extension releases the GIL on every round-trip and supports `asyncio`).

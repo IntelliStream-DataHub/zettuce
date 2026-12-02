@@ -62,14 +62,14 @@
 
 <h2 id="transports">Four transport modes</h2>
 <dl class="terms">
-<dt><code>RDMA</code> (default)</dt>
-<dd>Uses Valkey's native RDMA module (<code>valkey-rdma.so</code>) over RoCE or InfiniBand. Loads <code>libibverbs.so.1</code> and <code>librdmacm.so.1</code> dynamically at runtime via <code>dlopen</code>.</dd>
-<dt><code>TCP</code></dt>
-<dd>Works with any standard Valkey or Redis server—no RDMA NIC required. Automatically uses Linux <code>io_uring</code> on Linux 5.6+ and falls back silently to optimized <code>epoll</code> when blocked by container seccomp profiles or when <code>ZETTUCE_TCP_NO_IOURING=1</code> is set.</dd>
-<dt><code>UNIX</code> (Unix Domain Sockets)</dt>
-<dd>Connects to a local Valkey socket path (e.g., <code>/var/run/valkey/valkey.sock</code> or <code>unix:///tmp/valkey.sock</code>) over <code>AF_UNIX</code> using the same single-syscall <code>io_uring</code> / <code>epoll</code> engine—ideal for co-located sidecars and single-host deployments.</dd>
+<dt><code>RDMA</code> (default — Valkey)</dt>
+<dd>Uses Valkey's native RDMA module (<code>valkey-rdma.so</code>) over RoCE or InfiniBand. Loads <code>libibverbs.so.1</code> and <code>librdmacm.so.1</code> dynamically at runtime via <code>dlopen</code>. Requires Valkey (Redis does not support RDMA).</dd>
+<dt><code>TCP</code> (Valkey &amp; Redis)</dt>
+<dd>Works with any standard <strong>Valkey</strong> or <strong>Redis</strong> server—no RDMA NIC required. Automatically uses Linux <code>io_uring</code> on Linux 5.6+ and falls back silently to optimized <code>epoll</code> when blocked by container seccomp profiles or when <code>ZETTUCE_TCP_NO_IOURING=1</code> is set.</dd>
+<dt><code>UNIX</code> (Unix Domain Sockets — Valkey &amp; Redis)</dt>
+<dd>Connects to a local Valkey or Redis socket path (e.g., <code>/var/run/valkey/valkey.sock</code>, <code>/var/run/redis/redis.sock</code>, or <code>unix:///tmp/valkey.sock</code>) over <code>AF_UNIX</code> using the same single-syscall <code>io_uring</code> / <code>epoll</code> engine—ideal for co-located sidecars and single-host deployments.</dd>
 <dt><code>AUTO</code></dt>
-<dd>Attempts RDMA on the primary port first; if RDMA hardware or the RDMA listener is unavailable, transparently connects over TCP on <code>tcpFallbackPort</code> (or the same port). Ideal for running one codebase across CI, cloud VMs, and RDMA production racks.</dd>
+<dd>Attempts RDMA on the primary port first; if RDMA hardware, the RDMA listener, or RDMA support (such as on Redis) is unavailable, transparently connects over TCP on <code>tcpFallbackPort</code> (or the same port). Ideal for running one codebase across CI, cloud VMs, Redis, and RDMA Valkey racks.</dd>
 </dl>
 
 <div class="note">
