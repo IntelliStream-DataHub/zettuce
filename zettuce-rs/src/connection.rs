@@ -1,0 +1,1007 @@
+//! Core Valkey-over-RDMA client, single-owner connection, C-side batching, and thread-safe pool.
+
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr, CString};
+use std::ops::{Deref, DerefMut};
+use std::ptr;
+use std::sync::{Arc, Condvar, Mutex};
+
+use crate::error::{Error, Result};
+use crate::ffi;
+use crate::options::RdmaOptions;
+use crate::value::{decode_reply, Value};
+
+/// Scan result returned by [`Connection::scan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanResult {
+    pub cursor: String,
+    pub keys: Vec<String>,
+}
+
+/// Entry point configuring target host, port, and [`RdmaOptions`].
+#[derive(Debug, Clone)]
+pub struct Client {
+    host: String,
+    port: u16,
+    options: RdmaOptions,
+}
+
+impl Client {
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            options: RdmaOptions::defaults(),
+        }
+    }
+
+    pub fn with_options(host: impl Into<String>, port: u16, options: RdmaOptions) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            options,
+        }
+    }
+
+    /// Open a dedicated single-owner Valkey-over-RDMA connection.
+    pub fn connect(&self) -> Result<Connection> {
+        Connection::connect(&self.host, self.port, self.options.clone())
+    }
+
+    /// Create a thread-safe pool of `max_size` RDMA connections.
+    pub fn create_pool(&self, max_size: usize) -> Result<Pool> {
+        Pool::new(self.clone(), max_size)
+    }
+}
+
+/// Single-owner Valkey-over-RDMA connection backed directly by `valkey_rdma_engine_t`.
+///
+/// Every hot command (`ping`, `get`, `set`, `del`, `incr_by`, `hget`, `hset`, `execute`,
+/// `ping_burst`, and `Batch`) crosses into C once with zero intermediate RESP allocations.
+pub struct Connection {
+    host: String,
+    port: u16,
+    options: RdmaOptions,
+    eng: *mut ffi::valkey_rdma_engine_t,
+}
+
+// SAFETY: A `valkey_rdma_engine_t` has no thread-local affinity; transferring exclusive
+// ownership across threads is safe as long as concurrent access is excluded (which Rust's
+// `&mut self` borrow rules enforce).
+unsafe impl Send for Connection {}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self.eng.is_null() {
+            unsafe { ffi::valkey_rdma_engine_close(self.eng) };
+            self.eng = ptr::null_mut();
+        }
+    }
+}
+
+impl Connection {
+    pub fn connect(host: &str, port: u16, options: RdmaOptions) -> Result<Self> {
+        let eng = open_engine(host, port, &options)?;
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+            options,
+            eng,
+        })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_is_connected(self.eng) != 0 }
+    }
+
+    pub fn is_auto_reconnect(&self) -> bool {
+        self.options.auto_reconnect
+    }
+
+    pub fn set_auto_reconnect(&mut self, enabled: bool) {
+        self.options.auto_reconnect = enabled;
+    }
+
+    /// Close the current RDMA Queue Pair and establish a fresh connection to the same endpoint.
+    pub fn reconnect(&mut self) -> Result<()> {
+        if !self.eng.is_null() {
+            unsafe { ffi::valkey_rdma_engine_close(self.eng) };
+            self.eng = ptr::null_mut();
+        }
+        self.eng = open_engine(&self.host, self.port, &self.options)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_connected(&mut self) -> Result<()> {
+        if !self.is_connected() {
+            if self.options.auto_reconnect {
+                self.reconnect()?;
+            } else {
+                return Err(Error::Rdma("connection is disconnected".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn raw_engine(&mut self) -> *mut ffi::valkey_rdma_engine_t {
+        self.eng
+    }
+
+    fn last_error(&self) -> String {
+        if self.eng.is_null() {
+            return "connection is closed".into();
+        }
+        unsafe {
+            let p = ffi::valkey_rdma_engine_last_error(self.eng);
+            if p.is_null() {
+                "unknown RDMA error".into()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    /* =====================================================================
+     * Strings & Keys (Fast C Single-Call Paths)
+     * ===================================================================== */
+
+    pub fn ping(&mut self) -> Result<()> {
+        self.ensure_connected()?;
+        let mut rc = unsafe { ffi::valkey_rdma_cmd_ping(self.eng) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe { ffi::valkey_rdma_cmd_ping(self.eng) };
+        }
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("PING failed: {}", self.last_error())));
+        }
+        Ok(())
+    }
+
+    pub fn echo(&mut self, msg: &str) -> Result<String> {
+        self.execute(&["ECHO", msg])?.into_string()
+    }
+
+    pub fn get_bytes(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.ensure_connected()?;
+        let mut out_ptr: *const c_void = ptr::null();
+        let mut out_len: u32 = 0;
+        let mut rc = unsafe {
+            ffi::valkey_rdma_cmd_get(
+                self.eng,
+                key.as_ptr() as *const c_void,
+                key.len() as u32,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe {
+                ffi::valkey_rdma_cmd_get(
+                    self.eng,
+                    key.as_ptr() as *const c_void,
+                    key.len() as u32,
+                    &mut out_ptr,
+                    &mut out_len,
+                )
+            };
+        }
+        if rc < 0 {
+            return Err(Error::Rdma(format!("GET failed: {}", self.last_error())));
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let slice = if out_len == 0 || out_ptr.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize) }
+        };
+        Ok(Some(slice.to_vec()))
+    }
+
+    pub fn get(&mut self, key: &str) -> Result<Option<String>> {
+        match self.get_bytes(key.as_bytes())? {
+            None => Ok(None),
+            Some(bytes) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|e| Error::InvalidArg(format!("GET reply is not valid UTF-8: {e}"))),
+        }
+    }
+
+    pub fn set_bytes(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+        let ok = self.set_raw(key, val, 0, ffi::VK_SET_FLAG_NONE)?;
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::Rdma("SET returned nil".into()))
+        }
+    }
+
+    pub fn set(&mut self, key: &str, val: &str) -> Result<()> {
+        self.set_bytes(key.as_bytes(), val.as_bytes())
+    }
+
+    pub fn set_ex(&mut self, key: &str, seconds: i64, val: &str) -> Result<()> {
+        let ok = self.set_raw(key.as_bytes(), val.as_bytes(), seconds * 1000, ffi::VK_SET_FLAG_NONE)?;
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::Rdma("SETEX returned nil".into()))
+        }
+    }
+
+    pub fn set_px(&mut self, key: &str, millis: i64, val: &str) -> Result<()> {
+        let ok = self.set_raw(key.as_bytes(), val.as_bytes(), millis, ffi::VK_SET_FLAG_NONE)?;
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::Rdma("SETPX returned nil".into()))
+        }
+    }
+
+    pub fn set_nx(&mut self, key: &str, val: &str) -> Result<bool> {
+        self.set_raw(key.as_bytes(), val.as_bytes(), 0, ffi::VK_SET_FLAG_NX)
+    }
+
+    pub fn set_xx(&mut self, key: &str, val: &str) -> Result<bool> {
+        self.set_raw(key.as_bytes(), val.as_bytes(), 0, ffi::VK_SET_FLAG_XX)
+    }
+
+    fn set_raw(&mut self, key: &[u8], val: &[u8], px_ms: i64, flags: i32) -> Result<bool> {
+        self.ensure_connected()?;
+        let mut rc = unsafe {
+            ffi::valkey_rdma_cmd_set(
+                self.eng,
+                key.as_ptr() as *const c_void,
+                key.len() as u32,
+                val.as_ptr() as *const c_void,
+                val.len() as u32,
+                px_ms,
+                flags,
+            )
+        };
+        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe {
+                ffi::valkey_rdma_cmd_set(
+                    self.eng,
+                    key.as_ptr() as *const c_void,
+                    key.len() as u32,
+                    val.as_ptr() as *const c_void,
+                    val.len() as u32,
+                    px_ms,
+                    flags,
+                )
+            };
+        }
+        if rc < 0 {
+            return Err(Error::Rdma(format!("SET failed: {}", self.last_error())));
+        }
+        Ok(rc == 1)
+    }
+
+    pub fn del(&mut self, key: &str) -> Result<i64> {
+        self.ensure_connected()?;
+        let kb = key.as_bytes();
+        let mut rc =
+            unsafe { ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb.len() as u32) };
+        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe {
+                ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb.len() as u32)
+            };
+        }
+        if rc < 0 {
+            return Err(Error::Rdma(format!("DEL failed: {}", self.last_error())));
+        }
+        Ok(rc as i64)
+    }
+
+    pub fn incr(&mut self, key: &str) -> Result<i64> {
+        self.incr_by(key, 1)
+    }
+
+    pub fn decr(&mut self, key: &str) -> Result<i64> {
+        self.incr_by(key, -1)
+    }
+
+    pub fn incr_by(&mut self, key: &str, delta: i64) -> Result<i64> {
+        self.ensure_connected()?;
+        let kb = key.as_bytes();
+        let mut out_val: i64 = 0;
+        let mut rc = unsafe {
+            ffi::valkey_rdma_cmd_incrby(
+                self.eng,
+                kb.as_ptr() as *const c_void,
+                kb.len() as u32,
+                delta,
+                &mut out_val,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe {
+                ffi::valkey_rdma_cmd_incrby(
+                    self.eng,
+                    kb.as_ptr() as *const c_void,
+                    kb.len() as u32,
+                    delta,
+                    &mut out_val,
+                )
+            };
+        }
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("INCRBY failed: {}", self.last_error())));
+        }
+        Ok(out_val)
+    }
+
+    pub fn mget(&mut self, keys: &[&str]) -> Result<Vec<Option<String>>> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(keys.len() + 1);
+        args.push(b"MGET");
+        for k in keys {
+            args.push(k.as_bytes());
+        }
+        let arr = self.execute_bytes(&args)?.into_array()?;
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            match v {
+                Value::Nil => out.push(None),
+                other => out.push(Some(other.into_string()?)),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mset(&mut self, pairs: &[(&str, &str)]) -> Result<()> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(1 + pairs.len() * 2);
+        args.push(b"MSET");
+        for (k, v) in pairs {
+            args.push(k.as_bytes());
+            args.push(v.as_bytes());
+        }
+        self.execute_bytes(&args)?;
+        Ok(())
+    }
+
+    pub fn exists(&mut self, keys: &[&str]) -> Result<i64> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(keys.len() + 1);
+        args.push(b"EXISTS");
+        for k in keys {
+            args.push(k.as_bytes());
+        }
+        self.execute_bytes(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("EXISTS returned non-integer".into()))
+    }
+
+    pub fn expire(&mut self, key: &str, seconds: i64) -> Result<bool> {
+        let s = seconds.to_string();
+        Ok(self.execute(&["EXPIRE", key, &s])?.as_i64() == Some(1))
+    }
+
+    pub fn ttl(&mut self, key: &str) -> Result<i64> {
+        self.execute(&["TTL", key])?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("TTL returned non-integer".into()))
+    }
+
+    /* =====================================================================
+     * Hashes
+     * ===================================================================== */
+
+    pub fn hset(&mut self, key: &str, field: &str, val: &str) -> Result<i64> {
+        self.ensure_connected()?;
+        let (kb, fb, vb) = (key.as_bytes(), field.as_bytes(), val.as_bytes());
+        let mut rc = unsafe {
+            ffi::valkey_rdma_cmd_hset(
+                self.eng,
+                kb.as_ptr() as *const c_void,
+                kb.len() as u32,
+                fb.as_ptr() as *const c_void,
+                fb.len() as u32,
+                vb.as_ptr() as *const c_void,
+                vb.len() as u32,
+            )
+        };
+        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe {
+                ffi::valkey_rdma_cmd_hset(
+                    self.eng,
+                    kb.as_ptr() as *const c_void,
+                    kb.len() as u32,
+                    fb.as_ptr() as *const c_void,
+                    fb.len() as u32,
+                    vb.as_ptr() as *const c_void,
+                    vb.len() as u32,
+                )
+            };
+        }
+        if rc < 0 {
+            return Err(Error::Rdma(format!("HSET failed: {}", self.last_error())));
+        }
+        Ok(rc as i64)
+    }
+
+    pub fn hget(&mut self, key: &str, field: &str) -> Result<Option<String>> {
+        self.ensure_connected()?;
+        let (kb, fb) = (key.as_bytes(), field.as_bytes());
+        let mut out_ptr: *const c_void = ptr::null();
+        let mut out_len: u32 = 0;
+        let mut rc = unsafe {
+            ffi::valkey_rdma_cmd_hget(
+                self.eng,
+                kb.as_ptr() as *const c_void,
+                kb.len() as u32,
+                fb.as_ptr() as *const c_void,
+                fb.len() as u32,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe {
+                ffi::valkey_rdma_cmd_hget(
+                    self.eng,
+                    kb.as_ptr() as *const c_void,
+                    kb.len() as u32,
+                    fb.as_ptr() as *const c_void,
+                    fb.len() as u32,
+                    &mut out_ptr,
+                    &mut out_len,
+                )
+            };
+        }
+        if rc < 0 {
+            return Err(Error::Rdma(format!("HGET failed: {}", self.last_error())));
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let slice = if out_len == 0 || out_ptr.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize) }
+        };
+        String::from_utf8(slice.to_vec())
+            .map(Some)
+            .map_err(|e| Error::InvalidArg(format!("HGET reply is not valid UTF-8: {e}")))
+    }
+
+    pub fn hdel(&mut self, key: &str, fields: &[&str]) -> Result<i64> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(fields.len() + 2);
+        args.push(b"HDEL");
+        args.push(key.as_bytes());
+        for f in fields {
+            args.push(f.as_bytes());
+        }
+        self.execute_bytes(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("HDEL returned non-integer".into()))
+    }
+
+    pub fn hgetall(&mut self, key: &str) -> Result<HashMap<String, String>> {
+        let rep = self.execute(&["HGETALL", key])?;
+        let mut map = HashMap::new();
+        match rep {
+            Value::Map(entries) => {
+                for (k, v) in entries {
+                    map.insert(k.into_string()?, v.into_string()?);
+                }
+            }
+            Value::Array(items) => {
+                let mut iter = items.into_iter();
+                while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                    map.insert(k.into_string()?, v.into_string()?);
+                }
+            }
+            _ => {}
+        }
+        Ok(map)
+    }
+
+    /* =====================================================================
+     * Lists, Sets, Sorted Sets, Streams, Lua & SCAN
+     * ===================================================================== */
+
+    pub fn lpush(&mut self, key: &str, values: &[&str]) -> Result<i64> {
+        self.push_list(b"LPUSH", key, values)
+    }
+
+    pub fn rpush(&mut self, key: &str, values: &[&str]) -> Result<i64> {
+        self.push_list(b"RPUSH", key, values)
+    }
+
+    fn push_list(&mut self, cmd: &[u8], key: &str, values: &[&str]) -> Result<i64> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(values.len() + 2);
+        args.push(cmd);
+        args.push(key.as_bytes());
+        for v in values {
+            args.push(v.as_bytes());
+        }
+        self.execute_bytes(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("list push returned non-integer".into()))
+    }
+
+    pub fn lpop(&mut self, key: &str) -> Result<Option<String>> {
+        match self.execute(&["LPOP", key])? {
+            Value::Nil => Ok(None),
+            v => Ok(Some(v.into_string()?)),
+        }
+    }
+
+    pub fn rpop(&mut self, key: &str) -> Result<Option<String>> {
+        match self.execute(&["RPOP", key])? {
+            Value::Nil => Ok(None),
+            v => Ok(Some(v.into_string()?)),
+        }
+    }
+
+    pub fn lrange(&mut self, key: &str, start: i64, stop: i64) -> Result<Vec<String>> {
+        let (a, b) = (start.to_string(), stop.to_string());
+        let arr = self.execute(&["LRANGE", key, &a, &b])?.into_array()?;
+        arr.into_iter().map(Value::into_string).collect()
+    }
+
+    pub fn sadd(&mut self, key: &str, members: &[&str]) -> Result<i64> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(members.len() + 2);
+        args.push(b"SADD");
+        args.push(key.as_bytes());
+        for m in members {
+            args.push(m.as_bytes());
+        }
+        self.execute_bytes(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("SADD returned non-integer".into()))
+    }
+
+    pub fn srem(&mut self, key: &str, members: &[&str]) -> Result<i64> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(members.len() + 2);
+        args.push(b"SREM");
+        args.push(key.as_bytes());
+        for m in members {
+            args.push(m.as_bytes());
+        }
+        self.execute_bytes(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("SREM returned non-integer".into()))
+    }
+
+    pub fn smembers(&mut self, key: &str) -> Result<Vec<String>> {
+        let arr = self.execute(&["SMEMBERS", key])?.into_array()?;
+        arr.into_iter().map(Value::into_string).collect()
+    }
+
+    pub fn sismember(&mut self, key: &str, member: &str) -> Result<bool> {
+        Ok(self.execute(&["SISMEMBER", key, member])?.as_i64() == Some(1))
+    }
+
+    pub fn zadd(&mut self, key: &str, score: f64, member: &str) -> Result<i64> {
+        let s = score.to_string();
+        self.execute(&["ZADD", key, &s, member])?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("ZADD returned non-integer".into()))
+    }
+
+    pub fn zscore(&mut self, key: &str, member: &str) -> Result<Option<f64>> {
+        match self.execute(&["ZSCORE", key, member])? {
+            Value::Nil => Ok(None),
+            other => other
+                .as_f64()
+                .map(Some)
+                .ok_or_else(|| Error::Rdma("ZSCORE returned non-float".into())),
+        }
+    }
+
+    pub fn zrange(&mut self, key: &str, start: i64, stop: i64) -> Result<Vec<String>> {
+        let (a, b) = (start.to_string(), stop.to_string());
+        let arr = self.execute(&["ZRANGE", key, &a, &b])?.into_array()?;
+        arr.into_iter().map(Value::into_string).collect()
+    }
+
+    pub fn xadd(&mut self, key: &str, id: &str, fields: &[(&str, &str)]) -> Result<String> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(3 + fields.len() * 2);
+        args.push(b"XADD");
+        args.push(key.as_bytes());
+        args.push(id.as_bytes());
+        for (k, v) in fields {
+            args.push(k.as_bytes());
+            args.push(v.as_bytes());
+        }
+        self.execute_bytes(&args)?.into_string()
+    }
+
+    pub fn eval(&mut self, script: &str, keys: &[&str], script_args: &[&str]) -> Result<Value> {
+        let nkeys = keys.len().to_string();
+        let mut args: Vec<&[u8]> = Vec::with_capacity(3 + keys.len() + script_args.len());
+        args.push(b"EVAL");
+        args.push(script.as_bytes());
+        args.push(nkeys.as_bytes());
+        for k in keys {
+            args.push(k.as_bytes());
+        }
+        for a in script_args {
+            args.push(a.as_bytes());
+        }
+        self.execute_bytes(&args)
+    }
+
+    pub fn scan(&mut self, cursor: &str, pattern: Option<&str>, count: Option<usize>) -> Result<ScanResult> {
+        let count_s = count.map(|c| c.to_string());
+        let mut args: Vec<&str> = vec!["SCAN", cursor];
+        if let Some(p) = pattern {
+            args.push("MATCH");
+            args.push(p);
+        }
+        if let Some(ref c) = count_s {
+            args.push("COUNT");
+            args.push(c);
+        }
+        let mut arr = self.execute(&args)?.into_array()?;
+        if arr.len() != 2 {
+            return Err(Error::Rdma("SCAN returned unexpected array length".into()));
+        }
+        let keys_val = arr.pop().unwrap().into_array()?;
+        let next_cursor = arr.pop().unwrap().into_string()?;
+        let keys: Result<Vec<String>> = keys_val.into_iter().map(Value::into_string).collect();
+        Ok(ScanResult {
+            cursor: next_cursor,
+            keys: keys?,
+        })
+    }
+
+    pub fn multi(&mut self) -> Result<()> {
+        self.execute(&["MULTI"])?;
+        Ok(())
+    }
+
+    pub fn exec(&mut self) -> Result<Vec<Value>> {
+        self.execute(&["EXEC"])?.into_array()
+    }
+
+    pub fn discard(&mut self) -> Result<()> {
+        self.execute(&["DISCARD"])?;
+        Ok(())
+    }
+
+    /* =====================================================================
+     * Generic Zero-Copy Command Execution (Any Valkey Command)
+     * ===================================================================== */
+
+    pub fn execute(&mut self, args: &[&str]) -> Result<Value> {
+        let byte_args: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
+        self.execute_bytes(&byte_args)
+    }
+
+    pub fn execute_bytes(&mut self, args: &[&[u8]]) -> Result<Value> {
+        if args.is_empty() {
+            return Err(Error::InvalidArg("command args must not be empty".into()));
+        }
+        self.ensure_connected()?;
+
+        let mut ptrs: Vec<*const c_void> = Vec::with_capacity(args.len());
+        let mut lens: Vec<u32> = Vec::with_capacity(args.len());
+        for a in args {
+            ptrs.push(a.as_ptr() as *const c_void);
+            lens.push(a.len() as u32);
+        }
+
+        let mut reply = ffi::ValkeyRdmaReply::default();
+        let mut rc = unsafe {
+            ffi::valkey_rdma_cmd_exec(
+                self.eng,
+                args.len() as i32,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                &mut reply,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe {
+                ffi::valkey_rdma_cmd_exec(
+                    self.eng,
+                    args.len() as i32,
+                    ptrs.as_ptr(),
+                    lens.as_ptr(),
+                    &mut reply,
+                )
+            };
+        }
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("command failed: {}", self.last_error())));
+        }
+        unsafe { decode_reply(&reply) }
+    }
+
+    /* =====================================================================
+     * C-Side Zero-Copy Pipelined Batching
+     * ===================================================================== */
+
+    /// Begin a C-side zero-copy pipeline batch flushed in a single RDMA doorbell.
+    pub fn batch(&mut self) -> Result<Batch<'_>> {
+        self.ensure_connected()?;
+        unsafe { ffi::valkey_rdma_batch_reset(self.eng) };
+        Ok(Batch { conn: self, count: 0 })
+    }
+
+    /// Execute `count` pipelined PINGs inside a single C call (zero allocations).
+    pub fn ping_burst(&mut self, count: usize) -> Result<usize> {
+        self.ensure_connected()?;
+        let mut rc = unsafe { ffi::valkey_rdma_batch_ping_exec(self.eng, count as i32) };
+        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+            self.reconnect()?;
+            rc = unsafe { ffi::valkey_rdma_batch_ping_exec(self.eng, count as i32) };
+        }
+        if rc < 0 {
+            return Err(Error::Rdma(format!("ping_burst failed: {}", self.last_error())));
+        }
+        Ok(rc as usize)
+    }
+}
+
+/// Fluent C-side pipelined batch builder borrowing a [`Connection`].
+pub struct Batch<'a> {
+    conn: &'a mut Connection,
+    count: usize,
+}
+
+impl<'a> Batch<'a> {
+    pub fn ping(&mut self) -> Result<&mut Self> {
+        let rc = unsafe { ffi::valkey_rdma_batch_add_ping(self.conn.eng) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("batch ping failed: {}", self.conn.last_error())));
+        }
+        self.count += 1;
+        Ok(self)
+    }
+
+    pub fn get(&mut self, key: &str) -> Result<&mut Self> {
+        let kb = key.as_bytes();
+        let rc = unsafe {
+            ffi::valkey_rdma_batch_add_get(self.conn.eng, kb.as_ptr() as *const c_void, kb.len() as u32)
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("batch get failed: {}", self.conn.last_error())));
+        }
+        self.count += 1;
+        Ok(self)
+    }
+
+    pub fn set(&mut self, key: &str, val: &str) -> Result<&mut Self> {
+        let (kb, vb) = (key.as_bytes(), val.as_bytes());
+        let rc = unsafe {
+            ffi::valkey_rdma_batch_add_set(
+                self.conn.eng,
+                kb.as_ptr() as *const c_void,
+                kb.len() as u32,
+                vb.as_ptr() as *const c_void,
+                vb.len() as u32,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("batch set failed: {}", self.conn.last_error())));
+        }
+        self.count += 1;
+        Ok(self)
+    }
+
+    pub fn command(&mut self, args: &[&str]) -> Result<&mut Self> {
+        let ptrs: Vec<*const c_void> = args.iter().map(|s| s.as_ptr() as *const c_void).collect();
+        let lens: Vec<u32> = args.iter().map(|s| s.len() as u32).collect();
+        let rc = unsafe {
+            ffi::valkey_rdma_batch_add(self.conn.eng, args.len() as i32, ptrs.as_ptr(), lens.as_ptr())
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("batch add failed: {}", self.conn.last_error())));
+        }
+        self.count += 1;
+        Ok(self)
+    }
+
+    /// Flush all queued commands in one RDMA doorbell and decode every reply.
+    pub fn execute(self) -> Result<Vec<Value>> {
+        if self.count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut raw = vec![ffi::ValkeyRdmaReply::default(); self.count];
+        let n = unsafe {
+            ffi::valkey_rdma_batch_exec(self.conn.eng, raw.as_mut_ptr(), raw.len() as i32)
+        };
+        if n < 0 {
+            return Err(Error::Rdma(format!("batch exec failed: {}", self.conn.last_error())));
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        for r in &raw[..n as usize] {
+            out.push(unsafe { decode_reply(r)? });
+        }
+        Ok(out)
+    }
+
+    /// Flush all queued commands in one RDMA doorbell and discard replies after validating framing.
+    pub fn execute_and_discard(self) -> Result<usize> {
+        if self.count == 0 {
+            return Ok(0);
+        }
+        let n = unsafe { ffi::valkey_rdma_batch_exec(self.conn.eng, ptr::null_mut(), 0) };
+        if n < 0 {
+            return Err(Error::Rdma(format!("batch exec failed: {}", self.conn.last_error())));
+        }
+        Ok(n as usize)
+    }
+}
+
+/* =========================================================================
+ * Thread-Safe RDMA Connection Pool (`Send + Sync`)
+ * ========================================================================= */
+
+struct PoolInner {
+    client: Client,
+    max_size: usize,
+    state: Mutex<PoolState>,
+    available: Condvar,
+}
+
+struct PoolState {
+    idle: Vec<Connection>,
+    created: usize,
+}
+
+/// Thread-safe, clonable Valkey-over-RDMA connection pool (`Send + Sync`).
+#[derive(Clone)]
+pub struct Pool {
+    inner: Arc<PoolInner>,
+}
+
+impl Pool {
+    pub fn new(client: Client, max_size: usize) -> Result<Self> {
+        if max_size == 0 {
+            return Err(Error::InvalidArg("pool max_size must be > 0".into()));
+        }
+        Ok(Self {
+            inner: Arc::new(PoolInner {
+                client,
+                max_size,
+                state: Mutex::new(PoolState {
+                    idle: Vec::with_capacity(max_size),
+                    created: 0,
+                }),
+                available: Condvar::new(),
+            }),
+        })
+    }
+
+    /// Borrow a connection from the pool (automatically returned on `Drop`).
+    pub fn get(&self) -> Result<PooledConnection> {
+        let mut guard = self.inner.state.lock().unwrap();
+        loop {
+            if let Some(mut conn) = guard.idle.pop() {
+                drop(guard);
+                if !conn.is_connected() && conn.is_auto_reconnect() {
+                    conn.reconnect()?;
+                }
+                return Ok(PooledConnection {
+                    pool: self.inner.clone(),
+                    conn: Some(conn),
+                });
+            }
+            if guard.created < self.inner.max_size {
+                guard.created += 1;
+                drop(guard);
+                match self.inner.client.connect() {
+                    Ok(conn) => {
+                        return Ok(PooledConnection {
+                            pool: self.inner.clone(),
+                            conn: Some(conn),
+                        });
+                    }
+                    Err(e) => {
+                        let mut g = self.inner.state.lock().unwrap();
+                        g.created -= 1;
+                        self.inner.available.notify_one();
+                        return Err(e);
+                    }
+                }
+            }
+            guard = self.inner.available.wait(guard).unwrap();
+        }
+    }
+
+    /// Convenience helper borrowing a connection for the duration of closure `f`.
+    pub fn execute<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T>,
+    {
+        let mut conn = self.get()?;
+        f(&mut conn)
+    }
+}
+
+/// RAII guard returning its [`Connection`] to the [`Pool`] when dropped.
+pub struct PooledConnection {
+    pool: Arc<PoolInner>,
+    conn: Option<Connection>,
+}
+
+impl Deref for PooledConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("pooled connection active")
+    }
+}
+
+impl DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("pooled connection active")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut guard = self.pool.state.lock().unwrap();
+            if conn.is_connected() {
+                guard.idle.push(conn);
+            } else {
+                guard.created = guard.created.saturating_sub(1);
+            }
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+/* =========================================================================
+ * Internal Engine Opener
+ * ========================================================================= */
+
+pub(crate) fn open_engine(
+    host: &str,
+    port: u16,
+    options: &RdmaOptions,
+) -> Result<*mut ffi::valkey_rdma_engine_t> {
+    let c_host = CString::new(host).map_err(|_| Error::InvalidArg("host contains NUL byte".into()))?;
+    let c_src = match &options.src_addr {
+        Some(s) => Some(
+            CString::new(s.as_str())
+                .map_err(|_| Error::InvalidArg("src_addr contains NUL byte".into()))?,
+        ),
+        None => None,
+    };
+    let mut err_buf = [0u8; 256];
+    let eng = unsafe {
+        ffi::valkey_rdma_engine_connect(
+            c_host.as_ptr(),
+            port as i32,
+            c_src.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            options.rx_buffer_size,
+            options.connect_timeout_ms,
+            options.io_timeout_ms,
+            if options.busy_poll { 1 } else { 0 },
+            options.spin_micros,
+            err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+            err_buf.len() as u32,
+        )
+    };
+    if eng.is_null() {
+        let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const std::ffi::c_char) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(Error::Rdma(format!("RDMA connect({host}:{port}) failed: {msg}")));
+    }
+    Ok(eng)
+}

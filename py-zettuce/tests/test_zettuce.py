@@ -1,0 +1,280 @@
+"""Unit and live RDMA integration tests for the Python valkey_rdma package."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import time
+import unittest
+
+import zettuce as zt
+
+
+def _find_mock_server() -> Path | None:
+    p = Path(__file__).resolve().parents[2] / "zettuce-c" / "build" / "rdma_mock_valkey_server"
+    return p if p.exists() and os.access(p, os.X_OK) else None
+
+
+def _detect_rdma_ip() -> str | None:
+    env_host = os.environ.get("VALKEY_RDMA_HOST", "").strip()
+    if env_host:
+        return env_host
+    ib_class = Path("/sys/class/infiniband")
+    if not ib_class.is_dir():
+        return None
+    for dev in sorted(ib_class.iterdir()):
+        state_file = dev / "ports" / "1" / "state"
+        if not state_file.is_file() or not state_file.read_text().strip().startswith("4:"):
+            continue
+        ndevs = dev / "ports" / "1" / "gid_attrs" / "ndevs"
+        if not ndevs.is_dir():
+            continue
+        for gid in sorted(ndevs.iterdir()):
+            iface = gid.read_text().strip()
+            if not iface:
+                continue
+            try:
+                out = subprocess.check_output(
+                    ["ip", "-4", "-o", "addr", "show", "dev", iface],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                continue
+            for tok in out.split():
+                if "/" in tok and tok.split("/")[0].count(".") == 3:
+                    return tok.split("/")[0]
+    return None
+
+
+def _start_mock_server(bin_path: Path, host: str, port: int, *extra: str) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [str(bin_path), host, str(port), *extra],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert proc.stdout is not None
+    line = proc.stdout.readline()
+    if "RDMA_VALKEY_SERVER_READY" not in line:
+        proc.kill()
+        raise RuntimeError(f"Mock RDMA server failed on port {port}: {line!r}")
+    return proc
+
+
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    if proc.stdout is not None:
+        proc.stdout.close()
+
+
+class UnitTests(unittest.TestCase):
+    def test_crc16_key_slot(self) -> None:
+        self.assertEqual(zt.key_slot("foo"), 12182)
+        self.assertEqual(zt.key_slot(b"foo"), 12182)
+        self.assertEqual(zt.key_slot("user:{42}:profile"), zt.key_slot("user:{42}:orders"))
+        self.assertNotEqual(zt.key_slot("foo{}bar"), zt.key_slot(""))
+
+    def test_options_presets(self) -> None:
+        self.assertFalse(zt.RdmaOptions.defaults().busy_poll)
+        self.assertTrue(zt.RdmaOptions.low_latency().busy_poll)
+
+
+class LiveRdmaIntegrationTests(unittest.TestCase):
+    host: str | None = None
+    server_bin: Path | None = None
+    srv: subprocess.Popen | None = None
+    port: int = 16540
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not zt.is_available():
+            raise unittest.SkipTest("RDMA runtime not available")
+        cls.host = _detect_rdma_ip()
+        if not cls.host:
+            raise unittest.SkipTest("No active RDMA interface found")
+        cls.server_bin = _find_mock_server()
+        if not cls.server_bin:
+            raise unittest.SkipTest("rdma_mock_valkey_server binary not built")
+        cls.srv = _start_mock_server(cls.server_bin, cls.host, cls.port)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _stop_proc(cls.srv)
+
+    def test_connection_commands_batch_and_auto_reconnect(self) -> None:
+        assert self.host is not None
+        client = zt.ValkeyRdmaClient(self.host, self.port, zt.RdmaOptions.low_latency())
+        with client.connect() as conn:
+            self.assertTrue(conn.is_open)
+            self.assertEqual(conn.ping(), "PONG")
+            self.assertEqual(conn.echo("py-rdma"), "py-rdma")
+
+            self.assertTrue(conn.set("py:k1", "v1"))
+            self.assertEqual(conn.get("py:k1"), "v1")
+            self.assertIsNone(conn.get("py:missing"))
+            self.assertFalse(conn.set("py:k1", "nope", nx=True))
+            self.assertTrue(conn.set("py:k1", "v2", xx=True))
+            self.assertEqual(conn.get("py:k1"), "v2")
+
+            blob = bytes(i & 0xFF for i in range(4096))
+            self.assertTrue(conn.set(b"py:bin", blob))
+            self.assertEqual(conn.get_bytes(b"py:bin"), blob)
+
+            conn.delete("py:cnt")
+            self.assertEqual(conn.incr("py:cnt"), 1)
+            self.assertEqual(conn.incrby("py:cnt", 9), 10)
+            self.assertEqual(conn.decr("py:cnt"), 9)
+
+            self.assertEqual(conn.hset("py:h", "f1", "hv1"), 1)
+            self.assertEqual(conn.hget("py:h", "f1"), "hv1")
+            self.assertEqual(conn.hdel("py:h", "f1"), 1)
+            self.assertIsNone(conn.hget("py:h", "f1"))
+
+            # C-side zero-copy batch + ping_burst
+            replies = conn.batch().ping().set("py:b1", "bv1").get("py:b1").execute()
+            self.assertEqual(replies, ["PONG", "OK", "bv1"])
+            self.assertEqual(conn.ping_burst(16), 16)
+
+            # Auto-reconnect after QUIT
+            self.assertEqual(conn.execute("QUIT"), "OK")
+            time.sleep(0.05)
+            self.assertEqual(conn.ping(), "PONG")
+            self.assertEqual(conn.get("py:k1"), "v2")
+
+    def test_multithreaded_pool_and_asyncio(self) -> None:
+        assert self.host is not None
+        client = zt.ValkeyRdmaClient(self.host, self.port, zt.RdmaOptions.defaults())
+        with client.create_pool(max_size=4) as pool:
+            def worker(tid: int) -> None:
+                for i in range(40):
+                    k = f"py:pool:{tid}:{i}"
+                    with pool.connection() as c:
+                        c.set(k, "ok")
+                        assert c.get(k) == "ok"
+
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                list(ex.map(worker, range(4)))
+
+        async def run_async() -> None:
+            async with zt.AsyncValkeyRdmaPool(self.host, self.port, max_size=4) as apool:
+                res = await asyncio.gather(*(apool.ping() for _ in range(16)))
+                self.assertEqual(res, ["PONG"] * 16)
+                await apool.set("py:aio", "async-ok")
+                self.assertEqual(await apool.get("py:aio"), "async-ok")
+
+        asyncio.run(run_async())
+
+    def test_pubsub_and_sentinel(self) -> None:
+        assert self.host is not None
+        with zt.ValkeyRdmaPubSub(self.host, self.port) as sub, zt.ValkeyRdmaPubSub(self.host, self.port) as pub:
+            sub.subscribe("py:chan")
+            delivered = pub.publish("py:chan", "hello-py-pubsub")
+            self.assertGreaterEqual(delivered, 1)
+            msg = sub.poll(2000)
+            self.assertIsNotNone(msg)
+            assert msg is not None
+            self.assertTrue(msg.is_message)
+            self.assertEqual(msg.channel, "py:chan")
+            self.assertEqual(msg.payload, "hello-py-pubsub")
+
+        m_host, m_port = zt.ValkeyRdmaSentinel.resolve_master(self.host, self.port, "mymaster")
+        self.assertEqual((m_host, m_port), (self.host, self.port))
+        with zt.ValkeyRdmaSentinel.connect_master([(self.host, self.port)], "mymaster") as mc:
+            self.assertEqual(mc.ping(), "PONG")
+
+    def test_two_node_cluster_moved_and_ask_redirects(self) -> None:
+        assert self.host is not None and self.server_bin is not None
+        node_b_port = self.port + 1
+        node_a_port = self.port + 2
+        target_b = f"{self.host}:{node_b_port}"
+
+        node_b = _start_mock_server(self.server_bin, self.host, node_b_port)
+        node_a = _start_mock_server(
+            self.server_bin,
+            self.host,
+            node_a_port,
+            "--moved-target",
+            target_b,
+            "--ask-target",
+            target_b,
+        )
+        try:
+            with zt.ValkeyRdmaClusterClient(self.host, node_a_port) as cl:
+                self.assertEqual(cl.node_count, 1)
+                self.assertTrue(cl.set("local:py", "on-a"))
+                self.assertEqual(cl.get("local:py"), "on-a")
+                self.assertEqual(cl.node_count, 1)
+
+                # MOVED -> connects to Node B & updates slot table
+                self.assertTrue(cl.set("moved:py_key", "on-b-moved"))
+                self.assertEqual(cl.node_count, 2)
+                self.assertEqual(cl.get("moved:py_key"), "on-b-moved")
+
+                # ASK -> sends ASKING + command on Node B
+                self.assertTrue(cl.set("ask:py_key", "on-b-ask"))
+                self.assertEqual(cl.get("ask:py_key"), "on-b-ask")
+
+            with zt.ValkeyRdmaClient(self.host, node_b_port).connect() as direct_b:
+                self.assertEqual(direct_b.get("moved:py_key"), "on-b-moved")
+                self.assertEqual(direct_b.get("ask:py_key"), "on-b-ask")
+                self.assertIsNone(direct_b.get("local:py"))
+        finally:
+            _stop_proc(node_a)
+            _stop_proc(node_b)
+
+    def test_fragmentation_boundary_binary_and_abrupt_qp_drop(self) -> None:
+        assert self.host is not None
+        opts = zt.RdmaOptions(rx_buffer_size=16384, io_timeout_ms=5000, auto_reconnect=True)
+        with zt.ValkeyRdmaClient(self.host, self.port, opts).connect() as conn:
+            # Empty string vs None
+            self.assertTrue(conn.set("py:empty", ""))
+            self.assertEqual(conn.get("py:empty"), "")
+            self.assertIsNone(conn.get("py:never_set"))
+
+            # Binary + NUL + CRLF + fake RESP + UTF-8
+            poison = bytes(range(256)) + b"\r\n-ERR fake\r\n$-1\r\n+PONG\r\n"
+            self.assertTrue(conn.set(b"py:k\x00\r\n", poison))
+            self.assertEqual(conn.get_bytes(b"py:k\x00\r\n"), poison)
+            utf8 = "zettuce-🚀-日本語-éàü"
+            self.assertTrue(conn.set("py:utf8", utf8))
+            self.assertEqual(conn.get("py:utf8"), utf8)
+
+            # Exact 16 KiB RX MR wrap boundaries
+            for sz in (0, 1, 7, 256, 4096, 16375, 16383, 16384, 16385, 40000):
+                payload = "P" * sz
+                self.assertTrue(conn.set("py:bnd", payload))
+                self.assertEqual(conn.get("py:bnd"), payload)
+
+            # 1-byte fragmented RDMA replies
+            conn.execute("NEMESIS", "FRAGMENT", "1")
+            for i in range(15):
+                val = f"py-frag1-{i}"
+                self.assertTrue(conn.set("py:f1", val))
+                self.assertEqual(conn.get("py:f1"), val)
+            conn.execute("NEMESIS", "FRAGMENT", "0")
+
+            # Server error raises ValkeyCommandError and keeps connection synchronized
+            with self.assertRaises(zt.ValkeyCommandError):
+                conn.execute("NO_SUCH_COMMAND")
+            self.assertEqual(conn.ping(), "PONG")
+
+            # Abrupt mid-flight QP sever WITHOUT reply -> transparent auto-reconnect
+            conn.execute("NEMESIS", "DROP_NEXT", "1")
+            self.assertEqual(conn.ping(), "PONG")
+            self.assertTrue(conn.set("py:after_drop", "alive"))
+            self.assertEqual(conn.get("py:after_drop"), "alive")
+
+
+if __name__ == "__main__":
+    unittest.main()

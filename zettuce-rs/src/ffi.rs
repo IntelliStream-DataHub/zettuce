@@ -1,0 +1,332 @@
+//! Raw C FFI bindings to `libvalkey_rdma_ffm.so`.
+//!
+//! Matches `native/include/valkey_rdma_{ffm,resp,cluster,pubsub}.h` byte-for-byte.
+
+#![allow(dead_code, non_camel_case_types)]
+
+use std::ffi::{c_char, c_void};
+
+pub const VALKEY_RDMA_FFM_OK: i32 = 0;
+pub const VALKEY_RDMA_FFM_ERR: i32 = -1;
+pub const VALKEY_RDMA_FFM_EOF: i32 = -2;
+pub const VALKEY_RDMA_FFM_TIMEOUT: i32 = -3;
+pub const VALKEY_RDMA_FFM_AGAIN: i32 = -4;
+pub const VALKEY_RDMA_FFM_UNAVAIL: i32 = -5;
+
+pub const VALKEY_RDMA_DEFAULT_RX_LEN: u32 = 1024 * 1024;
+
+pub const VK_REPLY_NIL: i32 = 0;
+pub const VK_REPLY_STRING: i32 = 1;
+pub const VK_REPLY_INTEGER: i32 = 2;
+pub const VK_REPLY_ERROR: i32 = 3;
+pub const VK_REPLY_DOUBLE: i32 = 4;
+pub const VK_REPLY_BOOL: i32 = 5;
+pub const VK_REPLY_ARRAY: i32 = 6;
+pub const VK_REPLY_MAP: i32 = 7;
+pub const VK_REPLY_PUSH: i32 = 8;
+
+pub const VK_SET_FLAG_NONE: i32 = 0;
+pub const VK_SET_FLAG_NX: i32 = 1;
+pub const VK_SET_FLAG_XX: i32 = 2;
+
+pub const VK_PUBSUB_NONE: i32 = 0;
+pub const VK_PUBSUB_MESSAGE: i32 = 1;
+pub const VK_PUBSUB_PMESSAGE: i32 = 2;
+pub const VK_PUBSUB_SUBSCRIBE: i32 = 3;
+pub const VK_PUBSUB_UNSUBSCRIBE: i32 = 4;
+pub const VK_PUBSUB_PSUBSCRIBE: i32 = 5;
+pub const VK_PUBSUB_PUNSUBSCRIBE: i32 = 6;
+
+#[repr(C)]
+pub struct valkey_rdma_conn_t {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct valkey_rdma_engine_t {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct valkey_rdma_cluster_t {
+    _private: [u8; 0],
+}
+
+/// Exact 32-byte layout matching `valkey_rdma_reply_t` in `valkey_rdma_resp.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ValkeyRdmaReply {
+    pub r#type: i32,
+    pub str_len: u32,
+    pub integer: i64,
+    pub ptr: *const c_void,
+    pub dbl: f64,
+}
+
+impl Default for ValkeyRdmaReply {
+    fn default() -> Self {
+        Self {
+            r#type: VK_REPLY_NIL,
+            str_len: 0,
+            integer: 0,
+            ptr: std::ptr::null(),
+            dbl: 0.0,
+        }
+    }
+}
+
+/// Exact 48-byte layout matching `valkey_rdma_pubsub_msg_t` in `valkey_rdma_pubsub.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ValkeyRdmaPubSubMsg {
+    pub kind: i32,
+    pub channel_len: u32,
+    pub pattern_len: u32,
+    pub payload_len: u32,
+    pub channel_ptr: *const c_void,
+    pub pattern_ptr: *const c_void,
+    pub payload_ptr: *const c_void,
+    pub sub_count: i64,
+}
+
+impl Default for ValkeyRdmaPubSubMsg {
+    fn default() -> Self {
+        Self {
+            kind: VK_PUBSUB_NONE,
+            channel_len: 0,
+            pattern_len: 0,
+            payload_len: 0,
+            channel_ptr: std::ptr::null(),
+            pattern_ptr: std::ptr::null(),
+            payload_ptr: std::ptr::null(),
+            sub_count: 0,
+        }
+    }
+}
+
+// Compile-time ABI layout guards
+const _: [(); 32] = [(); std::mem::size_of::<ValkeyRdmaReply>()];
+const _: [(); 48] = [(); std::mem::size_of::<ValkeyRdmaPubSubMsg>()];
+
+extern "C" {
+    /* Library capability probing */
+    pub fn valkey_rdma_init() -> i32;
+    pub fn valkey_rdma_is_available() -> i32;
+
+    /* Engine lifecycle */
+    pub fn valkey_rdma_engine_connect(
+        host: *const c_char,
+        port: i32,
+        src_addr: *const c_char,
+        rx_buf_size: u32,
+        connect_timeout_ms: i32,
+        io_timeout_ms: i32,
+        busy_poll: i32,
+        spin_us: i32,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> *mut valkey_rdma_engine_t;
+
+    pub fn valkey_rdma_engine_close(eng: *mut valkey_rdma_engine_t);
+    pub fn valkey_rdma_engine_is_connected(eng: *mut valkey_rdma_engine_t) -> i32;
+    pub fn valkey_rdma_engine_last_error(eng: *mut valkey_rdma_engine_t) -> *const c_char;
+
+    /* Single-call fast commands */
+    pub fn valkey_rdma_cmd_ping(eng: *mut valkey_rdma_engine_t) -> i32;
+
+    pub fn valkey_rdma_cmd_get(
+        eng: *mut valkey_rdma_engine_t,
+        key: *const c_void,
+        key_len: u32,
+        out_ptr: *mut *const c_void,
+        out_len: *mut u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_cmd_set(
+        eng: *mut valkey_rdma_engine_t,
+        key: *const c_void,
+        key_len: u32,
+        val: *const c_void,
+        val_len: u32,
+        px_ms: i64,
+        set_flags: i32,
+    ) -> i32;
+
+    pub fn valkey_rdma_cmd_del(
+        eng: *mut valkey_rdma_engine_t,
+        key: *const c_void,
+        key_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_cmd_incrby(
+        eng: *mut valkey_rdma_engine_t,
+        key: *const c_void,
+        key_len: u32,
+        delta: i64,
+        out_val: *mut i64,
+    ) -> i32;
+
+    pub fn valkey_rdma_cmd_hget(
+        eng: *mut valkey_rdma_engine_t,
+        key: *const c_void,
+        key_len: u32,
+        field: *const c_void,
+        field_len: u32,
+        out_ptr: *mut *const c_void,
+        out_len: *mut u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_cmd_hset(
+        eng: *mut valkey_rdma_engine_t,
+        key: *const c_void,
+        key_len: u32,
+        field: *const c_void,
+        field_len: u32,
+        val: *const c_void,
+        val_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_cmd_exec(
+        eng: *mut valkey_rdma_engine_t,
+        argc: i32,
+        argv: *const *const c_void,
+        argv_lens: *const u32,
+        out_reply: *mut ValkeyRdmaReply,
+    ) -> i32;
+
+    /* C-side zero-copy pipelined batching */
+    pub fn valkey_rdma_batch_reset(eng: *mut valkey_rdma_engine_t);
+    pub fn valkey_rdma_batch_add(
+        eng: *mut valkey_rdma_engine_t,
+        argc: i32,
+        argv: *const *const c_void,
+        argv_lens: *const u32,
+    ) -> i32;
+    pub fn valkey_rdma_batch_add_ping(eng: *mut valkey_rdma_engine_t) -> i32;
+    pub fn valkey_rdma_batch_add_get(
+        eng: *mut valkey_rdma_engine_t,
+        key: *const c_void,
+        key_len: u32,
+    ) -> i32;
+    pub fn valkey_rdma_batch_add_set(
+        eng: *mut valkey_rdma_engine_t,
+        key: *const c_void,
+        key_len: u32,
+        val: *const c_void,
+        val_len: u32,
+    ) -> i32;
+    pub fn valkey_rdma_batch_exec(
+        eng: *mut valkey_rdma_engine_t,
+        out_replies: *mut ValkeyRdmaReply,
+        max_replies: i32,
+    ) -> i32;
+    pub fn valkey_rdma_batch_ping_exec(eng: *mut valkey_rdma_engine_t, count: i32) -> i32;
+
+    /* Cluster API */
+    pub fn valkey_rdma_key_slot(key: *const c_void, key_len: u32) -> u16;
+
+    pub fn valkey_rdma_cluster_connect(
+        seed_host: *const c_char,
+        seed_port: i32,
+        rx_buf_size: u32,
+        connect_timeout_ms: i32,
+        io_timeout_ms: i32,
+        busy_poll: i32,
+        spin_us: i32,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> *mut valkey_rdma_cluster_t;
+
+    pub fn valkey_rdma_cluster_close(cluster: *mut valkey_rdma_cluster_t);
+    pub fn valkey_rdma_cluster_refresh_slots(cluster: *mut valkey_rdma_cluster_t) -> i32;
+    pub fn valkey_rdma_cluster_node_count(cluster: *mut valkey_rdma_cluster_t) -> i32;
+    pub fn valkey_rdma_cluster_last_error(cluster: *mut valkey_rdma_cluster_t) -> *const c_char;
+
+    pub fn valkey_rdma_cluster_exec(
+        cluster: *mut valkey_rdma_cluster_t,
+        routing_key: *const c_void,
+        routing_key_len: u32,
+        argc: i32,
+        argv: *const *const c_void,
+        argv_lens: *const u32,
+        out_reply: *mut ValkeyRdmaReply,
+    ) -> i32;
+
+    pub fn valkey_rdma_cluster_get(
+        cluster: *mut valkey_rdma_cluster_t,
+        key: *const c_void,
+        key_len: u32,
+        out_ptr: *mut *const c_void,
+        out_len: *mut u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_cluster_set(
+        cluster: *mut valkey_rdma_cluster_t,
+        key: *const c_void,
+        key_len: u32,
+        val: *const c_void,
+        val_len: u32,
+        px_ms: i64,
+        set_flags: i32,
+    ) -> i32;
+
+    pub fn valkey_rdma_cluster_del(
+        cluster: *mut valkey_rdma_cluster_t,
+        key: *const c_void,
+        key_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_cluster_incrby(
+        cluster: *mut valkey_rdma_cluster_t,
+        key: *const c_void,
+        key_len: u32,
+        delta: i64,
+        out_val: *mut i64,
+    ) -> i32;
+
+    /* Pub/Sub & Sentinel */
+    pub fn valkey_rdma_pubsub_subscribe(
+        eng: *mut valkey_rdma_engine_t,
+        channel: *const c_void,
+        channel_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_pubsub_psubscribe(
+        eng: *mut valkey_rdma_engine_t,
+        pattern: *const c_void,
+        pattern_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_pubsub_unsubscribe(
+        eng: *mut valkey_rdma_engine_t,
+        channel: *const c_void,
+        channel_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_pubsub_publish(
+        eng: *mut valkey_rdma_engine_t,
+        channel: *const c_void,
+        channel_len: u32,
+        payload: *const c_void,
+        payload_len: u32,
+        out_receivers: *mut i64,
+    ) -> i32;
+
+    pub fn valkey_rdma_pubsub_poll(
+        eng: *mut valkey_rdma_engine_t,
+        timeout_ms: i32,
+        out_msg: *mut ValkeyRdmaPubSubMsg,
+    ) -> i32;
+
+    pub fn valkey_rdma_sentinel_get_master(
+        sentinel_host: *const c_char,
+        sentinel_port: i32,
+        master_name: *const c_char,
+        timeout_ms: i32,
+        out_host: *mut c_char,
+        out_host_len: u32,
+        out_port: *mut i32,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> i32;
+}

@@ -1,0 +1,1681 @@
+/*-------------------------------------------------------------------------
+ *
+ * valkey_rdma_ffm.c
+ *      High-performance Valkey-over-RDMA C client library for Java FFM.
+ *
+ * BIG PICTURE
+ * -----------
+ * This module implements the client side of the Valkey-over-RDMA stream
+ * transport (wire-compatible with Valkey 8.0+ src/rdma.c and libvalkey's
+ * rdma.c) and exposes a zero-copy, handle-oriented C ABI consumed from Java
+ * via the Foreign Function & Memory (FFM) API (JEP 454).
+ *
+ * Key performance design choices:
+ *   1. Cache-Line-Aligned Shared State Header (valkey_rdma_state_t):
+ *      Placed at offset 0 of valkey_rdma_conn_t so Java reads tx/rx cursors
+ *      and advances non-wrapping recv_offset directly from L1 cache via a
+ *      64-byte MemorySegment without crossing the FFM boundary.
+ *   2. Hot/Cold Field Separation:
+ *      The QP pointer, CQ pointer, pre-populated tx_wr / tx_sge templates,
+ *      inline threshold, and recv repost batch counters sit in the cache lines
+ *      immediately following `state`. Cold CM/epoll/error fields live at the
+ *      tail of the struct.
+ *   3. Batched Receive WR Replenishment (VK_RDMA_RECV_REPOST_BATCH = 64):
+ *      With RQ depth 1024, calling ibv_post_recv() on every single incoming
+ *      RDMA_WRITE_WITH_IMM wastes ~150-300 ns per reply on RX MMIO doorbells.
+ *      Instead, we pre-build one ibv_recv_wr + ibv_sge per cmd_buf receive
+ *      slot, link consumed WRs onto a local singly-linked batch list, and
+ *      ring the RX doorbell once every 64 completions.
+ *   4. Fused TX + Bounded CQ Spin (valkey_rdma_tx_commit_and_poll):
+ *      Posts the RDMA_WRITE_WITH_IMM doorbell and immediately begins polling
+ *      the CQ inside the same critical FFM call, reducing a complete Valkey
+ *      round-trip from 7 FFM calls (plus ~100 spin crossings) down to ONE.
+ *   5. Inline Sends (IBV_SEND_INLINE):
+ *      Small commands (<= max_inline_data, typically 256 B) are copied inline
+ *      into the HCA WQE, saving a PCIe DMA read round-trip.
+ *
+ *-------------------------------------------------------------------------
+ */
+
+#define _GNU_SOURCE
+#include "valkey_rdma_ffm.h"
+#include "rdma_cma_compat.h"
+
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <endian.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <infiniband/verbs.h>
+/*
+ * Modern libibverbs headers define ibv_reg_mr as a macro expanding to
+ * __ibv_reg_mr(..., __builtin_constant_p(...)). Undefine it so we can store
+ * and invoke the real shared-library symbol through g_syms.ibv_reg_mr.
+ */
+#ifdef ibv_reg_mr
+#undef ibv_reg_mr
+#endif
+#include <limits.h>
+#include <netdb.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define CPU_RELAX() _mm_pause()
+#elif defined(__aarch64__)
+#define CPU_RELAX() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define CPU_RELAX() ((void)0)
+#endif
+
+#define LIKELY(x)   __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+/*-------------------------------------------------------------------------
+ * Valkey-over-RDMA Wire Protocol Structures
+ *-------------------------------------------------------------------------
+ */
+
+typedef struct valkey_rdma_feature {
+    uint16_t opcode;
+    uint16_t select;
+    uint8_t rsvd[20];
+    uint64_t features;
+} valkey_rdma_feature_t;
+
+typedef struct valkey_rdma_keepalive {
+    uint16_t opcode;
+    uint8_t rsvd[30];
+} valkey_rdma_keepalive_t;
+
+typedef struct valkey_rdma_memory {
+    uint16_t opcode;
+    uint8_t rsvd[14];
+    uint64_t addr;
+    uint32_t length;
+    uint32_t key;
+} valkey_rdma_memory_t;
+
+typedef union valkey_rdma_cmd {
+    valkey_rdma_feature_t feature;
+    valkey_rdma_keepalive_t keepalive;
+    valkey_rdma_memory_t memory;
+} valkey_rdma_cmd_t;
+
+_Static_assert(sizeof(valkey_rdma_cmd_t) == 32, "valkey_rdma_cmd_t must be 32 bytes");
+_Static_assert(sizeof(valkey_rdma_state_t) == 64, "valkey_rdma_state_t must be 64 bytes");
+
+typedef enum valkey_rdma_opcode {
+    VK_RDMA_OP_GET_SERVER_FEATURE = 0,
+    VK_RDMA_OP_SET_CLIENT_FEATURE = 1,
+    VK_RDMA_OP_KEEPALIVE = 2,
+    VK_RDMA_OP_REGISTER_XFER_MEMORY = 3,
+} valkey_rdma_opcode_t;
+
+/*
+ * Queue & batching tuning constants:
+ *   VK_RDMA_MAX_WQE           - Send/Recv queue depth (matches Valkey's rdma.c).
+ *   VK_RDMA_RECV_REPOST_BATCH - Re-post consumed receive WRs in batches of 64
+ *                               (always leaving >= 960 WRs posted in the RQ).
+ *   VK_RDMA_INVALID_OPCODE    - Sentinel marking a free control-send cmd_buf slot.
+ *   VK_RDMA_CQ_BATCH          - Max CQ completions harvested per ibv_poll_cq call.
+ *   VK_RDMA_SIGNAL_MASK       - Request IBV_SEND_SIGNALED every 64 RDMA writes.
+ *   VK_RDMA_DESIRED_INLINE    - Desired max_inline_data in bytes.
+ */
+#define VK_RDMA_MAX_WQE           1024
+#define VK_RDMA_RECV_REPOST_BATCH 64U
+#define VK_RDMA_INVALID_OPCODE    0xffff
+#define VK_RDMA_CQ_BATCH          32
+#define VK_RDMA_SIGNAL_MASK       63U
+#define VK_RDMA_DESIRED_INLINE    256U
+
+/*-------------------------------------------------------------------------
+ * Dynamic Symbol Table for librdmacm.so.1 & libibverbs.so.1
+ *-------------------------------------------------------------------------
+ */
+
+static struct {
+    struct rdma_event_channel *(*rdma_create_event_channel)(void);
+    void (*rdma_destroy_event_channel)(struct rdma_event_channel *channel);
+    int (*rdma_create_id)(struct rdma_event_channel *channel, struct rdma_cm_id **id, void *context, enum rdma_port_space ps);
+    int (*rdma_create_qp)(struct rdma_cm_id *id, struct ibv_pd *pd, struct ibv_qp_init_attr *qp_init_attr);
+    int (*rdma_destroy_id)(struct rdma_cm_id *id);
+    int (*rdma_bind_addr)(struct rdma_cm_id *id, struct sockaddr *addr);
+    int (*rdma_resolve_addr)(struct rdma_cm_id *id, struct sockaddr *src_addr, struct sockaddr *dst_addr, int timeout_ms);
+    int (*rdma_resolve_route)(struct rdma_cm_id *id, int timeout_ms);
+    int (*rdma_connect)(struct rdma_cm_id *id, struct rdma_conn_param *conn_param);
+    int (*rdma_disconnect)(struct rdma_cm_id *id);
+    int (*rdma_get_cm_event)(struct rdma_event_channel *channel, struct rdma_cm_event **event);
+    int (*rdma_ack_cm_event)(struct rdma_cm_event *event);
+    int (*rdma_getaddrinfo)(const char *node, const char *service, const struct rdma_addrinfo *hints, struct rdma_addrinfo **res);
+    void (*rdma_freeaddrinfo)(struct rdma_addrinfo *res);
+    const char *(*rdma_event_str)(enum rdma_cm_event_type event);
+
+    struct ibv_pd *(*ibv_alloc_pd)(struct ibv_context *context);
+    int (*ibv_dealloc_pd)(struct ibv_pd *pd);
+    struct ibv_comp_channel *(*ibv_create_comp_channel)(struct ibv_context *context);
+    int (*ibv_destroy_comp_channel)(struct ibv_comp_channel *channel);
+    struct ibv_cq *(*ibv_create_cq)(struct ibv_context *context, int cqe, void *cq_context, struct ibv_comp_channel *channel, int comp_vector);
+    int (*ibv_destroy_cq)(struct ibv_cq *cq);
+    struct ibv_mr *(*ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t length, int access);
+    int (*ibv_dereg_mr)(struct ibv_mr *mr);
+    int (*ibv_get_cq_event)(struct ibv_comp_channel *channel, struct ibv_cq **cq, void **cq_context);
+    void (*ibv_ack_cq_events)(struct ibv_cq *cq, unsigned int nevents);
+    int (*ibv_destroy_qp)(struct ibv_qp *qp);
+} g_syms;
+
+static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_init_state = 0;
+static void *g_rdmacm_handle = NULL;
+static void *g_ibverbs_handle = NULL;
+
+#define LOAD_SYM(handle, field)                                    \
+    do {                                                           \
+        void *sym_ = dlsym((handle), #field);                      \
+        if (!sym_) {                                               \
+            return -1;                                             \
+        }                                                          \
+        *(void **)(&g_syms.field) = sym_;                          \
+    } while (0)
+
+static int load_rdma_libs_locked(void) {
+    if (g_init_state == 1) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+
+    const char *rdmacm_names[] = {"librdmacm.so.1", "librdmacm.so", NULL};
+    const char *verbs_names[] = {"libibverbs.so.1", "libibverbs.so", NULL};
+
+    for (int i = 0; !g_rdmacm_handle && rdmacm_names[i]; i++) {
+        g_rdmacm_handle = dlopen(rdmacm_names[i], RTLD_NOW | RTLD_LOCAL);
+    }
+    for (int i = 0; !g_ibverbs_handle && verbs_names[i]; i++) {
+        g_ibverbs_handle = dlopen(verbs_names[i], RTLD_NOW | RTLD_LOCAL);
+    }
+
+    if (!g_rdmacm_handle || !g_ibverbs_handle) {
+        g_init_state = -1;
+        return VALKEY_RDMA_FFM_UNAVAIL;
+    }
+
+    LOAD_SYM(g_rdmacm_handle, rdma_create_event_channel);
+    LOAD_SYM(g_rdmacm_handle, rdma_destroy_event_channel);
+    LOAD_SYM(g_rdmacm_handle, rdma_create_id);
+    LOAD_SYM(g_rdmacm_handle, rdma_create_qp);
+    LOAD_SYM(g_rdmacm_handle, rdma_destroy_id);
+    LOAD_SYM(g_rdmacm_handle, rdma_bind_addr);
+    LOAD_SYM(g_rdmacm_handle, rdma_resolve_addr);
+    LOAD_SYM(g_rdmacm_handle, rdma_resolve_route);
+    LOAD_SYM(g_rdmacm_handle, rdma_connect);
+    LOAD_SYM(g_rdmacm_handle, rdma_disconnect);
+    LOAD_SYM(g_rdmacm_handle, rdma_get_cm_event);
+    LOAD_SYM(g_rdmacm_handle, rdma_ack_cm_event);
+    LOAD_SYM(g_rdmacm_handle, rdma_getaddrinfo);
+    LOAD_SYM(g_rdmacm_handle, rdma_freeaddrinfo);
+    LOAD_SYM(g_rdmacm_handle, rdma_event_str);
+
+    LOAD_SYM(g_ibverbs_handle, ibv_alloc_pd);
+    LOAD_SYM(g_ibverbs_handle, ibv_dealloc_pd);
+    LOAD_SYM(g_ibverbs_handle, ibv_create_comp_channel);
+    LOAD_SYM(g_ibverbs_handle, ibv_destroy_comp_channel);
+    LOAD_SYM(g_ibverbs_handle, ibv_create_cq);
+    LOAD_SYM(g_ibverbs_handle, ibv_destroy_cq);
+    LOAD_SYM(g_ibverbs_handle, ibv_reg_mr);
+    LOAD_SYM(g_ibverbs_handle, ibv_dereg_mr);
+    LOAD_SYM(g_ibverbs_handle, ibv_get_cq_event);
+    LOAD_SYM(g_ibverbs_handle, ibv_ack_cq_events);
+    LOAD_SYM(g_ibverbs_handle, ibv_destroy_qp);
+
+    g_init_state = 1;
+    return VALKEY_RDMA_FFM_OK;
+}
+
+int32_t valkey_rdma_init(void) {
+    pthread_mutex_lock(&g_init_mu);
+    int32_t rc = load_rdma_libs_locked();
+    pthread_mutex_unlock(&g_init_mu);
+    return rc;
+}
+
+int32_t valkey_rdma_is_available(void) {
+    if (g_init_state == 0) {
+        valkey_rdma_init();
+    }
+    return g_init_state == 1 ? 1 : 0;
+}
+
+/*-------------------------------------------------------------------------
+ * Per-Connection State (Hot/Cold Cache-Line Partitioned)
+ *-------------------------------------------------------------------------
+ */
+
+struct valkey_rdma_conn {
+    /* Cache line 0: Public 64-byte state header mapped directly by Java FFM. */
+    valkey_rdma_state_t state;
+
+    /* Cache lines 1-3: Hot data-path verbs handles, buffers, and WR templates. */
+    struct ibv_qp *qp;
+    struct ibv_cq *cq;
+    uint8_t *send_buf;
+    uint8_t *recv_buf;
+    uint64_t remote_tx_addr;
+    uint32_t tx_rkey;
+    uint32_t max_inline_data;
+    uint32_t send_ops;
+    uint32_t pending_signaled;
+    int busy_poll;
+    int evfd;
+
+    /* Pre-initialized TX work request template (only 5 fields updated per send). */
+    struct ibv_sge tx_sge;
+    struct ibv_send_wr tx_wr;
+
+    /* Batched receive WR replenishment list (flushed every 64 completions). */
+    struct ibv_recv_wr *repost_head;
+    struct ibv_recv_wr *repost_tail;
+    uint32_t repost_count;
+    uint32_t cmd_send_cursor;
+
+    /* Cold management, MR, and control-plane fields. */
+    struct rdma_cm_id *cm_id;
+    struct rdma_event_channel *cm_channel;
+    struct ibv_comp_channel *comp_channel;
+    struct ibv_pd *pd;
+    int epoll_fd;
+    uint32_t send_length;
+
+    struct ibv_mr *send_mr;
+    struct ibv_mr *recv_mr;
+    valkey_rdma_cmd_t *cmd_buf;
+    struct ibv_mr *cmd_mr;
+
+    /* Pre-built receive WRs/SGEs indexed 0..VK_RDMA_MAX_WQE-1 (zero per-packet init). */
+    struct ibv_recv_wr *recv_wrs;
+    struct ibv_sge *recv_sges;
+
+    char last_error[256];
+};
+
+static inline int64_t monotonic_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000LL);
+}
+
+static inline int64_t monotonic_ms(void) {
+    return monotonic_us() / 1000LL;
+}
+
+static void conn_set_error(valkey_rdma_conn_t *conn, const char *fmt, ...) {
+    if (!conn) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(conn->last_error, sizeof(conn->last_error), fmt, ap);
+    va_end(ap);
+}
+
+static void copy_err_buf(char *err_buf, uint32_t err_buf_len, const char *msg) {
+    if (err_buf && err_buf_len > 0 && msg) {
+        snprintf(err_buf, err_buf_len, "%s", msg);
+    }
+}
+
+static int set_fd_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+        return -1;
+    }
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * epoll_add_fd
+ *      Register an FD into the connection's internal epoll instance using
+ *      level-triggered mode (EPOLLIN).
+ *
+ * Level-triggered mode is critical when conn->epoll_fd is nested inside an
+ * outer valkey_rdma_selector_t epoll FD (used by Netty's RdmaEventLoop):
+ * because every handler (handle_comp_channel, handle_cm_events, eventfd_ack)
+ * drains its FD completely to EAGAIN, level-triggered mode guarantees that a
+ * completion arriving during a userspace spin can never cause a missed edge
+ * and stall selector_poll().
+ */
+static int epoll_add_fd(int epfd, int fd) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = fd;
+    return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+}
+
+static inline void eventfd_kick(int evfd) {
+    uint64_t u = 1;
+    ssize_t r = write(evfd, &u, sizeof(u));
+    (void)r;
+}
+
+static inline void eventfd_ack(int evfd) {
+    uint64_t u = 0;
+    ssize_t r = read(evfd, &u, sizeof(u));
+    (void)r;
+}
+
+/*
+ * flush_recv_repost
+ *      Post all accumulated consumed receive WRs to the QP in a single
+ *      linked-list ibv_post_recv() doorbell.
+ */
+static inline int flush_recv_repost(valkey_rdma_conn_t *conn) {
+    if (LIKELY(conn->repost_count == 0)) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    struct ibv_recv_wr *bad_wr = NULL;
+    int rc = ibv_post_recv(conn->qp, conn->repost_head, &bad_wr);
+    conn->repost_head = NULL;
+    conn->repost_tail = NULL;
+    conn->repost_count = 0;
+    return LIKELY(rc == 0) ? VALKEY_RDMA_FFM_OK : VALKEY_RDMA_FFM_ERR;
+}
+
+/*
+ * enqueue_recv_repost
+ *      Append a pre-built receive WR (identified by its slot index 0..MAX_WQE-1)
+ *      to the deferred repost batch, flushing once VK_RDMA_RECV_REPOST_BATCH
+ *      WRs have accumulated.
+ */
+static inline int enqueue_recv_repost(valkey_rdma_conn_t *conn, uint32_t slot_idx) {
+    struct ibv_recv_wr *wr = &conn->recv_wrs[slot_idx];
+    wr->next = NULL;
+    if (conn->repost_tail) {
+        conn->repost_tail->next = wr;
+    } else {
+        conn->repost_head = wr;
+    }
+    conn->repost_tail = wr;
+    if (UNLIKELY(++conn->repost_count >= VK_RDMA_RECV_REPOST_BATCH)) {
+        return flush_recv_repost(conn);
+    }
+    return VALKEY_RDMA_FFM_OK;
+}
+
+static void destroy_io_buffers(valkey_rdma_conn_t *conn) {
+    if (conn->recv_mr) {
+        g_syms.ibv_dereg_mr(conn->recv_mr);
+        conn->recv_mr = NULL;
+    }
+    free(conn->recv_buf);
+    conn->recv_buf = NULL;
+
+    if (conn->send_mr) {
+        g_syms.ibv_dereg_mr(conn->send_mr);
+        conn->send_mr = NULL;
+    }
+    free(conn->send_buf);
+    conn->send_buf = NULL;
+    conn->send_length = 0;
+
+    if (conn->cmd_mr) {
+        g_syms.ibv_dereg_mr(conn->cmd_mr);
+        conn->cmd_mr = NULL;
+    }
+    free(conn->cmd_buf);
+    conn->cmd_buf = NULL;
+
+    free(conn->recv_wrs);
+    conn->recv_wrs = NULL;
+    free(conn->recv_sges);
+    conn->recv_sges = NULL;
+    conn->repost_head = NULL;
+    conn->repost_tail = NULL;
+    conn->repost_count = 0;
+}
+
+/*
+ * setup_io_buffers
+ *      Allocate page-aligned control and RX MRs, pre-build all 1024 receive
+ *      WR/SGE structs, and post them to the RQ in a single batched call.
+ */
+static int setup_io_buffers(valkey_rdma_conn_t *conn, uint32_t rx_buf_size) {
+    size_t cmd_bytes = sizeof(valkey_rdma_cmd_t) * VK_RDMA_MAX_WQE * 2;
+    if (posix_memalign((void **)&conn->cmd_buf, 4096, cmd_bytes) != 0) {
+        conn_set_error(conn, "RDMA: failed to allocate cmd buffer");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    memset(conn->cmd_buf, 0, cmd_bytes);
+
+    conn->recv_wrs = calloc(VK_RDMA_MAX_WQE, sizeof(struct ibv_recv_wr));
+    conn->recv_sges = calloc(VK_RDMA_MAX_WQE, sizeof(struct ibv_sge));
+    if (!conn->recv_wrs || !conn->recv_sges) {
+        conn_set_error(conn, "RDMA: failed to allocate recv WR arrays");
+        goto fail;
+    }
+
+    conn->cmd_mr = g_syms.ibv_reg_mr(conn->pd, conn->cmd_buf, cmd_bytes, IBV_ACCESS_LOCAL_WRITE);
+    if (!conn->cmd_mr) {
+        conn_set_error(conn, "RDMA: ibv_reg_mr(cmd_buf) failed: %s", strerror(errno));
+        goto fail;
+    }
+
+    /*
+     * Pre-initialize all 1024 receive WRs and link them into a single chain
+     * for initial posting. Store slot index (0..1023) in wr_id so poll_cq_drain
+     * can index both cmd_buf[idx] and recv_wrs[idx] in O(1).
+     */
+    for (uint32_t i = 0; i < VK_RDMA_MAX_WQE; i++) {
+        conn->recv_sges[i].addr = (uint64_t)(uintptr_t)(conn->cmd_buf + i);
+        conn->recv_sges[i].length = sizeof(valkey_rdma_cmd_t);
+        conn->recv_sges[i].lkey = conn->cmd_mr->lkey;
+
+        conn->recv_wrs[i].wr_id = (uint64_t)i;
+        conn->recv_wrs[i].sg_list = &conn->recv_sges[i];
+        conn->recv_wrs[i].num_sge = 1;
+        conn->recv_wrs[i].next = (i + 1U < VK_RDMA_MAX_WQE) ? &conn->recv_wrs[i + 1U] : NULL;
+    }
+
+    struct ibv_recv_wr *bad_wr = NULL;
+    if (ibv_post_recv(conn->qp, &conn->recv_wrs[0], &bad_wr) != 0) {
+        conn_set_error(conn, "RDMA: initial batched ibv_post_recv failed");
+        goto fail;
+    }
+
+    for (int i = VK_RDMA_MAX_WQE; i < VK_RDMA_MAX_WQE * 2; i++) {
+        conn->cmd_buf[i].keepalive.opcode = VK_RDMA_INVALID_OPCODE;
+    }
+
+    uint32_t rx_len = rx_buf_size > 0 ? rx_buf_size : VALKEY_RDMA_DEFAULT_RX_LEN;
+    if (posix_memalign((void **)&conn->recv_buf, 4096, rx_len) != 0) {
+        conn_set_error(conn, "RDMA: failed to allocate RX buffer (%u bytes)", rx_len);
+        goto fail;
+    }
+    memset(conn->recv_buf, 0, rx_len);
+    conn->state.recv_length = rx_len;
+    conn->state.rx_generation++;
+
+    int rx_access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
+    conn->recv_mr = g_syms.ibv_reg_mr(conn->pd, conn->recv_buf, rx_len, rx_access);
+    if (!conn->recv_mr) {
+        conn_set_error(conn, "RDMA: ibv_reg_mr(recv_buf) failed: %s", strerror(errno));
+        goto fail;
+    }
+
+    return VALKEY_RDMA_FFM_OK;
+
+fail:
+    destroy_io_buffers(conn);
+    return VALKEY_RDMA_FFM_ERR;
+}
+
+static void init_tx_wr_template(valkey_rdma_conn_t *conn) {
+    conn->tx_sge.lkey = conn->send_mr->lkey;
+
+    memset(&conn->tx_wr, 0, sizeof(conn->tx_wr));
+    conn->tx_wr.wr_id = 0;
+    conn->tx_wr.next = NULL;
+    conn->tx_wr.sg_list = &conn->tx_sge;
+    conn->tx_wr.num_sge = 1;
+    conn->tx_wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+    conn->tx_wr.wr.rdma.rkey = conn->tx_rkey;
+}
+
+static int adjust_send_buf(valkey_rdma_conn_t *conn, uint32_t length) {
+    if (LIKELY(length == conn->send_length && conn->send_buf != NULL)) {
+        /* Update rkey in the pre-populated TX WR template in case peer rotated MR. */
+        conn->tx_wr.wr.rdma.rkey = conn->tx_rkey;
+        return VALKEY_RDMA_FFM_OK;
+    }
+
+    if (conn->send_mr) {
+        g_syms.ibv_dereg_mr(conn->send_mr);
+        conn->send_mr = NULL;
+    }
+    free(conn->send_buf);
+    conn->send_buf = NULL;
+    conn->send_length = 0;
+
+    if (posix_memalign((void **)&conn->send_buf, 4096, length) != 0) {
+        conn_set_error(conn, "RDMA: failed to allocate TX buffer (%u bytes)", length);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    memset(conn->send_buf, 0, length);
+
+    int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
+    conn->send_mr = g_syms.ibv_reg_mr(conn->pd, conn->send_buf, length, access);
+    if (!conn->send_mr) {
+        conn_set_error(conn, "RDMA: ibv_reg_mr(send_buf) failed: %s", strerror(errno));
+        free(conn->send_buf);
+        conn->send_buf = NULL;
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    conn->send_length = length;
+    conn->state.tx_generation++;
+    init_tx_wr_template(conn);
+    return VALKEY_RDMA_FFM_OK;
+}
+
+static int send_control_cmd(valkey_rdma_conn_t *conn, const valkey_rdma_cmd_t *cmd) {
+    valkey_rdma_cmd_t *slot = NULL;
+    for (int n = 0; n < VK_RDMA_MAX_WQE; n++) {
+        uint32_t idx = VK_RDMA_MAX_WQE + ((conn->cmd_send_cursor + (uint32_t)n) % VK_RDMA_MAX_WQE);
+        if (conn->cmd_buf[idx].keepalive.opcode == VK_RDMA_INVALID_OPCODE) {
+            slot = &conn->cmd_buf[idx];
+            conn->cmd_send_cursor = (conn->cmd_send_cursor + (uint32_t)n + 1U) % VK_RDMA_MAX_WQE;
+            break;
+        }
+    }
+
+    if (UNLIKELY(!slot)) {
+        conn_set_error(conn, "RDMA: no free control command slots");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    memcpy(slot, cmd, sizeof(valkey_rdma_cmd_t));
+
+    struct ibv_sge sge;
+    sge.addr = (uint64_t)(uintptr_t)slot;
+    sge.length = sizeof(valkey_rdma_cmd_t);
+    sge.lkey = conn->cmd_mr->lkey;
+
+    struct ibv_send_wr wr;
+    struct ibv_send_wr *bad_wr = NULL;
+    memset(&wr, 0, sizeof(wr));
+    wr.wr_id = (uint64_t)(uintptr_t)slot;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = IBV_WR_SEND;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    if (sizeof(valkey_rdma_cmd_t) <= conn->max_inline_data) {
+        wr.send_flags |= IBV_SEND_INLINE;
+    }
+
+    int rc = ibv_post_send(conn->qp, &wr, &bad_wr);
+    if (UNLIKELY(rc != 0)) {
+        slot->keepalive.opcode = VK_RDMA_INVALID_OPCODE;
+        conn_set_error(conn, "RDMA: ibv_post_send(cmd) failed: %d", rc);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    return VALKEY_RDMA_FFM_OK;
+}
+
+static int register_rx_memory(valkey_rdma_conn_t *conn) {
+    valkey_rdma_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+
+    cmd.memory.opcode = htons(VK_RDMA_OP_REGISTER_XFER_MEMORY);
+    cmd.memory.addr = htobe64((uint64_t)(uintptr_t)conn->recv_buf);
+    cmd.memory.length = htonl(conn->state.recv_length);
+    cmd.memory.key = htonl(conn->recv_mr->rkey);
+
+    conn->state.rx_offset = 0;
+    conn->state.recv_offset = 0;
+
+    return send_control_cmd(conn, &cmd);
+}
+
+static int handle_recv_cmd(valkey_rdma_conn_t *conn, uint32_t slot_idx, uint32_t byte_len) {
+    valkey_rdma_cmd_t *cmd = &conn->cmd_buf[slot_idx];
+    if (UNLIKELY(byte_len != sizeof(valkey_rdma_cmd_t))) {
+        conn_set_error(conn, "RDMA: corrupted control command length %u", byte_len);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    uint16_t op = ntohs(cmd->keepalive.opcode);
+    switch (op) {
+    case VK_RDMA_OP_REGISTER_XFER_MEMORY: {
+        uint64_t remote_addr = be64toh(cmd->memory.addr);
+        uint32_t remote_len = ntohl(cmd->memory.length);
+        uint32_t remote_key = ntohl(cmd->memory.key);
+        if (UNLIKELY(remote_len == 0)) {
+            conn_set_error(conn, "RDMA: server advertised zero-length TX buffer");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        conn->remote_tx_addr = remote_addr;
+        conn->state.tx_length = remote_len;
+        conn->tx_rkey = remote_key;
+        conn->state.tx_offset = 0;
+        if (UNLIKELY(adjust_send_buf(conn, remote_len) != VALKEY_RDMA_FFM_OK)) {
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        break;
+    }
+    case VK_RDMA_OP_KEEPALIVE:
+        break;
+    default:
+        conn_set_error(conn, "RDMA: unknown control opcode %u", op);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    return enqueue_recv_repost(conn, slot_idx);
+}
+
+/*
+ * poll_cq_drain
+ *      Drain available completions from the CQ in userspace (no syscalls).
+ *
+ * Consumed receive WRs are queued onto the deferred batch list and posted
+ * once every VK_RDMA_RECV_REPOST_BATCH (64) completions, removing the per-
+ * packet ibv_post_recv() doorbell overhead from the latency critical path.
+ */
+static inline int poll_cq_drain(valkey_rdma_conn_t *conn) {
+    struct ibv_wc wcs[VK_RDMA_CQ_BATCH];
+
+    for (;;) {
+        int n = ibv_poll_cq(conn->cq, VK_RDMA_CQ_BATCH, wcs);
+        if (n == 0) {
+            return VALKEY_RDMA_FFM_OK;
+        }
+        if (UNLIKELY(n < 0)) {
+            conn->state.connected = 0;
+            conn_set_error(conn, "RDMA: ibv_poll_cq failed");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+
+        for (int i = 0; i < n; i++) {
+            struct ibv_wc *wc = &wcs[i];
+            if (UNLIKELY(wc->status != IBV_WC_SUCCESS)) {
+                conn->state.connected = 0;
+                if (wc->status == IBV_WC_WR_FLUSH_ERR) {
+                    conn_set_error(conn, "RDMA: connection closed (WR_FLUSH_ERR)");
+                    return VALKEY_RDMA_FFM_EOF;
+                }
+                conn_set_error(conn, "RDMA: WC error status=%d opcode=%d", wc->status, wc->opcode);
+                return VALKEY_RDMA_FFM_ERR;
+            }
+
+            if (LIKELY(wc->opcode == IBV_WC_RECV_RDMA_WITH_IMM)) {
+                uint32_t data_len = ntohl(wc->imm_data);
+                if (UNLIKELY(data_len > conn->state.recv_length - conn->state.rx_offset)) {
+                    conn->state.connected = 0;
+                    conn_set_error(conn, "RDMA: RX buffer overflow (%u + %u > %u)",
+                                   conn->state.rx_offset, data_len, conn->state.recv_length);
+                    return VALKEY_RDMA_FFM_ERR;
+                }
+                conn->state.rx_offset += data_len;
+                if (UNLIKELY(enqueue_recv_repost(conn, (uint32_t)wc->wr_id) != VALKEY_RDMA_FFM_OK)) {
+                    conn->state.connected = 0;
+                    conn_set_error(conn, "RDMA: batched repost recv failed");
+                    return VALKEY_RDMA_FFM_ERR;
+                }
+            } else if (wc->opcode == IBV_WC_RECV) {
+                if (UNLIKELY(handle_recv_cmd(conn, (uint32_t)wc->wr_id, wc->byte_len) != VALKEY_RDMA_FFM_OK)) {
+                    conn->state.connected = 0;
+                    return VALKEY_RDMA_FFM_ERR;
+                }
+            } else if (wc->opcode == IBV_WC_RDMA_WRITE) {
+                if (conn->pending_signaled > 0) {
+                    conn->pending_signaled--;
+                }
+            } else if (wc->opcode == IBV_WC_SEND) {
+                valkey_rdma_cmd_t *cmd = (valkey_rdma_cmd_t *)(uintptr_t)wc->wr_id;
+                cmd->keepalive.opcode = VK_RDMA_INVALID_OPCODE;
+            } else {
+                conn->state.connected = 0;
+                conn_set_error(conn, "RDMA: unexpected WC opcode %d", wc->opcode);
+                return VALKEY_RDMA_FFM_ERR;
+            }
+        }
+
+        if (LIKELY(n < VK_RDMA_CQ_BATCH)) {
+            return VALKEY_RDMA_FFM_OK;
+        }
+    }
+}
+
+static int handle_comp_channel(valkey_rdma_conn_t *conn) {
+    struct ibv_cq *ev_cq = NULL;
+    void *ev_ctx = NULL;
+    unsigned int ack_count = 0;
+
+    while (g_syms.ibv_get_cq_event(conn->comp_channel, &ev_cq, &ev_ctx) == 0) {
+        ack_count++;
+    }
+
+    if (ack_count == 0 && errno != EAGAIN) {
+        conn_set_error(conn, "RDMA: ibv_get_cq_event failed: %s", strerror(errno));
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    if (ack_count > 0) {
+        g_syms.ibv_ack_cq_events(conn->cq, ack_count);
+        if (ibv_req_notify_cq(conn->cq, 0) != 0) {
+            conn_set_error(conn, "RDMA: ibv_req_notify_cq failed");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+    }
+
+    return poll_cq_drain(conn);
+}
+
+static int setup_qp_and_connect(valkey_rdma_conn_t *conn, struct rdma_cm_id *cm_id, uint32_t rx_buf_size) {
+    conn->pd = g_syms.ibv_alloc_pd(cm_id->verbs);
+    if (!conn->pd) {
+        conn_set_error(conn, "RDMA: ibv_alloc_pd failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    conn->comp_channel = g_syms.ibv_create_comp_channel(cm_id->verbs);
+    if (!conn->comp_channel) {
+        conn_set_error(conn, "RDMA: ibv_create_comp_channel failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    if (set_fd_nonblock(conn->comp_channel->fd) != 0) {
+        conn_set_error(conn, "RDMA: set comp_channel nonblock failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    if (epoll_add_fd(conn->epoll_fd, conn->comp_channel->fd) != 0) {
+        conn_set_error(conn, "RDMA: epoll_ctl(comp_channel) failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    conn->cq = g_syms.ibv_create_cq(cm_id->verbs, VK_RDMA_MAX_WQE * 2, conn, conn->comp_channel, 0);
+    if (!conn->cq) {
+        conn_set_error(conn, "RDMA: ibv_create_cq failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    if (ibv_req_notify_cq(conn->cq, 0) != 0) {
+        conn_set_error(conn, "RDMA: ibv_req_notify_cq failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    struct ibv_qp_init_attr qp_attr;
+    memset(&qp_attr, 0, sizeof(qp_attr));
+    qp_attr.send_cq = conn->cq;
+    qp_attr.recv_cq = conn->cq;
+    qp_attr.qp_type = IBV_QPT_RC;
+    qp_attr.cap.max_send_wr = VK_RDMA_MAX_WQE;
+    qp_attr.cap.max_recv_wr = VK_RDMA_MAX_WQE;
+    qp_attr.cap.max_send_sge = 1;
+    qp_attr.cap.max_recv_sge = 1;
+    qp_attr.cap.max_inline_data = VK_RDMA_DESIRED_INLINE;
+
+    if (g_syms.rdma_create_qp(cm_id, conn->pd, &qp_attr) != 0) {
+        qp_attr.cap.max_inline_data = 0;
+        if (g_syms.rdma_create_qp(cm_id, conn->pd, &qp_attr) != 0) {
+            conn_set_error(conn, "RDMA: rdma_create_qp failed: %s", strerror(errno));
+            return VALKEY_RDMA_FFM_ERR;
+        }
+    }
+    conn->qp = cm_id->qp;
+    conn->max_inline_data = qp_attr.cap.max_inline_data;
+
+    if (setup_io_buffers(conn, rx_buf_size) != VALKEY_RDMA_FFM_OK) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    struct rdma_conn_param param;
+    memset(&param, 0, sizeof(param));
+    param.responder_resources = 1;
+    param.initiator_depth = 1;
+    param.retry_count = 7;
+    param.rnr_retry_count = 7;
+
+    if (g_syms.rdma_connect(cm_id, &param) != 0) {
+        conn_set_error(conn, "RDMA: rdma_connect failed: %s", strerror(errno));
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    return VALKEY_RDMA_FFM_OK;
+}
+
+static int handle_cm_events(valkey_rdma_conn_t *conn, uint32_t rx_buf_size, int32_t route_timeout_ms) {
+    struct rdma_cm_event *ev = NULL;
+    int rc = VALKEY_RDMA_FFM_OK;
+
+    while (g_syms.rdma_get_cm_event(conn->cm_channel, &ev) == 0) {
+        enum rdma_cm_event_type type = ev->event;
+        struct rdma_cm_id *id = ev->id;
+        int status = ev->status;
+
+        switch (type) {
+        case RDMA_CM_EVENT_ADDR_RESOLVED: {
+            int tmo = route_timeout_ms;
+            if (tmo <= 0 || tmo > 1000) {
+                tmo = 1000;
+            }
+            if (g_syms.rdma_resolve_route(id, tmo) != 0) {
+                conn_set_error(conn, "RDMA: rdma_resolve_route failed: %s", strerror(errno));
+                rc = VALKEY_RDMA_FFM_ERR;
+            }
+            break;
+        }
+        case RDMA_CM_EVENT_ROUTE_RESOLVED:
+            rc = setup_qp_and_connect(conn, id, rx_buf_size);
+            break;
+        case RDMA_CM_EVENT_ESTABLISHED:
+            conn->state.connected = 1;
+            rc = register_rx_memory(conn);
+            break;
+        case RDMA_CM_EVENT_DISCONNECTED:
+            conn->state.connected = 0;
+            conn_set_error(conn, "RDMA: peer disconnected");
+            rc = VALKEY_RDMA_FFM_EOF;
+            break;
+        case RDMA_CM_EVENT_REJECTED:
+        case RDMA_CM_EVENT_UNREACHABLE:
+        case RDMA_CM_EVENT_CONNECT_ERROR:
+        case RDMA_CM_EVENT_ADDR_ERROR:
+        case RDMA_CM_EVENT_ROUTE_ERROR:
+        case RDMA_CM_EVENT_TIMEWAIT_EXIT:
+        default:
+            conn->state.connected = 0;
+            conn_set_error(conn, "RDMA: CM event %s (status=%d)",
+                           g_syms.rdma_event_str(type), status);
+            rc = VALKEY_RDMA_FFM_ERR;
+            break;
+        }
+
+        g_syms.rdma_ack_cm_event(ev);
+        if (rc != VALKEY_RDMA_FFM_OK) {
+            break;
+        }
+    }
+
+    return rc;
+}
+
+static int wait_epoll_events(valkey_rdma_conn_t *conn, int32_t timeout_ms) {
+    struct epoll_event events[4];
+    int n;
+
+    for (;;) {
+        n = epoll_wait(conn->epoll_fd, events, 4, timeout_ms);
+        if (n > 0) {
+            break;
+        }
+        if (n == 0) {
+            return timeout_ms == 0 ? VALKEY_RDMA_FFM_OK : VALKEY_RDMA_FFM_TIMEOUT;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        conn_set_error(conn, "RDMA: epoll_wait failed: %s", strerror(errno));
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    for (int i = 0; i < n; i++) {
+        int fd = events[i].data.fd;
+        if (conn->comp_channel && fd == conn->comp_channel->fd) {
+            int rc = handle_comp_channel(conn);
+            if (rc != VALKEY_RDMA_FFM_OK) {
+                return rc;
+            }
+        } else if (fd == conn->evfd) {
+            eventfd_ack(conn->evfd);
+        } else if (conn->cm_channel && fd == conn->cm_channel->fd) {
+            int rc = handle_cm_events(conn, conn->state.recv_length, 0);
+            if (rc != VALKEY_RDMA_FFM_OK) {
+                return rc;
+            }
+        }
+    }
+
+    return VALKEY_RDMA_FFM_OK;
+}
+
+/*-------------------------------------------------------------------------
+ * Public Connection Lifecycle API
+ *-------------------------------------------------------------------------
+ */
+
+valkey_rdma_conn_t *valkey_rdma_connect(const char *host,
+                                        int32_t port,
+                                        const char *src_addr,
+                                        uint32_t rx_buf_size,
+                                        int32_t timeout_ms,
+                                        int32_t busy_poll,
+                                        char *err_buf,
+                                        uint32_t err_buf_len) {
+    if (!host || port <= 0 || port > 65535) {
+        copy_err_buf(err_buf, err_buf_len, "RDMA: invalid host or port");
+        return NULL;
+    }
+
+    if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK) {
+        copy_err_buf(err_buf, err_buf_len, "RDMA: librdmacm.so.1 / libibverbs.so.1 not available");
+        return NULL;
+    }
+
+    if (timeout_ms <= 0) {
+        timeout_ms = 5000;
+    }
+
+    /* Cache-line align the connection struct so `state` sits on cache line 0. */
+    valkey_rdma_conn_t *conn = NULL;
+    if (posix_memalign((void **)&conn, 64, sizeof(*conn)) != 0 || !conn) {
+        copy_err_buf(err_buf, err_buf_len, "RDMA: out of memory");
+        return NULL;
+    }
+    memset(conn, 0, sizeof(*conn));
+    conn->epoll_fd = -1;
+    conn->evfd = -1;
+    conn->busy_poll = busy_poll ? 1 : 0;
+
+    struct rdma_addrinfo hints;
+    struct rdma_addrinfo *addrinfo = NULL;
+    char port_str[16];
+    int64_t deadline = monotonic_ms() + timeout_ms;
+
+    conn->cm_channel = g_syms.rdma_create_event_channel();
+    if (!conn->cm_channel) {
+        conn_set_error(conn, "RDMA: rdma_create_event_channel failed: %s", strerror(errno));
+        goto fail;
+    }
+
+    if (set_fd_nonblock(conn->cm_channel->fd) != 0) {
+        conn_set_error(conn, "RDMA: set cm_channel nonblock failed");
+        goto fail;
+    }
+
+    if (g_syms.rdma_create_id(conn->cm_channel, &conn->cm_id, conn, RDMA_PS_TCP) != 0) {
+        conn_set_error(conn, "RDMA: rdma_create_id failed: %s", strerror(errno));
+        goto fail;
+    }
+
+    if (src_addr && src_addr[0] != '\0') {
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_flags = RAI_PASSIVE;
+        hints.ai_port_space = RDMA_PS_TCP;
+        if (g_syms.rdma_getaddrinfo(src_addr, "0", &hints, &addrinfo) != 0) {
+            conn_set_error(conn, "RDMA: rdma_getaddrinfo(src=%s) failed: %s", src_addr, strerror(errno));
+            goto fail;
+        }
+        if (g_syms.rdma_bind_addr(conn->cm_id, addrinfo->ai_src_addr) != 0) {
+            conn_set_error(conn, "RDMA: rdma_bind_addr(%s) failed: %s", src_addr, strerror(errno));
+            goto fail;
+        }
+        g_syms.rdma_freeaddrinfo(addrinfo);
+        addrinfo = NULL;
+    }
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_port_space = RDMA_PS_TCP;
+    snprintf(port_str, sizeof(port_str), "%d", port);
+    if (g_syms.rdma_getaddrinfo(host, port_str, &hints, &addrinfo) != 0) {
+        conn_set_error(conn, "RDMA: rdma_getaddrinfo(%s:%d) failed: %s", host, port, strerror(errno));
+        goto fail;
+    }
+
+    conn->evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (conn->evfd < 0) {
+        conn_set_error(conn, "RDMA: eventfd failed");
+        goto fail;
+    }
+
+    conn->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (conn->epoll_fd < 0) {
+        conn_set_error(conn, "RDMA: epoll_create1 failed");
+        goto fail;
+    }
+
+    if (epoll_add_fd(conn->epoll_fd, conn->evfd) != 0 ||
+        epoll_add_fd(conn->epoll_fd, conn->cm_channel->fd) != 0) {
+        conn_set_error(conn, "RDMA: epoll_ctl add failed");
+        goto fail;
+    }
+
+    int64_t rem = deadline - monotonic_ms();
+    if (rem <= 0) {
+        conn_set_error(conn, "RDMA: connect timeout");
+        goto fail;
+    }
+
+    if (g_syms.rdma_resolve_addr(conn->cm_id, NULL, addrinfo->ai_dst_addr, (int)rem) != 0) {
+        conn_set_error(conn, "RDMA: rdma_resolve_addr(%s:%d) failed: %s", host, port, strerror(errno));
+        goto fail;
+    }
+
+    while (!conn->state.connected) {
+        rem = deadline - monotonic_ms();
+        if (rem <= 0) {
+            conn_set_error(conn, "RDMA: connect timeout waiting for ESTABLISHED");
+            goto fail;
+        }
+
+        struct epoll_event ev;
+        int n = epoll_wait(conn->epoll_fd, &ev, 1, (int)rem);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            conn_set_error(conn, "RDMA: epoll_wait(connect) failed: %s", strerror(errno));
+            goto fail;
+        }
+        if (n == 0) {
+            conn_set_error(conn, "RDMA: connect timeout");
+            goto fail;
+        }
+
+        if (ev.data.fd == conn->cm_channel->fd) {
+            int rc = handle_cm_events(conn, rx_buf_size, (int32_t)rem);
+            if (rc != VALKEY_RDMA_FFM_OK) {
+                goto fail;
+            }
+        }
+    }
+
+    while (conn->state.tx_length == 0) {
+        if (poll_cq_drain(conn) != VALKEY_RDMA_FFM_OK) {
+            goto fail;
+        }
+        if (conn->state.tx_length > 0) {
+            break;
+        }
+
+        rem = deadline - monotonic_ms();
+        if (rem <= 0) {
+            conn_set_error(conn, "RDMA: timeout waiting for server RegisterXferMemory");
+            goto fail;
+        }
+
+        int rc = wait_epoll_events(conn, (int32_t)rem);
+        if (rc != VALKEY_RDMA_FFM_OK) {
+            goto fail;
+        }
+    }
+
+    if (addrinfo) {
+        g_syms.rdma_freeaddrinfo(addrinfo);
+    }
+    return conn;
+
+fail:
+    copy_err_buf(err_buf, err_buf_len, conn->last_error);
+    if (addrinfo) {
+        g_syms.rdma_freeaddrinfo(addrinfo);
+    }
+    valkey_rdma_close(conn);
+    return NULL;
+}
+
+void valkey_rdma_close(valkey_rdma_conn_t *conn) {
+    if (!conn) {
+        return;
+    }
+
+    if (conn->cq) {
+        (void)poll_cq_drain(conn);
+    }
+
+    if (conn->cm_id && conn->state.connected) {
+        g_syms.rdma_disconnect(conn->cm_id);
+        conn->state.connected = 0;
+    }
+
+    if (conn->qp) {
+        g_syms.ibv_destroy_qp(conn->qp);
+        conn->qp = NULL;
+        if (conn->cm_id) {
+            conn->cm_id->qp = NULL;
+        }
+    }
+
+    if (conn->cq) {
+        g_syms.ibv_destroy_cq(conn->cq);
+        conn->cq = NULL;
+    }
+
+    destroy_io_buffers(conn);
+
+    if (conn->comp_channel) {
+        g_syms.ibv_destroy_comp_channel(conn->comp_channel);
+        conn->comp_channel = NULL;
+    }
+
+    if (conn->pd) {
+        g_syms.ibv_dealloc_pd(conn->pd);
+        conn->pd = NULL;
+    }
+
+    if (conn->cm_id) {
+        g_syms.rdma_destroy_id(conn->cm_id);
+        conn->cm_id = NULL;
+    }
+
+    if (conn->cm_channel) {
+        g_syms.rdma_destroy_event_channel(conn->cm_channel);
+        conn->cm_channel = NULL;
+    }
+
+    if (conn->evfd >= 0) {
+        close(conn->evfd);
+        conn->evfd = -1;
+    }
+
+    if (conn->epoll_fd >= 0) {
+        close(conn->epoll_fd);
+        conn->epoll_fd = -1;
+    }
+
+    free(conn);
+}
+
+int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn) {
+    return (conn && conn->state.connected) ? 1 : 0;
+}
+
+const char *valkey_rdma_last_error(valkey_rdma_conn_t *conn) {
+    if (!conn) {
+        return "null connection";
+    }
+    return conn->last_error;
+}
+
+/*-------------------------------------------------------------------------
+ * Zero-Copy TX & Fused TX+RX Hot-Path API
+ *-------------------------------------------------------------------------
+ */
+
+int64_t valkey_rdma_tx_acquire(valkey_rdma_conn_t *conn, void **out_ptr, int32_t timeout_ms) {
+    if (UNLIKELY(!conn || !conn->state.connected)) {
+        return VALKEY_RDMA_FFM_EOF;
+    }
+
+    if (LIKELY(conn->state.tx_offset < conn->state.tx_length)) {
+        if (out_ptr) {
+            *out_ptr = conn->send_buf + conn->state.tx_offset;
+        }
+        return (int64_t)(conn->state.tx_length - conn->state.tx_offset);
+    }
+
+    int rc = poll_cq_drain(conn);
+    if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+        return rc;
+    }
+
+    if (conn->state.tx_offset < conn->state.tx_length) {
+        if (out_ptr) {
+            *out_ptr = conn->send_buf + conn->state.tx_offset;
+        }
+        return (int64_t)(conn->state.tx_length - conn->state.tx_offset);
+    }
+
+    if (timeout_ms == 0) {
+        return 0;
+    }
+
+    int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
+    while (conn->state.tx_offset >= conn->state.tx_length) {
+        if (conn->busy_poll) {
+            rc = poll_cq_drain(conn);
+            if (rc != VALKEY_RDMA_FFM_OK) {
+                return rc;
+            }
+            if (conn->state.tx_offset < conn->state.tx_length) {
+                break;
+            }
+            if (monotonic_ms() >= deadline) {
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            CPU_RELAX();
+        } else {
+            int64_t rem = deadline - monotonic_ms();
+            if (rem <= 0) {
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            if (ibv_req_notify_cq(conn->cq, 0) != 0) {
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            rc = poll_cq_drain(conn);
+            if (rc != VALKEY_RDMA_FFM_OK) {
+                return rc;
+            }
+            if (conn->state.tx_offset < conn->state.tx_length) {
+                break;
+            }
+            rc = wait_epoll_events(conn, (int32_t)rem);
+            if (rc != VALKEY_RDMA_FFM_OK) {
+                return rc;
+            }
+        }
+    }
+
+    if (out_ptr) {
+        *out_ptr = conn->send_buf + conn->state.tx_offset;
+    }
+    return (int64_t)(conn->state.tx_length - conn->state.tx_offset);
+}
+
+/*
+ * tx_post_inline
+ *      Fast-path internal send helper using pre-populated tx_sge / tx_wr
+ *      templates. Only 5 fields are updated before ringing the TX doorbell.
+ */
+static inline int32_t tx_post_inline(valkey_rdma_conn_t *conn, uint32_t length) {
+    if (UNLIKELY(!conn || !conn->state.connected)) {
+        return VALKEY_RDMA_FFM_EOF;
+    }
+    if (UNLIKELY(length == 0)) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    if (UNLIKELY(length > conn->state.tx_length - conn->state.tx_offset)) {
+        conn_set_error(conn, "RDMA: tx_commit length %u exceeds available %u",
+                       length, conn->state.tx_length - conn->state.tx_offset);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    if (UNLIKELY(conn->pending_signaled >= (VK_RDMA_MAX_WQE / (VK_RDMA_SIGNAL_MASK + 1U)) / 2U)) {
+        int rc = poll_cq_drain(conn);
+        if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+            return rc;
+        }
+    }
+
+    uint32_t off = conn->state.tx_offset;
+    conn->tx_sge.addr = (uint64_t)(uintptr_t)(conn->send_buf + off);
+    conn->tx_sge.length = length;
+    conn->tx_wr.imm_data = htonl(length);
+    conn->tx_wr.wr.rdma.remote_addr = conn->remote_tx_addr + off;
+
+    unsigned int flags = (length <= conn->max_inline_data) ? IBV_SEND_INLINE : 0;
+    if (UNLIKELY((++conn->send_ops & VK_RDMA_SIGNAL_MASK) == 0)) {
+        flags |= IBV_SEND_SIGNALED;
+        conn->pending_signaled++;
+    }
+    conn->tx_wr.send_flags = flags;
+
+    struct ibv_send_wr *bad_wr = NULL;
+    int rc = ibv_post_send(conn->qp, &conn->tx_wr, &bad_wr);
+    if (UNLIKELY(rc != 0)) {
+        conn->state.connected = 0;
+        conn_set_error(conn, "RDMA: ibv_post_send(RDMA_WRITE_WITH_IMM) failed: %d", rc);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    conn->state.tx_offset = off + length;
+    return VALKEY_RDMA_FFM_OK;
+}
+
+int32_t valkey_rdma_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
+    int32_t rc = tx_post_inline(conn, length);
+    if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+        return rc;
+    }
+    if (!conn->busy_poll && conn->state.recv_offset < conn->state.rx_offset) {
+        eventfd_kick(conn->evfd);
+    }
+    return VALKEY_RDMA_FFM_OK;
+}
+
+/*
+ * valkey_rdma_rx_poll_spin
+ *      FFM critical-safe bounded userspace CQ spin.
+ *
+ * Polls ibv_poll_cq() up to `max_spins` times without crossing back into Java,
+ * returning immediately once any unread RX bytes are present.
+ */
+int64_t valkey_rdma_rx_poll_spin(valkey_rdma_conn_t *conn, int32_t max_spins) {
+    if (UNLIKELY(!conn)) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (conn->state.recv_offset < conn->state.rx_offset) {
+        return (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+    }
+    if (max_spins < 1) {
+        max_spins = 1;
+    }
+
+    for (int32_t i = 0; i < max_spins; i++) {
+        int rc = poll_cq_drain(conn);
+        if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+            return rc;
+        }
+        if (conn->state.recv_offset < conn->state.rx_offset) {
+            return (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+        }
+        if (UNLIKELY(!conn->state.connected)) {
+            return VALKEY_RDMA_FFM_EOF;
+        }
+        CPU_RELAX();
+    }
+    return 0;
+}
+
+/*
+ * valkey_rdma_tx_commit_and_poll
+ *      Fused TX doorbell + bounded userspace CQ spin in a single critical FFM
+ *      downcall. Cuts synchronous Valkey RTT down to 1 FFM transition total.
+ */
+int64_t valkey_rdma_tx_commit_and_poll(valkey_rdma_conn_t *conn, uint32_t length, int32_t max_spins) {
+    int32_t rc = tx_post_inline(conn, length);
+    if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+        return (int64_t)rc;
+    }
+    return valkey_rdma_rx_poll_spin(conn, max_spins);
+}
+
+int64_t valkey_rdma_write(valkey_rdma_conn_t *conn, const void *data, uint32_t length, int32_t timeout_ms) {
+    if (UNLIKELY(!conn || !conn->state.connected)) {
+        return VALKEY_RDMA_FFM_EOF;
+    }
+    if (length == 0) {
+        return 0;
+    }
+
+    const uint8_t *src = (const uint8_t *)data;
+    uint32_t written = 0;
+
+    while (written < length) {
+        void *dst = NULL;
+        int64_t avail = valkey_rdma_tx_acquire(conn, &dst, timeout_ms);
+        if (avail < 0) {
+            return avail;
+        }
+        if (avail == 0) {
+            return (int64_t)written;
+        }
+
+        uint32_t chunk = length - written;
+        if ((int64_t)chunk > avail) {
+            chunk = (uint32_t)avail;
+        }
+
+        memcpy(dst, src + written, chunk);
+        int rc = valkey_rdma_tx_commit(conn, chunk);
+        if (rc != VALKEY_RDMA_FFM_OK) {
+            return rc;
+        }
+
+        written += chunk;
+    }
+
+    return (int64_t)written;
+}
+
+/*-------------------------------------------------------------------------
+ * Zero-Copy RX API
+ *-------------------------------------------------------------------------
+ */
+
+int64_t valkey_rdma_rx_poll(valkey_rdma_conn_t *conn) {
+    if (UNLIKELY(!conn)) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    int rc = poll_cq_drain(conn);
+    if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+        return rc;
+    }
+    if (conn->state.recv_offset < conn->state.rx_offset) {
+        return (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+    }
+    return LIKELY(conn->state.connected) ? 0 : VALKEY_RDMA_FFM_EOF;
+}
+
+int64_t valkey_rdma_rx_wait(valkey_rdma_conn_t *conn, int32_t timeout_ms, int32_t spin_us) {
+    if (UNLIKELY(!conn)) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    int64_t avail = valkey_rdma_rx_poll(conn);
+    if (avail != 0) {
+        return avail;
+    }
+
+    if (spin_us > 0) {
+        int64_t spin_deadline = monotonic_us() + spin_us;
+        for (;;) {
+            avail = valkey_rdma_rx_poll_spin(conn, 64);
+            if (avail != 0) {
+                return avail;
+            }
+            if (monotonic_us() >= spin_deadline) {
+                break;
+            }
+        }
+    }
+
+    if (timeout_ms == 0) {
+        return 0;
+    }
+
+    int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 30000);
+    for (;;) {
+        if (ibv_req_notify_cq(conn->cq, 0) != 0) {
+            conn_set_error(conn, "RDMA: ibv_req_notify_cq failed");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+
+        avail = valkey_rdma_rx_poll(conn);
+        if (avail != 0) {
+            return avail;
+        }
+
+        int64_t rem = deadline - monotonic_ms();
+        if (rem <= 0) {
+            return VALKEY_RDMA_FFM_TIMEOUT;
+        }
+
+        int rc = wait_epoll_events(conn, (int32_t)rem);
+        if (rc != VALKEY_RDMA_FFM_OK) {
+            return rc;
+        }
+
+        if (conn->state.recv_offset < conn->state.rx_offset) {
+            return (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+        }
+        if (!conn->state.connected) {
+            return VALKEY_RDMA_FFM_EOF;
+        }
+    }
+}
+
+int32_t valkey_rdma_rx_consume(valkey_rdma_conn_t *conn, uint32_t consumed) {
+    if (UNLIKELY(!conn)) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (UNLIKELY(consumed > conn->state.rx_offset - conn->state.recv_offset)) {
+        conn_set_error(conn, "RDMA: rx_consume %u exceeds available %u",
+                       consumed, conn->state.rx_offset - conn->state.recv_offset);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    conn->state.recv_offset += consumed;
+
+    if (UNLIKELY(conn->state.recv_offset == conn->state.recv_length)) {
+        /* Flush any deferred recv WRs before granting the next RX buffer cycle. */
+        if (UNLIKELY(flush_recv_repost(conn) != VALKEY_RDMA_FFM_OK)) {
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        return register_rx_memory(conn);
+    }
+
+    return VALKEY_RDMA_FFM_OK;
+}
+
+int64_t valkey_rdma_process_events(valkey_rdma_conn_t *conn) {
+    if (UNLIKELY(!conn)) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    int rc = wait_epoll_events(conn, 0);
+    if (rc != VALKEY_RDMA_FFM_OK && rc != VALKEY_RDMA_FFM_TIMEOUT) {
+        return rc;
+    }
+    rc = poll_cq_drain(conn);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        return rc;
+    }
+    if (!conn->state.connected && conn->state.recv_offset == conn->state.rx_offset) {
+        return VALKEY_RDMA_FFM_EOF;
+    }
+    return (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+}
+
+/*-------------------------------------------------------------------------
+ * Direct Zero-Copy Buffer Accessors (all FFM critical-safe)
+ *-------------------------------------------------------------------------
+ */
+
+void *valkey_rdma_rx_base(valkey_rdma_conn_t *conn) {
+    return conn ? conn->recv_buf : NULL;
+}
+
+uint32_t valkey_rdma_rx_capacity(valkey_rdma_conn_t *conn) {
+    return conn ? conn->state.recv_length : 0;
+}
+
+uint32_t valkey_rdma_rx_pos(valkey_rdma_conn_t *conn) {
+    return conn ? conn->state.recv_offset : 0;
+}
+
+uint32_t valkey_rdma_rx_available(valkey_rdma_conn_t *conn) {
+    return (conn && conn->state.rx_offset >= conn->state.recv_offset)
+               ? (conn->state.rx_offset - conn->state.recv_offset)
+               : 0;
+}
+
+void *valkey_rdma_tx_base(valkey_rdma_conn_t *conn) {
+    return conn ? conn->send_buf : NULL;
+}
+
+uint32_t valkey_rdma_tx_capacity(valkey_rdma_conn_t *conn) {
+    return conn ? conn->state.tx_length : 0;
+}
+
+uint32_t valkey_rdma_tx_pos(valkey_rdma_conn_t *conn) {
+    return conn ? conn->state.tx_offset : 0;
+}
+
+uint32_t valkey_rdma_tx_available(valkey_rdma_conn_t *conn) {
+    return (conn && conn->state.tx_length >= conn->state.tx_offset)
+               ? (conn->state.tx_length - conn->state.tx_offset)
+               : 0;
+}
+
+int32_t valkey_rdma_epoll_fd(valkey_rdma_conn_t *conn) {
+    return conn ? conn->epoll_fd : -1;
+}
+
+int32_t valkey_rdma_arm_cq(valkey_rdma_conn_t *conn) {
+    if (!conn || !conn->cq) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    return ibv_req_notify_cq(conn->cq, 0) == 0 ? VALKEY_RDMA_FFM_OK : VALKEY_RDMA_FFM_ERR;
+}
+
+/*-------------------------------------------------------------------------
+ * Multi-Connection Selector for Netty RdmaEventLoop
+ *-------------------------------------------------------------------------
+ */
+
+#define SELECTOR_WAKE_TAG UINT64_MAX
+
+struct valkey_rdma_selector {
+    int epfd;
+    int wake_fd;
+};
+
+valkey_rdma_selector_t *valkey_rdma_selector_create(void) {
+    valkey_rdma_selector_t *sel = calloc(1, sizeof(*sel));
+    if (!sel) {
+        return NULL;
+    }
+    sel->epfd = epoll_create1(EPOLL_CLOEXEC);
+    sel->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (sel->epfd < 0 || sel->wake_fd < 0) {
+        if (sel->epfd >= 0) close(sel->epfd);
+        if (sel->wake_fd >= 0) close(sel->wake_fd);
+        free(sel);
+        return NULL;
+    }
+
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.u64 = SELECTOR_WAKE_TAG;
+    if (epoll_ctl(sel->epfd, EPOLL_CTL_ADD, sel->wake_fd, &ev) != 0) {
+        close(sel->epfd);
+        close(sel->wake_fd);
+        free(sel);
+        return NULL;
+    }
+    return sel;
+}
+
+void valkey_rdma_selector_destroy(valkey_rdma_selector_t *sel) {
+    if (!sel) {
+        return;
+    }
+    if (sel->wake_fd >= 0) close(sel->wake_fd);
+    if (sel->epfd >= 0) close(sel->epfd);
+    free(sel);
+}
+
+int32_t valkey_rdma_selector_add(valkey_rdma_selector_t *sel, valkey_rdma_conn_t *conn, uint64_t tag) {
+    if (!sel || !conn || conn->epoll_fd < 0) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.u64 = tag;
+    return epoll_ctl(sel->epfd, EPOLL_CTL_ADD, conn->epoll_fd, &ev) == 0
+               ? VALKEY_RDMA_FFM_OK
+               : VALKEY_RDMA_FFM_ERR;
+}
+
+int32_t valkey_rdma_selector_remove(valkey_rdma_selector_t *sel, valkey_rdma_conn_t *conn) {
+    if (!sel || !conn || conn->epoll_fd < 0) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    return epoll_ctl(sel->epfd, EPOLL_CTL_DEL, conn->epoll_fd, NULL) == 0
+               ? VALKEY_RDMA_FFM_OK
+               : VALKEY_RDMA_FFM_ERR;
+}
+
+int32_t valkey_rdma_selector_wakeup(valkey_rdma_selector_t *sel) {
+    if (!sel || sel->wake_fd < 0) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    eventfd_kick(sel->wake_fd);
+    return VALKEY_RDMA_FFM_OK;
+}
+
+int32_t valkey_rdma_selector_poll(valkey_rdma_selector_t *sel,
+                                  uint64_t *out_tags,
+                                  int32_t max_events,
+                                  int32_t timeout_ms) {
+    if (!sel || !out_tags || max_events <= 0) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (max_events > 128) {
+        max_events = 128;
+    }
+
+    struct epoll_event events[128];
+    int n = epoll_wait(sel->epfd, events, max_events, timeout_ms);
+    if (n < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        if (events[i].data.u64 == SELECTOR_WAKE_TAG) {
+            eventfd_ack(sel->wake_fd);
+        } else {
+            out_tags[count++] = events[i].data.u64;
+        }
+    }
+    return count;
+}

@@ -1,0 +1,51 @@
+package io.zettuce;
+
+
+/**
+ * Standalone entry point for creating C-engine-backed Valkey-over-RDMA connections ({@link ValkeyRdmaConnection}) and lock-free
+ * connection pools ({@link ValkeyRdmaPool}) with zero Netty or Lettuce command-layer overhead.
+ *
+ * @since 8.0
+ */
+public final class ValkeyRdmaClient {
+
+    private final String host;
+
+    private final int port;
+
+    private final RdmaConnectionOptions options;
+
+    private ValkeyRdmaClient(String host, int port, RdmaConnectionOptions options) {
+        Preconditions.notEmpty(host, "Host must not be empty");
+        Preconditions.isTrue(port > 0 && port <= 65535, "Port must be between 1 and 65535");
+        Preconditions.notNull(options, "Options must not be null");
+        this.host = host;
+        this.port = port;
+        this.options = options;
+    }
+
+    public static ValkeyRdmaClient create(String host, int port) {
+        return new ValkeyRdmaClient(host, port, RdmaConnectionOptions.defaults());
+    }
+
+    public static ValkeyRdmaClient create(String host, int port, RdmaConnectionOptions options) {
+        return new ValkeyRdmaClient(host, port, options);
+    }
+
+    public static boolean isAvailable() {
+        return RdmaNative.isAvailable();
+    }
+
+    public ValkeyRdmaConnection connect() {
+        return new ValkeyRdmaConnection(host, port, options);
+    }
+
+    public ValkeyRdmaConnection connect(RdmaConnectionOptions customOptions) {
+        return new ValkeyRdmaConnection(host, port, customOptions);
+    }
+
+    public ValkeyRdmaPool createPool(int maxIdle) {
+        return new ValkeyRdmaPool(this, maxIdle);
+    }
+
+}

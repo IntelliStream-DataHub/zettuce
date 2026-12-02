@@ -1,0 +1,106 @@
+/*-------------------------------------------------------------------------
+ *
+ * valkey_rdma_cluster.h
+ *      C-side Valkey Cluster RDMA client with CRC16 slot routing and
+ *      automatic MOVED / ASK redirect handling.
+ *
+ * BIG PICTURE
+ * -----------
+ * Maintains a 16384-slot routing table (`slot_to_node[16384]`) and a pool of
+ * persistent RDMA engine connections (one per master node) completely in C.
+ * Java invokes cluster commands through a single FFM downcall:
+ *
+ *   1. Compute CRC16-CCITT (XMODEM) hash slot with `{hash-tag}` extraction.
+ *   2. Look up the owning master node in O(1) via `slot_to_node[slot]`.
+ *   3. Execute the command on that node's `valkey_rdma_engine_t`.
+ *   4. If the server replies `-MOVED <slot> <ip>:<port>`, transparently update
+ *      the slot table, open an RDMA connection to `<ip>:<port>` if needed, and
+ *      retry.
+ *   5. If the server replies `-ASK <slot> <ip>:<port>`, transparently send
+ *      `ASKING` followed by the command to `<ip>:<port>`.
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifndef VALKEY_RDMA_CLUSTER_H
+#define VALKEY_RDMA_CLUSTER_H
+
+#include "valkey_rdma_resp.h"
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define VALKEY_CLUSTER_SLOTS 16384
+
+typedef struct valkey_rdma_cluster valkey_rdma_cluster_t;
+
+/*
+ * valkey_rdma_key_slot
+ *      Compute the Valkey Cluster hash slot (0..16383) for `key[0..key_len)`.
+ *      Respects `{hash-tag}` semantics identically to Valkey's keyHashSlot().
+ *      FFM critical-safe (pure computation, zero syscalls).
+ */
+uint16_t valkey_rdma_key_slot(const void *key, uint32_t key_len);
+
+/*
+ * valkey_rdma_cluster_connect
+ *      Connect to a cluster seed node over RDMA and discover the initial
+ *      16384-slot topology via CLUSTER SLOTS. Falls back to mapping all
+ *      16384 slots to the seed node if the target is standalone.
+ */
+valkey_rdma_cluster_t *valkey_rdma_cluster_connect(const char *seed_host,
+                                                   int32_t seed_port,
+                                                   uint32_t rx_buf_size,
+                                                   int32_t connect_timeout_ms,
+                                                   int32_t io_timeout_ms,
+                                                   int32_t busy_poll,
+                                                   int32_t spin_us,
+                                                   char *err_buf,
+                                                   uint32_t err_buf_len);
+
+void valkey_rdma_cluster_close(valkey_rdma_cluster_t *cluster);
+
+int32_t valkey_rdma_cluster_refresh_slots(valkey_rdma_cluster_t *cluster);
+
+int32_t valkey_rdma_cluster_node_count(valkey_rdma_cluster_t *cluster);
+
+const char *valkey_rdma_cluster_last_error(valkey_rdma_cluster_t *cluster);
+
+int32_t valkey_rdma_cluster_exec(valkey_rdma_cluster_t *cluster,
+                                 const void *routing_key,
+                                 uint32_t routing_key_len,
+                                 int32_t argc,
+                                 const void *const *argv,
+                                 const uint32_t *argv_lens,
+                                 valkey_rdma_reply_t *out_reply);
+
+int32_t valkey_rdma_cluster_get(valkey_rdma_cluster_t *cluster,
+                                const void *key,
+                                uint32_t key_len,
+                                const void **out_ptr,
+                                uint32_t *out_len);
+
+int32_t valkey_rdma_cluster_set(valkey_rdma_cluster_t *cluster,
+                                const void *key,
+                                uint32_t key_len,
+                                const void *val,
+                                uint32_t val_len,
+                                int64_t px_ms,
+                                int32_t set_flags);
+
+int32_t valkey_rdma_cluster_del(valkey_rdma_cluster_t *cluster,
+                                const void *key,
+                                uint32_t key_len);
+
+int32_t valkey_rdma_cluster_incrby(valkey_rdma_cluster_t *cluster,
+                                   const void *key,
+                                   uint32_t key_len,
+                                   int64_t delta,
+                                   int64_t *out_val);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VALKEY_RDMA_CLUSTER_H */

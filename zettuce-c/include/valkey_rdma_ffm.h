@@ -1,0 +1,253 @@
+/*-------------------------------------------------------------------------
+ *
+ * valkey_rdma_ffm.h
+ *      Flat, zero-copy C RDMA client ABI designed for Java FFM (Project Panama).
+ *
+ * BIG PICTURE
+ * -----------
+ * This library implements a Linux userspace client for the Valkey-over-RDMA
+ * transport protocol (matching Valkey 8.0+ src/rdma.c and libvalkey's rdma.c)
+ * while exposing a deliberately flat, handle-based C ABI tuned for Java's
+ * Foreign Function & Memory (FFM) API (JEP 454, JDK 22+).
+ *
+ * Why a dedicated C library instead of JNI or raw libvalkey bindings?
+ *   1. Shared-Memory Cursor Block (valkey_rdma_state_t): The first 64-byte
+ *      cache line of every valkey_rdma_conn_t is a documented ABI struct
+ *      holding tx_offset, tx_length, rx_offset, recv_offset, recv_length,
+ *      connected, and MR generation counters. Java maps it once as a 64-byte
+ *      MemorySegment, eliminating FFM calls for cursor reads and non-wrapping
+ *      RX consumes.
+ *   2. Fused Critical Downcalls: Java FFM binds non-blocking, zero-syscall
+ *      verbs operations with Linker.Option.critical(false). In particular,
+ *      valkey_rdma_tx_commit_and_poll() fuses ibv_post_send() and bounded
+ *      userspace CQ polling into a SINGLE FFM call per Valkey round-trip.
+ *   3. Zero-Copy MR Exposure: Java encodes RESP commands straight into the
+ *      pinned TX MR (send_buf) and decodes RESP replies straight out of the
+ *      pinned RX MR (recv_buf) via MemorySegments with zero extra copies.
+ *   4. Batched Recv WR Replenishment: Incoming completions accumulate
+ *      consumed receive WRs and re-post them in batches of 64, eliminating
+ *      98%+ of ibv_post_recv() calls and RX PCIe MMIO doorbells.
+ *   5. Runtime dlopen() of librdmacm.so.1 and libibverbs.so.1 lets a single
+ *      JAR/shared library load gracefully on hosts without RDMA hardware or
+ *      development packages installed.
+ *
+ * WIRE PROTOCOL SUMMARY (Valkey-over-RDMA)
+ * ----------------------------------------
+ *   - Transport: Reliable Connection (IBV_QPT_RC) established via RDMA CM
+ *     (RDMA_PS_TCP).
+ *   - Control plane: 32-byte valkey_rdma_cmd_t frames exchanged via two-sided
+ *     IBV_WR_SEND / ibv_post_recv (pre-posted depth = 1024). On connection
+ *     establishment, each peer sends RegisterXferMemory (opcode 3) advertising
+ *     the virtual address, length, and rkey of its pinned RX buffer.
+ *   - Data plane: Senders stream bytes into the peer's advertised RX buffer
+ *     sequentially via one-sided IBV_WR_RDMA_WRITE_WITH_IMM, encoding the chunk
+ *     byte count in imm_data (network byte order). When a receiver has consumed
+ *     its entire RX buffer (recv_offset == recv_length), it sends a fresh
+ *     RegisterXferMemory command, resetting offsets to 0 and granting the peer
+ *     credit for the next buffer cycle.
+ *
+ * CONCURRENCY & OWNERSHIP MODEL
+ * -----------------------------
+ *   - A valkey_rdma_conn_t is owned by a single I/O thread at a time (either the
+ *     caller's thread in RdmaFastConnection or a single Netty RdmaEventLoop
+ *     thread). No internal mutexes are taken on the data path.
+ *   - All DMA buffers (cmd_buf, recv_buf, send_buf) are allocated and owned by
+ *     this C library for the lifetime of the connection. Java wraps rx_base,
+ *     tx_base, and state_ptr in MemorySegments and must never access them after
+ *     valkey_rdma_close().
+ *   - tx_base may change if the server sends a RegisterXferMemory with a
+ *     different buffer size; tx_generation increments whenever that happens.
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifndef VALKEY_RDMA_FFM_H
+#define VALKEY_RDMA_FFM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Standard return codes across the FFM ABI.
+ * Non-negative values indicate success or byte/event counts; negative values
+ * distinguish fatal transport errors from peer EOF, timeouts, and unavailable
+ * RDMA runtimes.
+ */
+#define VALKEY_RDMA_FFM_OK          0
+#define VALKEY_RDMA_FFM_ERR        -1
+#define VALKEY_RDMA_FFM_EOF        -2
+#define VALKEY_RDMA_FFM_TIMEOUT    -3
+#define VALKEY_RDMA_FFM_AGAIN      -4
+#define VALKEY_RDMA_FFM_UNAVAIL    -5
+
+/* Default local RX Memory Region size (1 MiB, matching Valkey's rdma.c). */
+#define VALKEY_RDMA_DEFAULT_RX_LEN (1024U * 1024U)
+
+/*
+ * Shared 64-byte cache-line-aligned state header placed at offset 0 of
+ * valkey_rdma_conn_t. Java FFM maps this block directly to avoid per-field
+ * downcalls on the hot path.
+ *
+ * Invariants:
+ *   - 0 <= tx_offset <= tx_length
+ *   - 0 <= recv_offset <= rx_offset <= recv_length
+ *   - Java may advance recv_offset directly ONLY while (recv_offset + n) < recv_length;
+ *     when (recv_offset + n) == recv_length, Java MUST call valkey_rdma_rx_consume()
+ *     so C sends RegisterXferMemory and resets rx_offset = recv_offset = 0.
+ *   - tx_generation increments whenever send_buf is allocated/reallocated.
+ */
+typedef struct valkey_rdma_state {
+    uint32_t tx_offset;         /* offset  0: next write offset in send_buf */
+    uint32_t tx_length;         /* offset  4: remote peer RX capacity */
+    uint32_t rx_offset;         /* offset  8: high-water mark written by peer */
+    uint32_t recv_offset;       /* offset 12: read cursor consumed by caller */
+    uint32_t recv_length;       /* offset 16: local RX MR capacity */
+    int32_t  connected;         /* offset 20: 1 while connected, 0 otherwise */
+    uint64_t tx_generation;     /* offset 24: bumped when send_buf changes */
+    uint64_t rx_generation;     /* offset 32: bumped when recv_buf changes */
+    uint64_t reserved[3];       /* offset 40..63: pad to 64 bytes */
+} valkey_rdma_state_t;
+
+/* Opaque connection handle owned by the C layer (starts with valkey_rdma_state_t). */
+typedef struct valkey_rdma_conn valkey_rdma_conn_t;
+
+/* Opaque multi-connection epoll selector for Netty RdmaEventLoop. */
+typedef struct valkey_rdma_selector valkey_rdma_selector_t;
+
+/*
+ * -------------------------------------------------------------------------
+ * Library initialization & capability probing
+ * -------------------------------------------------------------------------
+ */
+
+int32_t valkey_rdma_init(void);
+int32_t valkey_rdma_is_available(void);
+
+/*
+ * -------------------------------------------------------------------------
+ * Connection lifecycle
+ * -------------------------------------------------------------------------
+ */
+
+valkey_rdma_conn_t *valkey_rdma_connect(const char *host,
+                                        int32_t port,
+                                        const char *src_addr,
+                                        uint32_t rx_buf_size,
+                                        int32_t timeout_ms,
+                                        int32_t busy_poll,
+                                        char *err_buf,
+                                        uint32_t err_buf_len);
+
+void valkey_rdma_close(valkey_rdma_conn_t *conn);
+int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn);
+const char *valkey_rdma_last_error(valkey_rdma_conn_t *conn);
+
+/*
+ * -------------------------------------------------------------------------
+ * Zero-copy TX & fused TX+RX hot-path API
+ * -------------------------------------------------------------------------
+ */
+
+int64_t valkey_rdma_tx_acquire(valkey_rdma_conn_t *conn,
+                               void **out_ptr,
+                               int32_t timeout_ms);
+
+/*
+ * valkey_rdma_tx_commit
+ *      FFM critical-safe zero-copy transmit doorbell.
+ */
+int32_t valkey_rdma_tx_commit(valkey_rdma_conn_t *conn, uint32_t length);
+
+/*
+ * valkey_rdma_tx_commit_and_poll
+ *      FFM critical-safe fused transmit + bounded userspace CQ spin.
+ *
+ * Posts IBV_WR_RDMA_WRITE_WITH_IMM for `length` bytes written at send_buf +
+ * tx_offset, then immediately polls the CQ in userspace up to `max_spins`
+ * iterations until unread RX bytes arrive (or error/EOF occurs).
+ *
+ * Returns:
+ *   > 0 : unread RX byte count ready at (rx_base + recv_offset)
+ *     0 : send succeeded, no RX bytes arrived within max_spins
+ *   < 0 : negative error code (send failure, EOF, or WC error)
+ */
+int64_t valkey_rdma_tx_commit_and_poll(valkey_rdma_conn_t *conn,
+                                       uint32_t length,
+                                       int32_t max_spins);
+
+int64_t valkey_rdma_write(valkey_rdma_conn_t *conn,
+                          const void *data,
+                          uint32_t length,
+                          int32_t timeout_ms);
+
+/*
+ * -------------------------------------------------------------------------
+ * Zero-copy RX path
+ * -------------------------------------------------------------------------
+ */
+
+/* FFM critical-safe single userspace CQ drain (zero syscalls). */
+int64_t valkey_rdma_rx_poll(valkey_rdma_conn_t *conn);
+
+/*
+ * valkey_rdma_rx_poll_spin
+ *      FFM critical-safe bounded userspace CQ spin (zero syscalls).
+ *
+ * Polls ibv_poll_cq() up to `max_spins` iterations with CPU_RELAX(), returning
+ * immediately as soon as unread RX bytes are available or an error/EOF occurs.
+ * Keeping `max_spins` bounded (e.g. 512..2048) preserves JVM safepoint
+ * responsiveness while avoiding hundreds of FFM crossings per RDMA RTT.
+ */
+int64_t valkey_rdma_rx_poll_spin(valkey_rdma_conn_t *conn, int32_t max_spins);
+
+int64_t valkey_rdma_rx_wait(valkey_rdma_conn_t *conn,
+                            int32_t timeout_ms,
+                            int32_t spin_us);
+
+int32_t valkey_rdma_rx_consume(valkey_rdma_conn_t *conn, uint32_t consumed);
+int64_t valkey_rdma_process_events(valkey_rdma_conn_t *conn);
+
+/*
+ * -------------------------------------------------------------------------
+ * Direct zero-copy MR & state accessors (all FFM critical-safe)
+ * -------------------------------------------------------------------------
+ */
+void *valkey_rdma_rx_base(valkey_rdma_conn_t *conn);
+uint32_t valkey_rdma_rx_capacity(valkey_rdma_conn_t *conn);
+uint32_t valkey_rdma_rx_pos(valkey_rdma_conn_t *conn);
+uint32_t valkey_rdma_rx_available(valkey_rdma_conn_t *conn);
+
+void *valkey_rdma_tx_base(valkey_rdma_conn_t *conn);
+uint32_t valkey_rdma_tx_capacity(valkey_rdma_conn_t *conn);
+uint32_t valkey_rdma_tx_pos(valkey_rdma_conn_t *conn);
+uint32_t valkey_rdma_tx_available(valkey_rdma_conn_t *conn);
+
+int32_t valkey_rdma_epoll_fd(valkey_rdma_conn_t *conn);
+int32_t valkey_rdma_arm_cq(valkey_rdma_conn_t *conn);
+
+/*
+ * -------------------------------------------------------------------------
+ * Multi-connection epoll selector (for Netty RdmaEventLoop)
+ * -------------------------------------------------------------------------
+ */
+valkey_rdma_selector_t *valkey_rdma_selector_create(void);
+void valkey_rdma_selector_destroy(valkey_rdma_selector_t *sel);
+int32_t valkey_rdma_selector_add(valkey_rdma_selector_t *sel,
+                                 valkey_rdma_conn_t *conn,
+                                 uint64_t tag);
+int32_t valkey_rdma_selector_remove(valkey_rdma_selector_t *sel,
+                                    valkey_rdma_conn_t *conn);
+int32_t valkey_rdma_selector_wakeup(valkey_rdma_selector_t *sel);
+int32_t valkey_rdma_selector_poll(valkey_rdma_selector_t *sel,
+                                  uint64_t *out_tags,
+                                  int32_t max_events,
+                                  int32_t timeout_ms);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VALKEY_RDMA_FFM_H */

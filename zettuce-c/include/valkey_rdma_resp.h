@@ -1,0 +1,237 @@
+/*-------------------------------------------------------------------------
+ *
+ * valkey_rdma_resp.h
+ *      C-side zero-copy RESP2/RESP3 command & pipelined batch engine over RDMA.
+ *
+ * BIG PICTURE
+ * -----------
+ * Moving RESP encoding, RDMA TX/RX buffer management, reply parsing, and
+ * pipelined batching into C lets Java invoke complete Valkey operations in a
+ * SINGLE Foreign Function & Memory (FFM) downcall:
+ *
+ *   Java caller ──(1 FFM call)──► valkey_rdma_cmd_* / valkey_rdma_batch_exec
+ *                                      ├── encode RESP directly into send_buf
+ *                                      ├── post RDMA_WRITE_WITH_IMM doorbell
+ *                                      ├── poll CQ (spin or hybrid spin+epoll)
+ *                                      ├── parse RESP2/RESP3 directly from recv_buf
+ *                                      └── return flat valkey_rdma_reply_t
+ *
+ * Memory & Lifetime Rules:
+ *   - Every valkey_rdma_engine_t owns a reusable bump arena (`reply_arena`) for
+ *     parsed reply arrays/strings when replies span RX buffer boundaries or
+ *     contain nested arrays/maps.
+ *   - Returned string pointers (out_ptr / reply.ptr) remain valid until the
+ *     NEXT command or batch call on the same valkey_rdma_engine_t (or close).
+ *     Java copies strings/bytes out immediately on return — zero C malloc/free
+ *     per command!
+ *   - Like valkey_rdma_conn_t, an engine is single-threaded; multi-threaded
+ *     Java callers use ValkeyRdmaPool or synchronize externally.
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifndef VALKEY_RDMA_RESP_H
+#define VALKEY_RDMA_RESP_H
+
+#include "valkey_rdma_ffm.h"
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Reply type tags for valkey_rdma_reply_t.type */
+typedef enum valkey_rdma_reply_type {
+    VK_REPLY_NIL = 0,
+    VK_REPLY_STRING = 1,    /* + simple string or $ bulk string */
+    VK_REPLY_INTEGER = 2,   /* : integer */
+    VK_REPLY_ERROR = 3,     /* - error */
+    VK_REPLY_DOUBLE = 4,    /* , RESP3 double */
+    VK_REPLY_BOOL = 5,      /* # RESP3 boolean (integer = 0 or 1) */
+    VK_REPLY_ARRAY = 6,     /* * array or ~ set */
+    VK_REPLY_MAP = 7,       /* % RESP3 map (str_len = pair count; ptr holds 2*pair_count elements) */
+    VK_REPLY_PUSH = 8,      /* > RESP3 push array */
+} valkey_rdma_reply_type_t;
+
+/*
+ * Flat 32-byte RESP reply descriptor designed for direct Java FFM struct reads.
+ *
+ * Byte layout (x86_64 / aarch64 LP64):
+ *   offset  0: int32_t  type
+ *   offset  4: uint32_t str_len   (byte len for STRING/ERROR; element/pair count for ARRAY/MAP/PUSH)
+ *   offset  8: int64_t  integer   (value for INTEGER/BOOL)
+ *   offset 16: void    *ptr       (const char* for STRING/ERROR; valkey_rdma_reply_t* for containers)
+ *   offset 24: double   dbl       (value for DOUBLE)
+ */
+typedef struct valkey_rdma_reply {
+    int32_t type;
+    uint32_t str_len;
+    int64_t integer;
+    const void *ptr;
+    double dbl;
+} valkey_rdma_reply_t;
+
+_Static_assert(sizeof(valkey_rdma_reply_t) == 32, "valkey_rdma_reply_t must be 32 bytes");
+
+/* SET command conditional flags */
+#define VK_SET_FLAG_NONE 0
+#define VK_SET_FLAG_NX   1
+#define VK_SET_FLAG_XX   2
+
+typedef struct valkey_rdma_engine valkey_rdma_engine_t;
+
+/*-------------------------------------------------------------------------
+ * Engine Lifecycle
+ *-------------------------------------------------------------------------
+ */
+
+valkey_rdma_engine_t *valkey_rdma_engine_connect(const char *host,
+                                                 int32_t port,
+                                                 const char *src_addr,
+                                                 uint32_t rx_buf_size,
+                                                 int32_t connect_timeout_ms,
+                                                 int32_t io_timeout_ms,
+                                                 int32_t busy_poll,
+                                                 int32_t spin_us,
+                                                 char *err_buf,
+                                                 uint32_t err_buf_len);
+
+void valkey_rdma_engine_close(valkey_rdma_engine_t *eng);
+int32_t valkey_rdma_engine_is_connected(valkey_rdma_engine_t *eng);
+const char *valkey_rdma_engine_last_error(valkey_rdma_engine_t *eng);
+valkey_rdma_conn_t *valkey_rdma_engine_conn(valkey_rdma_engine_t *eng);
+
+/*-------------------------------------------------------------------------
+ * Single-Call Fast Commands (1 FFM call = encode + RDMA RTT + decode)
+ *-------------------------------------------------------------------------
+ */
+
+/* Returns 0 on PONG, negative error code on failure. */
+int32_t valkey_rdma_cmd_ping(valkey_rdma_engine_t *eng);
+
+/*
+ * valkey_rdma_cmd_get
+ *      Execute GET <key>.
+ *      Returns 1 if key exists (writing *out_ptr and *out_len), 0 if nil,
+ *      or negative error code on transport/server error.
+ */
+int32_t valkey_rdma_cmd_get(valkey_rdma_engine_t *eng,
+                            const void *key,
+                            uint32_t key_len,
+                            const void **out_ptr,
+                            uint32_t *out_len);
+
+/*
+ * valkey_rdma_cmd_set
+ *      Execute SET <key> <val> [PX <px_ms>] [NX|XX].
+ *      Returns 1 on OK, 0 on nil (NX/XX condition not met), or < 0 on error.
+ */
+int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
+                            const void *key,
+                            uint32_t key_len,
+                            const void *val,
+                            uint32_t val_len,
+                            int64_t px_ms,
+                            int32_t set_flags);
+
+/* Returns deleted count (0 or 1), or < 0 on error. */
+int32_t valkey_rdma_cmd_del(valkey_rdma_engine_t *eng,
+                            const void *key,
+                            uint32_t key_len);
+
+/* Execute INCRBY <key> <delta>. Returns 0 on success (*out_val set), or < 0. */
+int32_t valkey_rdma_cmd_incrby(valkey_rdma_engine_t *eng,
+                               const void *key,
+                               uint32_t key_len,
+                               int64_t delta,
+                               int64_t *out_val);
+
+/* Execute HGET <key> <field>. Returns 1 found, 0 nil, or < 0 on error. */
+int32_t valkey_rdma_cmd_hget(valkey_rdma_engine_t *eng,
+                             const void *key,
+                             uint32_t key_len,
+                             const void *field,
+                             uint32_t field_len,
+                             const void **out_ptr,
+                             uint32_t *out_len);
+
+/* Execute HSET <key> <field> <val>. Returns added count (0/1), or < 0. */
+int32_t valkey_rdma_cmd_hset(valkey_rdma_engine_t *eng,
+                             const void *key,
+                             uint32_t key_len,
+                             const void *field,
+                             uint32_t field_len,
+                             const void *val,
+                             uint32_t val_len);
+
+/*
+ * valkey_rdma_cmd_exec
+ *      Generic zero-copy command executor supporting any Valkey command and
+ *      any RESP2/RESP3 reply type (scalars, nested arrays, maps, errors).
+ *
+ * Returns VALKEY_RDMA_FFM_OK on success (including server error replies, which
+ * are returned with out_reply->type == VK_REPLY_ERROR), or negative error code
+ * on transport failure.
+ */
+int32_t valkey_rdma_cmd_exec(valkey_rdma_engine_t *eng,
+                             int32_t argc,
+                             const void *const *argv,
+                             const uint32_t *argv_lens,
+                             valkey_rdma_reply_t *out_reply);
+
+/*-------------------------------------------------------------------------
+ * C-Side Zero-Copy Pipelined Batch API
+ *-------------------------------------------------------------------------
+ */
+
+void valkey_rdma_batch_reset(valkey_rdma_engine_t *eng);
+
+int32_t valkey_rdma_batch_add(valkey_rdma_engine_t *eng,
+                              int32_t argc,
+                              const void *const *argv,
+                              const uint32_t *argv_lens);
+
+int32_t valkey_rdma_batch_add_ping(valkey_rdma_engine_t *eng);
+
+int32_t valkey_rdma_batch_add_get(valkey_rdma_engine_t *eng,
+                                  const void *key,
+                                  uint32_t key_len);
+
+int32_t valkey_rdma_batch_add_set(valkey_rdma_engine_t *eng,
+                                  const void *key,
+                                  uint32_t key_len,
+                                  const void *val,
+                                  uint32_t val_len);
+
+/*
+ * valkey_rdma_batch_exec
+ *      Flush all queued batch commands in ONE RDMA WRITE WITH IMM doorbell,
+ *      poll CQ, and parse all replies in C into out_replies[0..count-1].
+ *      If out_replies is NULL, parses/validates replies without storing them.
+ *
+ * Returns number of replies decoded (>= 0), or negative error code.
+ */
+int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
+                               valkey_rdma_reply_t *out_replies,
+                               int32_t max_replies);
+
+/*
+ * valkey_rdma_batch_ping_exec
+ *      Single-call pipelined PING burst (queues `count` PINGs, sends in one
+ *      doorbell, reads and validates all `count` PONGs). Returns `count` or < 0.
+ */
+int32_t valkey_rdma_batch_ping_exec(valkey_rdma_engine_t *eng, int32_t count);
+
+/* Internal helpers shared with cluster & pubsub modules */
+int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
+                                          int32_t timeout_ms,
+                                          valkey_rdma_reply_t *out_reply);
+int32_t valkey_rdma_engine_send_raw(valkey_rdma_engine_t *eng,
+                                    const void *data,
+                                    uint32_t len);
+void valkey_rdma_engine_reset_arena(valkey_rdma_engine_t *eng);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VALKEY_RDMA_RESP_H */

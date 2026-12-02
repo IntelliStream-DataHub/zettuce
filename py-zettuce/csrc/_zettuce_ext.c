@@ -1,0 +1,1349 @@
+/*-------------------------------------------------------------------------
+ *
+ * _zettuce_ext.c
+ *      High-performance CPython C-extension wrapping libvalkey_rdma_ffm.so.
+ *
+ * BIG PICTURE
+ * -----------
+ * Rather than going through ctypes (which adds ~1-3 us of pure-Python call
+ * marshaling overhead per RDMA RTT), this CPython extension invokes our
+ * language-neutral C RDMA engine directly via METH_FASTCALL:
+ *
+ *   Python caller ──(METH_FASTCALL)──► _zettuce_ext.c
+ *                                          ├── unpack PyObject* args (zero tuple alloc)
+ *                                          ├── Py_BEGIN_ALLOW_THREADS (release GIL!)
+ *                                          ├── valkey_rdma_cmd_* / batch_* / cluster_*
+ *                                          ├── Py_END_ALLOW_THREADS
+ *                                          └── materialize Python str/bytes/int/list/dict
+ *
+ * Resource & Memory Safety:
+ *   - Native handles (valkey_rdma_engine_t*, valkey_rdma_cluster_t*) are
+ *     wrapped in named PyCapsules with destructors so handles are never leaked
+ *     even if a Python caller forgets to call close().
+ *   - Explicit close() invalidates the capsule pointer to NULL so double-close
+ *     and GC finalization are both safe no-ops.
+ *   - Because the C RDMA engine releases the GIL around every RDMA round-trip,
+ *     multi-threaded Python pools and asyncio workers scale across cores.
+ *
+ *-------------------------------------------------------------------------
+ */
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+
+#include "valkey_rdma_cluster.h"
+#include "valkey_rdma_ffm.h"
+#include "valkey_rdma_pubsub.h"
+#include "valkey_rdma_resp.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *ENGINE_CAPSULE_NAME = "zettuce.engine";
+static const char *CLUSTER_CAPSULE_NAME = "zettuce.cluster";
+
+static PyObject *RdmaError = NULL;
+static PyObject *ValkeyCommandError = NULL;
+
+/*-------------------------------------------------------------------------
+ * Capsule Helpers & Destructors
+ *-------------------------------------------------------------------------
+ */
+
+static void engine_capsule_destructor(PyObject *cap) {
+    valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+    if (eng != NULL) {
+        valkey_rdma_engine_close(eng);
+    }
+}
+
+static void cluster_capsule_destructor(PyObject *cap) {
+    valkey_rdma_cluster_t *cl = (valkey_rdma_cluster_t *)PyCapsule_GetPointer(cap, CLUSTER_CAPSULE_NAME);
+    if (cl != NULL) {
+        valkey_rdma_cluster_close(cl);
+    }
+}
+
+static valkey_rdma_engine_t *get_engine(PyObject *cap) {
+    if (!PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        PyErr_SetString(RdmaError, "RDMA connection is closed or invalid");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+    if (eng == NULL) {
+        PyErr_SetString(RdmaError, "RDMA connection is closed");
+    }
+    return eng;
+}
+
+static valkey_rdma_cluster_t *get_cluster(PyObject *cap) {
+    if (!PyCapsule_IsValid(cap, CLUSTER_CAPSULE_NAME)) {
+        PyErr_SetString(RdmaError, "RDMA cluster client is closed or invalid");
+        return NULL;
+    }
+    valkey_rdma_cluster_t *cl = (valkey_rdma_cluster_t *)PyCapsule_GetPointer(cap, CLUSTER_CAPSULE_NAME);
+    if (cl == NULL) {
+        PyErr_SetString(RdmaError, "RDMA cluster client is closed");
+    }
+    return cl;
+}
+
+/*
+ * extract_arg_bytes
+ *      Extract a read-only byte view from Python str or bytes without copying
+ *      when possible. Stores owning reference (if any) in *out_owner.
+ */
+static int extract_arg_bytes(PyObject *obj, const void **out_ptr, uint32_t *out_len, PyObject **out_owner) {
+    *out_owner = NULL;
+    if (PyUnicode_Check(obj)) {
+        Py_ssize_t len = 0;
+        const char *s = PyUnicode_AsUTF8AndSize(obj, &len);
+        if (!s) {
+            return -1;
+        }
+        *out_ptr = s;
+        *out_len = (uint32_t)len;
+        return 0;
+    }
+    if (PyBytes_Check(obj)) {
+        char *buf = NULL;
+        Py_ssize_t len = 0;
+        if (PyBytes_AsStringAndSize(obj, &buf, &len) != 0) {
+            return -1;
+        }
+        *out_ptr = buf;
+        *out_len = (uint32_t)len;
+        return 0;
+    }
+    if (PyByteArray_Check(obj)) {
+        *out_ptr = PyByteArray_AS_STRING(obj);
+        *out_len = (uint32_t)PyByteArray_GET_SIZE(obj);
+        return 0;
+    }
+    /* Fallback: convert int/float/other via str(obj) */
+    PyObject *s_obj = PyObject_Str(obj);
+    if (!s_obj) {
+        return -1;
+    }
+    Py_ssize_t len = 0;
+    const char *s = PyUnicode_AsUTF8AndSize(s_obj, &len);
+    if (!s) {
+        Py_DECREF(s_obj);
+        return -1;
+    }
+    *out_ptr = s;
+    *out_len = (uint32_t)len;
+    *out_owner = s_obj;
+    return 0;
+}
+
+/*
+ * decode_reply_to_py
+ *      Convert a C valkey_rdma_reply_t into a native Python object.
+ *      Must be called while holding the GIL before the next engine command.
+ */
+static PyObject *decode_reply_to_py(const valkey_rdma_reply_t *r, int decode_str) {
+    switch (r->type) {
+    case VK_REPLY_NIL:
+        Py_RETURN_NONE;
+    case VK_REPLY_STRING:
+        if (decode_str) {
+            return PyUnicode_DecodeUTF8(r->ptr ? (const char *)r->ptr : "", (Py_ssize_t)r->str_len, "replace");
+        }
+        return PyBytes_FromStringAndSize(r->ptr ? (const char *)r->ptr : "", (Py_ssize_t)r->str_len);
+    case VK_REPLY_INTEGER:
+        return PyLong_FromLongLong((long long)r->integer);
+    case VK_REPLY_DOUBLE:
+        return PyFloat_FromDouble(r->dbl);
+    case VK_REPLY_BOOL:
+        return PyBool_FromLong(r->integer != 0 ? 1 : 0);
+    case VK_REPLY_ERROR: {
+        PyObject *msg = PyUnicode_DecodeUTF8(r->ptr ? (const char *)r->ptr : "Valkey error",
+                                             (Py_ssize_t)r->str_len, "replace");
+        if (msg) {
+            PyErr_SetObject(ValkeyCommandError, msg);
+            Py_DECREF(msg);
+        }
+        return NULL;
+    }
+    case VK_REPLY_ARRAY:
+    case VK_REPLY_PUSH: {
+        Py_ssize_t n = (Py_ssize_t)r->str_len;
+        PyObject *list = PyList_New(n);
+        if (!list) {
+            return NULL;
+        }
+        const valkey_rdma_reply_t *elems = (const valkey_rdma_reply_t *)r->ptr;
+        for (Py_ssize_t i = 0; i < n; i++) {
+            PyObject *item = decode_reply_to_py(&elems[i], decode_str);
+            if (!item) {
+                Py_DECREF(list);
+                return NULL;
+            }
+            PyList_SET_ITEM(list, i, item);
+        }
+        return list;
+    }
+    case VK_REPLY_MAP: {
+        Py_ssize_t pairs = (Py_ssize_t)r->str_len;
+        PyObject *dict = PyDict_New();
+        if (!dict) {
+            return NULL;
+        }
+        const valkey_rdma_reply_t *elems = (const valkey_rdma_reply_t *)r->ptr;
+        for (Py_ssize_t i = 0; i < pairs; i++) {
+            PyObject *k = decode_reply_to_py(&elems[i * 2], decode_str);
+            PyObject *v = k ? decode_reply_to_py(&elems[i * 2 + 1], decode_str) : NULL;
+            if (!k || !v) {
+                Py_XDECREF(k);
+                Py_XDECREF(v);
+                Py_DECREF(dict);
+                return NULL;
+            }
+            if (PyDict_SetItem(dict, k, v) != 0) {
+                Py_DECREF(k);
+                Py_DECREF(v);
+                Py_DECREF(dict);
+                return NULL;
+            }
+            Py_DECREF(k);
+            Py_DECREF(v);
+        }
+        return dict;
+    }
+    default:
+        PyErr_Format(RdmaError, "Unknown RESP reply type: %d", r->type);
+        return NULL;
+    }
+}
+
+/*-------------------------------------------------------------------------
+ * Capability & Engine Lifecycle
+ *-------------------------------------------------------------------------
+ */
+
+static PyObject *py_is_available(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    (void)self;
+    (void)valkey_rdma_init();
+    return PyBool_FromLong(valkey_rdma_is_available() != 0);
+}
+
+static PyObject *py_engine_connect(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 8) {
+        PyErr_SetString(PyExc_TypeError, "engine_connect expects 8 arguments");
+        return NULL;
+    }
+    const char *host = PyUnicode_AsUTF8(args[0]);
+    if (!host) return NULL;
+    int32_t port = (int32_t)PyLong_AsLong(args[1]);
+    const char *src_addr = (args[2] == Py_None) ? NULL : PyUnicode_AsUTF8(args[2]);
+    if (args[2] != Py_None && !src_addr) return NULL;
+    uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[3]);
+    int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[4]);
+    int32_t io_timeout_ms = (int32_t)PyLong_AsLong(args[5]);
+    int32_t busy_poll = PyObject_IsTrue(args[6]);
+    int32_t spin_us = (int32_t)PyLong_AsLong(args[7]);
+    if (PyErr_Occurred()) return NULL;
+
+    char err_buf[256];
+    err_buf[0] = '\0';
+    valkey_rdma_engine_t *eng = NULL;
+
+    Py_BEGIN_ALLOW_THREADS
+    eng = valkey_rdma_engine_connect(host, port, src_addr, rx_buf_size,
+                                     connect_timeout_ms, io_timeout_ms,
+                                     busy_poll, spin_us, err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+
+    if (eng == NULL) {
+        PyErr_Format(RdmaError, "RDMA connect(%s:%d) failed: %s", host, port, err_buf);
+        return NULL;
+    }
+    return PyCapsule_New(eng, ENGINE_CAPSULE_NAME, engine_capsule_destructor);
+}
+
+static PyObject *py_engine_close(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+        if (eng != NULL) {
+            PyCapsule_SetDestructor(cap, NULL);
+            PyCapsule_SetName(cap, "zettuce.closed");
+            Py_BEGIN_ALLOW_THREADS
+            valkey_rdma_engine_close(eng);
+            Py_END_ALLOW_THREADS
+        }
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_engine_is_connected(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (!PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        Py_RETURN_FALSE;
+    }
+    valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+    return PyBool_FromLong(eng != NULL && valkey_rdma_engine_is_connected(eng) != 0);
+}
+
+/*-------------------------------------------------------------------------
+ * Single-Call Fast Commands (METH_FASTCALL + GIL Release)
+ *-------------------------------------------------------------------------
+ */
+
+static PyObject *py_cmd_ping(PyObject *self, PyObject *cap) {
+    (void)self;
+    valkey_rdma_engine_t *eng = get_engine(cap);
+    if (!eng) return NULL;
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cmd_ping(eng);
+    Py_END_ALLOW_THREADS
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "PING failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    return PyUnicode_FromString("PONG");
+}
+
+static PyObject *py_cmd_get(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "cmd_get(eng, key, decode_str)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+
+    const void *kptr = NULL;
+    uint32_t klen = 0;
+    PyObject *kown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    int decode_str = PyObject_IsTrue(args[2]);
+
+    const void *out_ptr = NULL;
+    uint32_t out_len = 0;
+    int32_t rc;
+
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cmd_get(eng, kptr, klen, &out_ptr, &out_len);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "GET failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    if (rc == 0) {
+        Py_RETURN_NONE;
+    }
+    if (decode_str) {
+        return PyUnicode_DecodeUTF8(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len, "replace");
+    }
+    return PyBytes_FromStringAndSize(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len);
+}
+
+static PyObject *py_cmd_set(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 5) {
+        PyErr_SetString(PyExc_TypeError, "cmd_set(eng, key, val, px_ms, flags)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+
+    const void *kptr = NULL, *vptr = NULL;
+    uint32_t klen = 0, vlen = 0;
+    PyObject *kown = NULL, *vown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    if (extract_arg_bytes(args[2], &vptr, &vlen, &vown) != 0) {
+        Py_XDECREF(kown);
+        return NULL;
+    }
+    int64_t px_ms = (int64_t)PyLong_AsLongLong(args[3]);
+    int32_t flags = (int32_t)PyLong_AsLong(args[4]);
+    if (PyErr_Occurred()) {
+        Py_XDECREF(kown);
+        Py_XDECREF(vown);
+        return NULL;
+    }
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cmd_set(eng, kptr, klen, vptr, vlen, px_ms, flags);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+    Py_XDECREF(vown);
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "SET failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    return PyBool_FromLong(rc == 1);
+}
+
+static PyObject *py_cmd_del(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "cmd_del(eng, key)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+
+    const void *kptr = NULL;
+    uint32_t klen = 0;
+    PyObject *kown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cmd_del(eng, kptr, klen);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "DEL failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    return PyLong_FromLong(rc);
+}
+
+static PyObject *py_cmd_incrby(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "cmd_incrby(eng, key, delta)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+
+    const void *kptr = NULL;
+    uint32_t klen = 0;
+    PyObject *kown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    int64_t delta = (int64_t)PyLong_AsLongLong(args[2]);
+    if (PyErr_Occurred()) {
+        Py_XDECREF(kown);
+        return NULL;
+    }
+
+    int64_t out_val = 0;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cmd_incrby(eng, kptr, klen, delta, &out_val);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "INCRBY failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    return PyLong_FromLongLong((long long)out_val);
+}
+
+static PyObject *py_cmd_hget(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "cmd_hget(eng, key, field, decode_str)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+
+    const void *kptr = NULL, *fptr = NULL;
+    uint32_t klen = 0, flen = 0;
+    PyObject *kown = NULL, *fown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    if (extract_arg_bytes(args[2], &fptr, &flen, &fown) != 0) {
+        Py_XDECREF(kown);
+        return NULL;
+    }
+    int decode_str = PyObject_IsTrue(args[3]);
+
+    const void *out_ptr = NULL;
+    uint32_t out_len = 0;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cmd_hget(eng, kptr, klen, fptr, flen, &out_ptr, &out_len);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+    Py_XDECREF(fown);
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "HGET failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    if (rc == 0) {
+        Py_RETURN_NONE;
+    }
+    if (decode_str) {
+        return PyUnicode_DecodeUTF8(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len, "replace");
+    }
+    return PyBytes_FromStringAndSize(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len);
+}
+
+static PyObject *py_cmd_hset(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "cmd_hset(eng, key, field, val)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+
+    const void *kptr = NULL, *fptr = NULL, *vptr = NULL;
+    uint32_t klen = 0, flen = 0, vlen = 0;
+    PyObject *kown = NULL, *fown = NULL, *vown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    if (extract_arg_bytes(args[2], &fptr, &flen, &fown) != 0) {
+        Py_XDECREF(kown);
+        return NULL;
+    }
+    if (extract_arg_bytes(args[3], &vptr, &vlen, &vown) != 0) {
+        Py_XDECREF(kown);
+        Py_XDECREF(fown);
+        return NULL;
+    }
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cmd_hset(eng, kptr, klen, fptr, flen, vptr, vlen);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+    Py_XDECREF(fown);
+    Py_XDECREF(vown);
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "HSET failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    return PyLong_FromLong(rc);
+}
+
+/*
+ * unpack_argv_seq
+ *      Unpack a Python sequence of command arguments into C argv/argv_lens
+ *      arrays (using stack storage up to 32 args to avoid heap allocation).
+ */
+static int unpack_argv_seq(PyObject *seq,
+                           int32_t *out_argc,
+                           const void **stack_ptrs,
+                           uint32_t *stack_lens,
+                           PyObject **stack_owners,
+                           const void ***out_ptrs,
+                           uint32_t **out_lens,
+                           PyObject ***out_owners) {
+    PyObject *fast = PySequence_Fast(seq, "command args must be a sequence");
+    if (!fast) return -1;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+    if (n <= 0) {
+        Py_DECREF(fast);
+        PyErr_SetString(PyExc_ValueError, "command args must not be empty");
+        return -1;
+    }
+
+    const void **ptrs = stack_ptrs;
+    uint32_t *lens = stack_lens;
+    PyObject **owners = stack_owners;
+    if (n > 32) {
+        ptrs = (const void **)malloc((size_t)n * sizeof(*ptrs));
+        lens = (uint32_t *)malloc((size_t)n * sizeof(*lens));
+        owners = (PyObject **)calloc((size_t)n, sizeof(*owners));
+        if (!ptrs || !lens || !owners) {
+            free(ptrs);
+            free(lens);
+            free(owners);
+            Py_DECREF(fast);
+            PyErr_NoMemory();
+            return -1;
+        }
+    } else {
+        memset(owners, 0, (size_t)n * sizeof(*owners));
+    }
+
+    PyObject **items = PySequence_Fast_ITEMS(fast);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (extract_arg_bytes(items[i], &ptrs[i], &lens[i], &owners[i]) != 0) {
+            for (Py_ssize_t j = 0; j < i; j++) Py_XDECREF(owners[j]);
+            if (n > 32) {
+                free(ptrs);
+                free(lens);
+                free(owners);
+            }
+            Py_DECREF(fast);
+            return -1;
+        }
+    }
+    Py_DECREF(fast);
+    *out_argc = (int32_t)n;
+    *out_ptrs = ptrs;
+    *out_lens = lens;
+    *out_owners = owners;
+    return 0;
+}
+
+static void release_argv_seq(int32_t argc,
+                             const void **stack_ptrs,
+                             const void **ptrs,
+                             uint32_t *lens,
+                             PyObject **owners) {
+    for (int32_t i = 0; i < argc; i++) {
+        Py_XDECREF(owners[i]);
+    }
+    if (ptrs != stack_ptrs) {
+        free(ptrs);
+        free(lens);
+        free(owners);
+    }
+}
+
+static PyObject *py_cmd_exec(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "cmd_exec(eng, args_seq, decode_str)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    int decode_str = PyObject_IsTrue(args[2]);
+
+    const void *s_ptrs[32];
+    uint32_t s_lens[32];
+    PyObject *s_owners[32];
+    const void **ptrs = NULL;
+    uint32_t *lens = NULL;
+    PyObject **owners = NULL;
+    int32_t argc = 0;
+
+    if (unpack_argv_seq(args[1], &argc, s_ptrs, s_lens, s_owners, &ptrs, &lens, &owners) != 0) {
+        return NULL;
+    }
+
+    valkey_rdma_reply_t reply;
+    memset(&reply, 0, sizeof(reply));
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cmd_exec(eng, argc, ptrs, lens, &reply);
+    Py_END_ALLOW_THREADS
+    release_argv_seq(argc, s_ptrs, ptrs, lens, owners);
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Command failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    return decode_reply_to_py(&reply, decode_str);
+}
+
+/*-------------------------------------------------------------------------
+ * C-Side Pipelined Batching
+ *-------------------------------------------------------------------------
+ */
+
+static PyObject *py_batch_reset(PyObject *self, PyObject *cap) {
+    (void)self;
+    valkey_rdma_engine_t *eng = get_engine(cap);
+    if (!eng) return NULL;
+    valkey_rdma_batch_reset(eng);
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_batch_add_ping(PyObject *self, PyObject *cap) {
+    (void)self;
+    valkey_rdma_engine_t *eng = get_engine(cap);
+    if (!eng) return NULL;
+    if (valkey_rdma_batch_add_ping(eng) != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "batch_add_ping failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_batch_add_get(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "batch_add_get(eng, key)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *kptr = NULL;
+    uint32_t klen = 0;
+    PyObject *kown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    int32_t rc = valkey_rdma_batch_add_get(eng, kptr, klen);
+    Py_XDECREF(kown);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "batch_add_get failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_batch_add_set(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "batch_add_set(eng, key, val)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *kptr = NULL, *vptr = NULL;
+    uint32_t klen = 0, vlen = 0;
+    PyObject *kown = NULL, *vown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    if (extract_arg_bytes(args[2], &vptr, &vlen, &vown) != 0) {
+        Py_XDECREF(kown);
+        return NULL;
+    }
+    int32_t rc = valkey_rdma_batch_add_set(eng, kptr, klen, vptr, vlen);
+    Py_XDECREF(kown);
+    Py_XDECREF(vown);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "batch_add_set failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_batch_add(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "batch_add(eng, args_seq)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+
+    const void *s_ptrs[32];
+    uint32_t s_lens[32];
+    PyObject *s_owners[32];
+    const void **ptrs = NULL;
+    uint32_t *lens = NULL;
+    PyObject **owners = NULL;
+    int32_t argc = 0;
+
+    if (unpack_argv_seq(args[1], &argc, s_ptrs, s_lens, s_owners, &ptrs, &lens, &owners) != 0) {
+        return NULL;
+    }
+    int32_t rc = valkey_rdma_batch_add(eng, argc, ptrs, lens);
+    release_argv_seq(argc, s_ptrs, ptrs, lens, owners);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "batch_add failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_batch_exec(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "batch_exec(eng, expected_count, decode_str)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    int32_t expected = (int32_t)PyLong_AsLong(args[1]);
+    int decode_str = PyObject_IsTrue(args[2]);
+    if (PyErr_Occurred()) return NULL;
+    if (expected <= 0) {
+        return PyList_New(0);
+    }
+
+    valkey_rdma_reply_t stack_buf[64];
+    valkey_rdma_reply_t *buf = stack_buf;
+    if (expected > 64) {
+        buf = (valkey_rdma_reply_t *)calloc((size_t)expected, sizeof(*buf));
+        if (!buf) return PyErr_NoMemory();
+    } else {
+        memset(stack_buf, 0, (size_t)expected * sizeof(*buf));
+    }
+
+    int32_t count;
+    Py_BEGIN_ALLOW_THREADS
+    count = valkey_rdma_batch_exec(eng, buf, expected);
+    Py_END_ALLOW_THREADS
+
+    if (count < 0) {
+        if (buf != stack_buf) free(buf);
+        PyErr_Format(RdmaError, "batch_exec failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+
+    PyObject *list = PyList_New((Py_ssize_t)count);
+    if (!list) {
+        if (buf != stack_buf) free(buf);
+        return NULL;
+    }
+    for (int32_t i = 0; i < count; i++) {
+        PyObject *item = decode_reply_to_py(&buf[i], decode_str);
+        if (!item) {
+            Py_DECREF(list);
+            if (buf != stack_buf) free(buf);
+            return NULL;
+        }
+        PyList_SET_ITEM(list, i, item);
+    }
+    if (buf != stack_buf) free(buf);
+    return list;
+}
+
+static PyObject *py_batch_ping_exec(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "batch_ping_exec(eng, count)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    int32_t count = (int32_t)PyLong_AsLong(args[1]);
+    if (PyErr_Occurred()) return NULL;
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_batch_ping_exec(eng, count);
+    Py_END_ALLOW_THREADS
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "ping_burst failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    return PyLong_FromLong(rc);
+}
+
+/*-------------------------------------------------------------------------
+ * Cluster Client
+ *-------------------------------------------------------------------------
+ */
+
+static PyObject *py_key_slot(PyObject *self, PyObject *key_obj) {
+    (void)self;
+    const void *kptr = NULL;
+    uint32_t klen = 0;
+    PyObject *kown = NULL;
+    if (extract_arg_bytes(key_obj, &kptr, &klen, &kown) != 0) return NULL;
+    uint16_t slot = valkey_rdma_key_slot(kptr, klen);
+    Py_XDECREF(kown);
+    return PyLong_FromUnsignedLong((unsigned long)slot);
+}
+
+static PyObject *py_cluster_connect(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 7) {
+        PyErr_SetString(PyExc_TypeError, "cluster_connect expects 7 arguments");
+        return NULL;
+    }
+    const char *host = PyUnicode_AsUTF8(args[0]);
+    if (!host) return NULL;
+    int32_t port = (int32_t)PyLong_AsLong(args[1]);
+    uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[2]);
+    int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[3]);
+    int32_t io_timeout_ms = (int32_t)PyLong_AsLong(args[4]);
+    int32_t busy_poll = PyObject_IsTrue(args[5]);
+    int32_t spin_us = (int32_t)PyLong_AsLong(args[6]);
+    if (PyErr_Occurred()) return NULL;
+
+    char err_buf[256];
+    err_buf[0] = '\0';
+    valkey_rdma_cluster_t *cl = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    cl = valkey_rdma_cluster_connect(host, port, rx_buf_size, connect_timeout_ms,
+                                     io_timeout_ms, busy_poll, spin_us,
+                                     err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+
+    if (!cl) {
+        PyErr_Format(RdmaError, "Cluster connect(%s:%d) failed: %s", host, port, err_buf);
+        return NULL;
+    }
+    return PyCapsule_New(cl, CLUSTER_CAPSULE_NAME, cluster_capsule_destructor);
+}
+
+static PyObject *py_cluster_close(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (PyCapsule_IsValid(cap, CLUSTER_CAPSULE_NAME)) {
+        valkey_rdma_cluster_t *cl = (valkey_rdma_cluster_t *)PyCapsule_GetPointer(cap, CLUSTER_CAPSULE_NAME);
+        if (cl != NULL) {
+            PyCapsule_SetDestructor(cap, NULL);
+            PyCapsule_SetName(cap, "zettuce.closed");
+            Py_BEGIN_ALLOW_THREADS
+            valkey_rdma_cluster_close(cl);
+            Py_END_ALLOW_THREADS
+        }
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_cluster_node_count(PyObject *self, PyObject *cap) {
+    (void)self;
+    valkey_rdma_cluster_t *cl = get_cluster(cap);
+    if (!cl) return NULL;
+    return PyLong_FromLong(valkey_rdma_cluster_node_count(cl));
+}
+
+static PyObject *py_cluster_refresh_slots(PyObject *self, PyObject *cap) {
+    (void)self;
+    valkey_rdma_cluster_t *cl = get_cluster(cap);
+    if (!cl) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cluster_refresh_slots(cl);
+    Py_END_ALLOW_THREADS
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Cluster refresh failed: %s", valkey_rdma_cluster_last_error(cl));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_cluster_get(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "cluster_get(cl, key, decode_str)");
+        return NULL;
+    }
+    valkey_rdma_cluster_t *cl = get_cluster(args[0]);
+    if (!cl) return NULL;
+    const void *kptr = NULL;
+    uint32_t klen = 0;
+    PyObject *kown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    int decode_str = PyObject_IsTrue(args[2]);
+
+    const void *out_ptr = NULL;
+    uint32_t out_len = 0;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cluster_get(cl, kptr, klen, &out_ptr, &out_len);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "Cluster GET failed: %s", valkey_rdma_cluster_last_error(cl));
+        return NULL;
+    }
+    if (rc == 0) Py_RETURN_NONE;
+    if (decode_str) {
+        return PyUnicode_DecodeUTF8(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len, "replace");
+    }
+    return PyBytes_FromStringAndSize(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len);
+}
+
+static PyObject *py_cluster_set(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 5) {
+        PyErr_SetString(PyExc_TypeError, "cluster_set(cl, key, val, px_ms, flags)");
+        return NULL;
+    }
+    valkey_rdma_cluster_t *cl = get_cluster(args[0]);
+    if (!cl) return NULL;
+    const void *kptr = NULL, *vptr = NULL;
+    uint32_t klen = 0, vlen = 0;
+    PyObject *kown = NULL, *vown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    if (extract_arg_bytes(args[2], &vptr, &vlen, &vown) != 0) {
+        Py_XDECREF(kown);
+        return NULL;
+    }
+    int64_t px_ms = (int64_t)PyLong_AsLongLong(args[3]);
+    int32_t flags = (int32_t)PyLong_AsLong(args[4]);
+    if (PyErr_Occurred()) {
+        Py_XDECREF(kown);
+        Py_XDECREF(vown);
+        return NULL;
+    }
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cluster_set(cl, kptr, klen, vptr, vlen, px_ms, flags);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+    Py_XDECREF(vown);
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "Cluster SET failed: %s", valkey_rdma_cluster_last_error(cl));
+        return NULL;
+    }
+    return PyBool_FromLong(rc == 1);
+}
+
+static PyObject *py_cluster_del(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "cluster_del(cl, key)");
+        return NULL;
+    }
+    valkey_rdma_cluster_t *cl = get_cluster(args[0]);
+    if (!cl) return NULL;
+    const void *kptr = NULL;
+    uint32_t klen = 0;
+    PyObject *kown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cluster_del(cl, kptr, klen);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "Cluster DEL failed: %s", valkey_rdma_cluster_last_error(cl));
+        return NULL;
+    }
+    return PyLong_FromLong(rc);
+}
+
+static PyObject *py_cluster_incrby(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "cluster_incrby(cl, key, delta)");
+        return NULL;
+    }
+    valkey_rdma_cluster_t *cl = get_cluster(args[0]);
+    if (!cl) return NULL;
+    const void *kptr = NULL;
+    uint32_t klen = 0;
+    PyObject *kown = NULL;
+    if (extract_arg_bytes(args[1], &kptr, &klen, &kown) != 0) return NULL;
+    int64_t delta = (int64_t)PyLong_AsLongLong(args[2]);
+    if (PyErr_Occurred()) {
+        Py_XDECREF(kown);
+        return NULL;
+    }
+
+    int64_t out_val = 0;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cluster_incrby(cl, kptr, klen, delta, &out_val);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(kown);
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Cluster INCRBY failed: %s", valkey_rdma_cluster_last_error(cl));
+        return NULL;
+    }
+    return PyLong_FromLongLong((long long)out_val);
+}
+
+static PyObject *py_cluster_exec(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "cluster_exec(cl, routing_key, args_seq, decode_str)");
+        return NULL;
+    }
+    valkey_rdma_cluster_t *cl = get_cluster(args[0]);
+    if (!cl) return NULL;
+    const void *rkptr = NULL;
+    uint32_t rklen = 0;
+    PyObject *rkown = NULL;
+    if (extract_arg_bytes(args[1], &rkptr, &rklen, &rkown) != 0) return NULL;
+    int decode_str = PyObject_IsTrue(args[3]);
+
+    const void *s_ptrs[32];
+    uint32_t s_lens[32];
+    PyObject *s_owners[32];
+    const void **ptrs = NULL;
+    uint32_t *lens = NULL;
+    PyObject **owners = NULL;
+    int32_t argc = 0;
+    if (unpack_argv_seq(args[2], &argc, s_ptrs, s_lens, s_owners, &ptrs, &lens, &owners) != 0) {
+        Py_XDECREF(rkown);
+        return NULL;
+    }
+
+    valkey_rdma_reply_t reply;
+    memset(&reply, 0, sizeof(reply));
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cluster_exec(cl, rkptr, rklen, argc, ptrs, lens, &reply);
+    Py_END_ALLOW_THREADS
+    release_argv_seq(argc, s_ptrs, ptrs, lens, owners);
+    Py_XDECREF(rkown);
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Cluster exec failed: %s", valkey_rdma_cluster_last_error(cl));
+        return NULL;
+    }
+    return decode_reply_to_py(&reply, decode_str);
+}
+
+/*-------------------------------------------------------------------------
+ * Pub/Sub & Sentinel
+ *-------------------------------------------------------------------------
+ */
+
+static PyObject *py_pubsub_subscribe(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) return NULL;
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *cptr = NULL;
+    uint32_t clen = 0;
+    PyObject *cown = NULL;
+    if (extract_arg_bytes(args[1], &cptr, &clen, &cown) != 0) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_pubsub_subscribe(eng, cptr, clen);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(cown);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "SUBSCRIBE failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_pubsub_psubscribe(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) return NULL;
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *pptr = NULL;
+    uint32_t plen = 0;
+    PyObject *pown = NULL;
+    if (extract_arg_bytes(args[1], &pptr, &plen, &pown) != 0) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_pubsub_psubscribe(eng, pptr, plen);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(pown);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "PSUBSCRIBE failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_pubsub_unsubscribe(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) return NULL;
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *cptr = NULL;
+    uint32_t clen = 0;
+    PyObject *cown = NULL;
+    if (extract_arg_bytes(args[1], &cptr, &clen, &cown) != 0) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_pubsub_unsubscribe(eng, cptr, clen);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(cown);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "UNSUBSCRIBE failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_pubsub_publish(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) return NULL;
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *cptr = NULL, *mptr = NULL;
+    uint32_t clen = 0, mlen = 0;
+    PyObject *cown = NULL, *mown = NULL;
+    if (extract_arg_bytes(args[1], &cptr, &clen, &cown) != 0) return NULL;
+    if (extract_arg_bytes(args[2], &mptr, &mlen, &mown) != 0) {
+        Py_XDECREF(cown);
+        return NULL;
+    }
+    int64_t receivers = 0;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_pubsub_publish(eng, cptr, clen, mptr, mlen, &receivers);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(cown);
+    Py_XDECREF(mown);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "PUBLISH failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    return PyLong_FromLongLong((long long)receivers);
+}
+
+static PyObject *py_pubsub_poll(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "pubsub_poll(eng, timeout_ms, decode_str)");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    int32_t timeout_ms = (int32_t)PyLong_AsLong(args[1]);
+    int decode_str = PyObject_IsTrue(args[2]);
+    if (PyErr_Occurred()) return NULL;
+
+    valkey_rdma_pubsub_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_pubsub_poll(eng, timeout_ms, &msg);
+    Py_END_ALLOW_THREADS
+
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "Pub/Sub poll failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    if (rc == 0) {
+        Py_RETURN_NONE;
+    }
+
+    PyObject *ch = PyUnicode_DecodeUTF8(msg.channel_ptr ? (const char *)msg.channel_ptr : "",
+                                        (Py_ssize_t)msg.channel_len, "replace");
+    PyObject *pat = (msg.pattern_ptr && msg.pattern_len > 0)
+                        ? PyUnicode_DecodeUTF8((const char *)msg.pattern_ptr, (Py_ssize_t)msg.pattern_len, "replace")
+                        : Py_NewRef(Py_None);
+    PyObject *payload = decode_str
+                            ? PyUnicode_DecodeUTF8(msg.payload_ptr ? (const char *)msg.payload_ptr : "",
+                                                   (Py_ssize_t)msg.payload_len, "replace")
+                            : PyBytes_FromStringAndSize(msg.payload_ptr ? (const char *)msg.payload_ptr : "",
+                                                        (Py_ssize_t)msg.payload_len);
+    if (!ch || !pat || !payload) {
+        Py_XDECREF(ch);
+        Py_XDECREF(pat);
+        Py_XDECREF(payload);
+        return NULL;
+    }
+    PyObject *tup = Py_BuildValue("(iOOOL)", msg.kind, ch, pat, payload, (long long)msg.sub_count);
+    Py_DECREF(ch);
+    Py_DECREF(pat);
+    Py_DECREF(payload);
+    return tup;
+}
+
+static PyObject *py_sentinel_get_master(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "sentinel_get_master(host, port, master_name, timeout_ms)");
+        return NULL;
+    }
+    const char *host = PyUnicode_AsUTF8(args[0]);
+    int32_t port = (int32_t)PyLong_AsLong(args[1]);
+    const char *master_name = PyUnicode_AsUTF8(args[2]);
+    int32_t timeout_ms = (int32_t)PyLong_AsLong(args[3]);
+    if (!host || !master_name || PyErr_Occurred()) return NULL;
+
+    char out_host[128];
+    int32_t out_port = 0;
+    char err_buf[256];
+    out_host[0] = '\0';
+    err_buf[0] = '\0';
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_sentinel_get_master(host, port, master_name, timeout_ms,
+                                         out_host, (uint32_t)sizeof(out_host),
+                                         &out_port, err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Sentinel lookup failed: %s", err_buf);
+        return NULL;
+    }
+    return Py_BuildValue("(si)", out_host, (int)out_port);
+}
+
+/*-------------------------------------------------------------------------
+ * Module Registration
+ *-------------------------------------------------------------------------
+ */
+
+/* Standard CPython idiom silencing GCC -Wcast-function-type on METH_FASTCALL */
+#define FASTCALL_CAST(fn) ((PyCFunction)(void (*)(void))(fn))
+
+static PyMethodDef ValkeyRdmaMethods[] = {
+    {"is_available", py_is_available, METH_NOARGS, "Probe whether RDMA runtime libraries are available."},
+    {"engine_connect", FASTCALL_CAST(py_engine_connect), METH_FASTCALL, "Connect a native valkey_rdma_engine_t."},
+    {"engine_close", py_engine_close, METH_O, "Close a native valkey_rdma_engine_t."},
+    {"engine_is_connected", py_engine_is_connected, METH_O, "Check whether the native RDMA engine is connected."},
+    {"cmd_ping", py_cmd_ping, METH_O, "Execute single-call RDMA PING."},
+    {"cmd_get", FASTCALL_CAST(py_cmd_get), METH_FASTCALL, "Execute single-call RDMA GET."},
+    {"cmd_set", FASTCALL_CAST(py_cmd_set), METH_FASTCALL, "Execute single-call RDMA SET."},
+    {"cmd_del", FASTCALL_CAST(py_cmd_del), METH_FASTCALL, "Execute single-call RDMA DEL."},
+    {"cmd_incrby", FASTCALL_CAST(py_cmd_incrby), METH_FASTCALL, "Execute single-call RDMA INCRBY."},
+    {"cmd_hget", FASTCALL_CAST(py_cmd_hget), METH_FASTCALL, "Execute single-call RDMA HGET."},
+    {"cmd_hset", FASTCALL_CAST(py_cmd_hset), METH_FASTCALL, "Execute single-call RDMA HSET."},
+    {"cmd_exec", FASTCALL_CAST(py_cmd_exec), METH_FASTCALL, "Execute any Valkey command over RDMA."},
+    {"batch_reset", py_batch_reset, METH_O, "Reset the C-side pipelined batch buffer."},
+    {"batch_add_ping", py_batch_add_ping, METH_O, "Queue PING into the C batch."},
+    {"batch_add_get", FASTCALL_CAST(py_batch_add_get), METH_FASTCALL, "Queue GET into the C batch."},
+    {"batch_add_set", FASTCALL_CAST(py_batch_add_set), METH_FASTCALL, "Queue SET into the C batch."},
+    {"batch_add", FASTCALL_CAST(py_batch_add), METH_FASTCALL, "Queue arbitrary command into the C batch."},
+    {"batch_exec", FASTCALL_CAST(py_batch_exec), METH_FASTCALL, "Flush C batch in one RDMA doorbell and decode replies."},
+    {"batch_ping_exec", FASTCALL_CAST(py_batch_ping_exec), METH_FASTCALL, "Execute count pipelined PINGs in one C call."},
+    {"key_slot", py_key_slot, METH_O, "Compute Valkey Cluster CRC16 slot (0..16383) with hash-tag support."},
+    {"cluster_connect", FASTCALL_CAST(py_cluster_connect), METH_FASTCALL, "Connect a C Valkey Cluster RDMA client."},
+    {"cluster_close", py_cluster_close, METH_O, "Close a C Valkey Cluster RDMA client."},
+    {"cluster_node_count", py_cluster_node_count, METH_O, "Return active cluster master node count."},
+    {"cluster_refresh_slots", py_cluster_refresh_slots, METH_O, "Refresh CLUSTER SLOTS topology."},
+    {"cluster_get", FASTCALL_CAST(py_cluster_get), METH_FASTCALL, "Execute cluster-routed GET with MOVED/ASK."},
+    {"cluster_set", FASTCALL_CAST(py_cluster_set), METH_FASTCALL, "Execute cluster-routed SET with MOVED/ASK."},
+    {"cluster_del", FASTCALL_CAST(py_cluster_del), METH_FASTCALL, "Execute cluster-routed DEL with MOVED/ASK."},
+    {"cluster_incrby", FASTCALL_CAST(py_cluster_incrby), METH_FASTCALL, "Execute cluster-routed INCRBY with MOVED/ASK."},
+    {"cluster_exec", FASTCALL_CAST(py_cluster_exec), METH_FASTCALL, "Execute arbitrary cluster-routed command."},
+    {"pubsub_subscribe", FASTCALL_CAST(py_pubsub_subscribe), METH_FASTCALL, "SUBSCRIBE to a channel."},
+    {"pubsub_psubscribe", FASTCALL_CAST(py_pubsub_psubscribe), METH_FASTCALL, "PSUBSCRIBE to a glob pattern."},
+    {"pubsub_unsubscribe", FASTCALL_CAST(py_pubsub_unsubscribe), METH_FASTCALL, "UNSUBSCRIBE from a channel."},
+    {"pubsub_publish", FASTCALL_CAST(py_pubsub_publish), METH_FASTCALL, "PUBLISH a message to a channel."},
+    {"pubsub_poll", FASTCALL_CAST(py_pubsub_poll), METH_FASTCALL, "Poll next Pub/Sub message with timeout."},
+    {"sentinel_get_master", FASTCALL_CAST(py_sentinel_get_master), METH_FASTCALL, "Resolve master from Valkey Sentinel."},
+    {NULL, NULL, 0, NULL},
+};
+
+static struct PyModuleDef valkey_rdma_module = {
+    PyModuleDef_HEAD_INIT,
+    "_zettuce_ext",
+    "Native CPython METH_FASTCALL extension for Valkey-over-RDMA (libvalkey_rdma_ffm.so).",
+    -1,
+    ValkeyRdmaMethods,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+};
+
+PyMODINIT_FUNC PyInit__zettuce_ext(void) {
+    PyObject *m = PyModule_Create(&valkey_rdma_module);
+    if (!m) return NULL;
+
+    RdmaError = PyErr_NewException("zettuce.RdmaError", PyExc_RuntimeError, NULL);
+    if (!RdmaError) {
+        Py_DECREF(m);
+        return NULL;
+    }
+    Py_INCREF(RdmaError);
+    if (PyModule_AddObject(m, "RdmaError", RdmaError) < 0) {
+        Py_DECREF(RdmaError);
+        Py_DECREF(m);
+        return NULL;
+    }
+
+    ValkeyCommandError = PyErr_NewException("zettuce.ValkeyCommandError", RdmaError, NULL);
+    if (!ValkeyCommandError) {
+        Py_DECREF(m);
+        return NULL;
+    }
+    Py_INCREF(ValkeyCommandError);
+    if (PyModule_AddObject(m, "ValkeyCommandError", ValkeyCommandError) < 0) {
+        Py_DECREF(ValkeyCommandError);
+        Py_DECREF(m);
+        return NULL;
+    }
+
+    PyModule_AddIntConstant(m, "SET_FLAG_NONE", VK_SET_FLAG_NONE);
+    PyModule_AddIntConstant(m, "SET_FLAG_NX", VK_SET_FLAG_NX);
+    PyModule_AddIntConstant(m, "SET_FLAG_XX", VK_SET_FLAG_XX);
+    PyModule_AddIntConstant(m, "PUBSUB_NONE", VK_PUBSUB_NONE);
+    PyModule_AddIntConstant(m, "PUBSUB_MESSAGE", VK_PUBSUB_MESSAGE);
+    PyModule_AddIntConstant(m, "PUBSUB_PMESSAGE", VK_PUBSUB_PMESSAGE);
+    PyModule_AddIntConstant(m, "PUBSUB_SUBSCRIBE", VK_PUBSUB_SUBSCRIBE);
+    PyModule_AddIntConstant(m, "PUBSUB_UNSUBSCRIBE", VK_PUBSUB_UNSUBSCRIBE);
+    PyModule_AddIntConstant(m, "PUBSUB_PSUBSCRIBE", VK_PUBSUB_PSUBSCRIBE);
+    PyModule_AddIntConstant(m, "PUBSUB_PUNSUBSCRIBE", VK_PUBSUB_PUNSUBSCRIBE);
+    PyModule_AddIntConstant(m, "DEFAULT_RX_LEN", VALKEY_RDMA_DEFAULT_RX_LEN);
+    return m;
+}

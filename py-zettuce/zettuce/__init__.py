@@ -1,0 +1,42 @@
+"""
+Valkey-over-RDMA high-performance Python client backed by CPython METH_FASTCALL + libvalkey_rdma_ffm.so.
+"""
+
+from . import _zettuce_ext as _ext
+from .client import (
+    PubSubMessage,
+    RdmaOptions,
+    ScanResult,
+    ValkeyRdmaBatch,
+    ValkeyRdmaClient,
+    ValkeyRdmaClusterClient,
+    ValkeyRdmaConnection,
+    ValkeyRdmaPool,
+    ValkeyRdmaPubSub,
+    ValkeyRdmaSentinel,
+    is_available,
+    key_slot,
+)
+from .aio import AsyncValkeyRdmaConnection, AsyncValkeyRdmaPool
+
+RdmaError = _ext.RdmaError
+ValkeyCommandError = _ext.ValkeyCommandError
+
+__all__ = [
+    "RdmaError",
+    "ValkeyCommandError",
+    "RdmaOptions",
+    "ScanResult",
+    "PubSubMessage",
+    "ValkeyRdmaClient",
+    "ValkeyRdmaConnection",
+    "ValkeyRdmaBatch",
+    "ValkeyRdmaPool",
+    "ValkeyRdmaClusterClient",
+    "ValkeyRdmaPubSub",
+    "ValkeyRdmaSentinel",
+    "AsyncValkeyRdmaConnection",
+    "AsyncValkeyRdmaPool",
+    "is_available",
+    "key_slot",
+]

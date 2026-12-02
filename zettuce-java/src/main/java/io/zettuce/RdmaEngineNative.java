@@ -1,0 +1,712 @@
+/*-------------------------------------------------------------------------
+ *
+ * RdmaEngineNative.java
+ *      Java 25 FFM downcall bindings for the C RESP, Batch, Cluster, Pub/Sub,
+ *      and Sentinel engines inside libvalkey_rdma_ffm.so.
+ *
+ * BIG PICTURE
+ * -----------
+ * Shares the already-loaded native library from RdmaNative.symbolLookup() and
+ * binds every high-level C engine entry point once at class-load time.
+ *
+ * Struct Layouts (LP64, verified by _Static_assert in C headers):
+ *   valkey_rdma_reply_t (32 bytes):
+ *     0: int32  type
+ *     4: uint32 str_len
+ *     8: int64  integer
+ *    16: ptr    ptr
+ *    24: double dbl
+ *
+ *   valkey_rdma_pubsub_msg_t (48 bytes):
+ *     0: int32  kind
+ *     4: uint32 channel_len
+ *     8: uint32 pattern_len
+ *    12: uint32 payload_len
+ *    16: ptr    channel_ptr
+ *    24: ptr    pattern_ptr
+ *    32: ptr    payload_ptr
+ *    40: int64  sub_count
+ *
+ *-------------------------------------------------------------------------
+ */
+package io.zettuce;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+
+/**
+ * Java 25 FFM bindings for C-side Valkey RESP, Batch, Cluster, Pub/Sub, and Sentinel engines.
+ *
+ * @since 8.0
+ */
+public final class RdmaEngineNative {
+
+    /* valkey_rdma_reply_t constants & offsets */
+    public static final long REPLY_SIZE = 32L;
+
+    public static final long REPLY_OFF_TYPE = 0L;
+
+    public static final long REPLY_OFF_LEN = 4L;
+
+    public static final long REPLY_OFF_INT = 8L;
+
+    public static final long REPLY_OFF_PTR = 16L;
+
+    public static final long REPLY_OFF_DBL = 24L;
+
+    public static final int REPLY_NIL = 0;
+
+    public static final int REPLY_STRING = 1;
+
+    public static final int REPLY_INTEGER = 2;
+
+    public static final int REPLY_ERROR = 3;
+
+    public static final int REPLY_DOUBLE = 4;
+
+    public static final int REPLY_BOOL = 5;
+
+    public static final int REPLY_ARRAY = 6;
+
+    public static final int REPLY_MAP = 7;
+
+    public static final int REPLY_PUSH = 8;
+
+    public static final int SET_FLAG_NONE = 0;
+
+    public static final int SET_FLAG_NX = 1;
+
+    public static final int SET_FLAG_XX = 2;
+
+    /* valkey_rdma_pubsub_msg_t constants & offsets */
+    public static final long PUBSUB_MSG_SIZE = 48L;
+
+    public static final long PS_OFF_KIND = 0L;
+
+    public static final long PS_OFF_CH_LEN = 4L;
+
+    public static final long PS_OFF_PAT_LEN = 8L;
+
+    public static final long PS_OFF_PAY_LEN = 12L;
+
+    public static final long PS_OFF_CH_PTR = 16L;
+
+    public static final long PS_OFF_PAT_PTR = 24L;
+
+    public static final long PS_OFF_PAY_PTR = 32L;
+
+    public static final long PS_OFF_SUB_CNT = 40L;
+
+    public static final int PUBSUB_MESSAGE = 1;
+
+    public static final int PUBSUB_PMESSAGE = 2;
+
+    public static final int PUBSUB_SUBSCRIBE = 3;
+
+    public static final int PUBSUB_UNSUBSCRIBE = 4;
+
+    public static final int PUBSUB_PSUBSCRIBE = 5;
+
+    public static final int PUBSUB_PUNSUBSCRIBE = 6;
+
+    /* Engine lifecycle */
+    private static final MethodHandle MH_ENG_CONNECT;
+
+    private static final MethodHandle MH_ENG_CLOSE;
+
+    private static final MethodHandle MH_ENG_IS_CONNECTED;
+
+    private static final MethodHandle MH_ENG_LAST_ERROR;
+
+    /* Fast single-call C commands */
+    private static final MethodHandle MH_CMD_PING;
+
+    private static final MethodHandle MH_CMD_GET;
+
+    private static final MethodHandle MH_CMD_SET;
+
+    private static final MethodHandle MH_CMD_DEL;
+
+    private static final MethodHandle MH_CMD_INCRBY;
+
+    private static final MethodHandle MH_CMD_HGET;
+
+    private static final MethodHandle MH_CMD_HSET;
+
+    private static final MethodHandle MH_CMD_EXEC;
+
+    /* Batch / pipeline */
+    private static final MethodHandle MH_BATCH_RESET;
+
+    private static final MethodHandle MH_BATCH_ADD;
+
+    private static final MethodHandle MH_BATCH_ADD_PING;
+
+    private static final MethodHandle MH_BATCH_ADD_GET;
+
+    private static final MethodHandle MH_BATCH_ADD_SET;
+
+    private static final MethodHandle MH_BATCH_EXEC;
+
+    private static final MethodHandle MH_BATCH_PING_EXEC;
+
+    /* Cluster */
+    private static final MethodHandle MH_KEY_SLOT;
+
+    private static final MethodHandle MH_CLUSTER_CONNECT;
+
+    private static final MethodHandle MH_CLUSTER_CLOSE;
+
+    private static final MethodHandle MH_CLUSTER_REFRESH;
+
+    private static final MethodHandle MH_CLUSTER_NODE_COUNT;
+
+    private static final MethodHandle MH_CLUSTER_LAST_ERROR;
+
+    private static final MethodHandle MH_CLUSTER_EXEC;
+
+    private static final MethodHandle MH_CLUSTER_GET;
+
+    private static final MethodHandle MH_CLUSTER_SET;
+
+    private static final MethodHandle MH_CLUSTER_DEL;
+
+    private static final MethodHandle MH_CLUSTER_INCRBY;
+
+    /* Pub/Sub & Sentinel */
+    private static final MethodHandle MH_PS_SUBSCRIBE;
+
+    private static final MethodHandle MH_PS_PSUBSCRIBE;
+
+    private static final MethodHandle MH_PS_UNSUBSCRIBE;
+
+    private static final MethodHandle MH_PS_PUBLISH;
+
+    private static final MethodHandle MH_PS_POLL;
+
+    private static final MethodHandle MH_SENTINEL_GET_MASTER;
+
+    static {
+        SymbolLookup lookup = RdmaNative.symbolLookup();
+        Linker linker = Linker.nativeLinker();
+        Linker.Option critical = Linker.Option.critical(false);
+
+        MH_ENG_CONNECT = bind(linker, lookup, "valkey_rdma_engine_connect",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_ENG_CLOSE = bind(linker, lookup, "valkey_rdma_engine_close", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_ENG_IS_CONNECTED = bind(linker, lookup, "valkey_rdma_engine_is_connected",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_ENG_LAST_ERROR = bind(linker, lookup, "valkey_rdma_engine_last_error",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+
+        MH_CMD_PING = bind(linker, lookup, "valkey_rdma_cmd_ping",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_CMD_GET = bind(linker, lookup, "valkey_rdma_cmd_get", FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_CMD_SET = bind(linker, lookup, "valkey_rdma_cmd_set",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+        MH_CMD_DEL = bind(linker, lookup, "valkey_rdma_cmd_del",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CMD_INCRBY = bind(linker, lookup, "valkey_rdma_cmd_incrby", FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+        MH_CMD_HGET = bind(linker, lookup, "valkey_rdma_cmd_hget",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_CMD_HSET = bind(linker, lookup, "valkey_rdma_cmd_hset",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CMD_EXEC = bind(linker, lookup, "valkey_rdma_cmd_exec", FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+
+        MH_BATCH_RESET = bind(linker, lookup, "valkey_rdma_batch_reset", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS),
+                critical);
+        MH_BATCH_ADD = bind(linker, lookup, "valkey_rdma_batch_add", FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_BATCH_ADD_PING = bind(linker, lookup, "valkey_rdma_batch_add_ping",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_BATCH_ADD_GET = bind(linker, lookup, "valkey_rdma_batch_add_get",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_BATCH_ADD_SET = bind(linker, lookup, "valkey_rdma_batch_add_set", FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_BATCH_EXEC = bind(linker, lookup, "valkey_rdma_batch_exec",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_BATCH_PING_EXEC = bind(linker, lookup, "valkey_rdma_batch_ping_exec",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+
+        MH_KEY_SLOT = bind(linker, lookup, "valkey_rdma_key_slot",
+                FunctionDescriptor.of(ValueLayout.JAVA_SHORT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT), critical);
+        MH_CLUSTER_CONNECT = bind(linker, lookup, "valkey_rdma_cluster_connect",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CLUSTER_CLOSE = bind(linker, lookup, "valkey_rdma_cluster_close", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_CLUSTER_REFRESH = bind(linker, lookup, "valkey_rdma_cluster_refresh_slots",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_CLUSTER_NODE_COUNT = bind(linker, lookup, "valkey_rdma_cluster_node_count",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_CLUSTER_LAST_ERROR = bind(linker, lookup, "valkey_rdma_cluster_last_error",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_CLUSTER_EXEC = bind(linker, lookup, "valkey_rdma_cluster_exec",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_CLUSTER_GET = bind(linker, lookup, "valkey_rdma_cluster_get", FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_CLUSTER_SET = bind(linker, lookup, "valkey_rdma_cluster_set",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+        MH_CLUSTER_DEL = bind(linker, lookup, "valkey_rdma_cluster_del",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CLUSTER_INCRBY = bind(linker, lookup, "valkey_rdma_cluster_incrby", FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+
+        MH_PS_SUBSCRIBE = bind(linker, lookup, "valkey_rdma_pubsub_subscribe",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_PS_PSUBSCRIBE = bind(linker, lookup, "valkey_rdma_pubsub_psubscribe",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_PS_UNSUBSCRIBE = bind(linker, lookup, "valkey_rdma_pubsub_unsubscribe",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_PS_PUBLISH = bind(linker, lookup, "valkey_rdma_pubsub_publish",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_PS_POLL = bind(linker, lookup, "valkey_rdma_pubsub_poll",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_SENTINEL_GET_MASTER = bind(linker, lookup, "valkey_rdma_sentinel_get_master",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    }
+
+    private RdmaEngineNative() {
+    }
+
+    private static MethodHandle bind(Linker linker, SymbolLookup lookup, String name, FunctionDescriptor desc,
+            Linker.Option... opts) {
+        MemorySegment sym = lookup.find(name).orElseThrow(() -> new UnsatisfiedLinkError("Missing C engine symbol: " + name));
+        return linker.downcallHandle(sym, desc, opts);
+    }
+
+    public static MemorySegment engineConnect(String host, int port, RdmaConnectionOptions opts) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment h = arena.allocateFrom(host);
+            MemorySegment src = opts.getSourceAddress() != null ? arena.allocateFrom(opts.getSourceAddress())
+                    : MemorySegment.NULL;
+            MemorySegment err = arena.allocate(256);
+            MemorySegment eng = (MemorySegment) MH_ENG_CONNECT.invokeExact(h, port, src, opts.getRxBufferSize(),
+                    Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
+                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), err, 256);
+            if (eng.equals(MemorySegment.NULL)) {
+                throw new RdmaException("RDMA engine connect failed (" + host + ":" + port + "): " + err.getString(0));
+            }
+            return eng;
+        } catch (RdmaException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("RDMA engine connect error", t);
+        }
+    }
+
+    public static void engineClose(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_ENG_CLOSE.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("RDMA engine close error", t);
+        }
+    }
+
+    public static boolean engineIsConnected(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return false;
+        }
+        try {
+            return ((int) MH_ENG_IS_CONNECTED.invokeExact(eng)) == 1;
+        } catch (Throwable t) {
+            throw new RdmaException("RDMA engine isConnected error", t);
+        }
+    }
+
+    public static String engineLastError(MemorySegment eng) {
+        try {
+            MemorySegment p = (MemorySegment) MH_ENG_LAST_ERROR.invokeExact(eng);
+            return p.equals(MemorySegment.NULL) ? "" : p.reinterpret(256).getString(0);
+        } catch (Throwable t) {
+            return t.getMessage();
+        }
+    }
+
+    public static int cmdPing(MemorySegment eng) {
+        try {
+            return (int) MH_CMD_PING.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("cmdPing error", t);
+        }
+    }
+
+    public static int cmdGet(MemorySegment eng, MemorySegment key, int keyLen, MemorySegment outPtr, MemorySegment outLen) {
+        try {
+            return (int) MH_CMD_GET.invokeExact(eng, key, keyLen, outPtr, outLen);
+        } catch (Throwable t) {
+            throw new RdmaException("cmdGet error", t);
+        }
+    }
+
+    public static int cmdSet(MemorySegment eng, MemorySegment key, int keyLen, MemorySegment val, int valLen, long pxMs,
+            int flags) {
+        try {
+            return (int) MH_CMD_SET.invokeExact(eng, key, keyLen, val, valLen, pxMs, flags);
+        } catch (Throwable t) {
+            throw new RdmaException("cmdSet error", t);
+        }
+    }
+
+    public static int cmdDel(MemorySegment eng, MemorySegment key, int keyLen) {
+        try {
+            return (int) MH_CMD_DEL.invokeExact(eng, key, keyLen);
+        } catch (Throwable t) {
+            throw new RdmaException("cmdDel error", t);
+        }
+    }
+
+    public static int cmdIncrBy(MemorySegment eng, MemorySegment key, int keyLen, long delta, MemorySegment outVal) {
+        try {
+            return (int) MH_CMD_INCRBY.invokeExact(eng, key, keyLen, delta, outVal);
+        } catch (Throwable t) {
+            throw new RdmaException("cmdIncrBy error", t);
+        }
+    }
+
+    public static int cmdHget(MemorySegment eng, MemorySegment key, int keyLen, MemorySegment field, int fieldLen,
+            MemorySegment outPtr, MemorySegment outLen) {
+        try {
+            return (int) MH_CMD_HGET.invokeExact(eng, key, keyLen, field, fieldLen, outPtr, outLen);
+        } catch (Throwable t) {
+            throw new RdmaException("cmdHget error", t);
+        }
+    }
+
+    public static int cmdHset(MemorySegment eng, MemorySegment key, int keyLen, MemorySegment field, int fieldLen,
+            MemorySegment val, int valLen) {
+        try {
+            return (int) MH_CMD_HSET.invokeExact(eng, key, keyLen, field, fieldLen, val, valLen);
+        } catch (Throwable t) {
+            throw new RdmaException("cmdHset error", t);
+        }
+    }
+
+    public static int cmdExec(MemorySegment eng, int argc, MemorySegment argvPtrs, MemorySegment argvLens,
+            MemorySegment outReply) {
+        try {
+            return (int) MH_CMD_EXEC.invokeExact(eng, argc, argvPtrs, argvLens, outReply);
+        } catch (Throwable t) {
+            throw new RdmaException("cmdExec error", t);
+        }
+    }
+
+    public static void batchReset(MemorySegment eng) {
+        try {
+            MH_BATCH_RESET.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("batchReset error", t);
+        }
+    }
+
+    public static int batchAdd(MemorySegment eng, int argc, MemorySegment argvPtrs, MemorySegment argvLens) {
+        try {
+            return (int) MH_BATCH_ADD.invokeExact(eng, argc, argvPtrs, argvLens);
+        } catch (Throwable t) {
+            throw new RdmaException("batchAdd error", t);
+        }
+    }
+
+    public static int batchAddPing(MemorySegment eng) {
+        try {
+            return (int) MH_BATCH_ADD_PING.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("batchAddPing error", t);
+        }
+    }
+
+    public static int batchAddGet(MemorySegment eng, MemorySegment key, int keyLen) {
+        try {
+            return (int) MH_BATCH_ADD_GET.invokeExact(eng, key, keyLen);
+        } catch (Throwable t) {
+            throw new RdmaException("batchAddGet error", t);
+        }
+    }
+
+    public static int batchAddSet(MemorySegment eng, MemorySegment key, int keyLen, MemorySegment val, int valLen) {
+        try {
+            return (int) MH_BATCH_ADD_SET.invokeExact(eng, key, keyLen, val, valLen);
+        } catch (Throwable t) {
+            throw new RdmaException("batchAddSet error", t);
+        }
+    }
+
+    public static int batchExec(MemorySegment eng, MemorySegment outReplies, int maxReplies) {
+        try {
+            return (int) MH_BATCH_EXEC.invokeExact(eng, outReplies, maxReplies);
+        } catch (Throwable t) {
+            throw new RdmaException("batchExec error", t);
+        }
+    }
+
+    public static int batchPingExec(MemorySegment eng, int count) {
+        try {
+            return (int) MH_BATCH_PING_EXEC.invokeExact(eng, count);
+        } catch (Throwable t) {
+            throw new RdmaException("batchPingExec error", t);
+        }
+    }
+
+    public static int keySlot(MemorySegment key, int keyLen) {
+        try {
+            return Short.toUnsignedInt((short) MH_KEY_SLOT.invokeExact(key, keyLen));
+        } catch (Throwable t) {
+            throw new RdmaException("keySlot error", t);
+        }
+    }
+
+    public static MemorySegment clusterConnect(String host, int port, RdmaConnectionOptions opts) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment h = arena.allocateFrom(host);
+            MemorySegment err = arena.allocate(256);
+            MemorySegment cl = (MemorySegment) MH_CLUSTER_CONNECT.invokeExact(h, port, opts.getRxBufferSize(),
+                    Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
+                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), err, 256);
+            if (cl.equals(MemorySegment.NULL)) {
+                throw new RdmaException("RDMA cluster connect failed: " + err.getString(0));
+            }
+            return cl;
+        } catch (RdmaException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("RDMA cluster connect error", t);
+        }
+    }
+
+    public static void clusterClose(MemorySegment cl) {
+        if (cl == null || cl.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_CLUSTER_CLOSE.invokeExact(cl);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterClose error", t);
+        }
+    }
+
+    public static int clusterRefreshSlots(MemorySegment cl) {
+        try {
+            return (int) MH_CLUSTER_REFRESH.invokeExact(cl);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterRefreshSlots error", t);
+        }
+    }
+
+    public static int clusterNodeCount(MemorySegment cl) {
+        try {
+            return (int) MH_CLUSTER_NODE_COUNT.invokeExact(cl);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterNodeCount error", t);
+        }
+    }
+
+    public static String clusterLastError(MemorySegment cl) {
+        try {
+            MemorySegment p = (MemorySegment) MH_CLUSTER_LAST_ERROR.invokeExact(cl);
+            return p.equals(MemorySegment.NULL) ? "" : p.reinterpret(256).getString(0);
+        } catch (Throwable t) {
+            return t.getMessage();
+        }
+    }
+
+    public static int clusterExec(MemorySegment cl, MemorySegment routingKey, int rkLen, int argc, MemorySegment argvPtrs,
+            MemorySegment argvLens, MemorySegment outReply) {
+        try {
+            return (int) MH_CLUSTER_EXEC.invokeExact(cl, routingKey, rkLen, argc, argvPtrs, argvLens, outReply);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterExec error", t);
+        }
+    }
+
+    public static int clusterGet(MemorySegment cl, MemorySegment key, int keyLen, MemorySegment outPtr, MemorySegment outLen) {
+        try {
+            return (int) MH_CLUSTER_GET.invokeExact(cl, key, keyLen, outPtr, outLen);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterGet error", t);
+        }
+    }
+
+    public static int clusterSet(MemorySegment cl, MemorySegment key, int keyLen, MemorySegment val, int valLen, long pxMs,
+            int flags) {
+        try {
+            return (int) MH_CLUSTER_SET.invokeExact(cl, key, keyLen, val, valLen, pxMs, flags);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterSet error", t);
+        }
+    }
+
+    public static int clusterDel(MemorySegment cl, MemorySegment key, int keyLen) {
+        try {
+            return (int) MH_CLUSTER_DEL.invokeExact(cl, key, keyLen);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterDel error", t);
+        }
+    }
+
+    public static int clusterIncrBy(MemorySegment cl, MemorySegment key, int keyLen, long delta, MemorySegment outVal) {
+        try {
+            return (int) MH_CLUSTER_INCRBY.invokeExact(cl, key, keyLen, delta, outVal);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterIncrBy error", t);
+        }
+    }
+
+    public static int pubsubSubscribe(MemorySegment eng, MemorySegment ch, int chLen) {
+        try {
+            return (int) MH_PS_SUBSCRIBE.invokeExact(eng, ch, chLen);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubSubscribe error", t);
+        }
+    }
+
+    public static int pubsubPsubscribe(MemorySegment eng, MemorySegment pat, int patLen) {
+        try {
+            return (int) MH_PS_PSUBSCRIBE.invokeExact(eng, pat, patLen);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubPsubscribe error", t);
+        }
+    }
+
+    public static int pubsubUnsubscribe(MemorySegment eng, MemorySegment ch, int chLen) {
+        try {
+            return (int) MH_PS_UNSUBSCRIBE.invokeExact(eng, ch, chLen);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubUnsubscribe error", t);
+        }
+    }
+
+    public static int pubsubPublish(MemorySegment eng, MemorySegment ch, int chLen, MemorySegment payload, int payLen,
+            MemorySegment outReceivers) {
+        try {
+            return (int) MH_PS_PUBLISH.invokeExact(eng, ch, chLen, payload, payLen, outReceivers);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubPublish error", t);
+        }
+    }
+
+    public static int pubsubPoll(MemorySegment eng, int timeoutMs, MemorySegment outMsg) {
+        try {
+            return (int) MH_PS_POLL.invokeExact(eng, timeoutMs, outMsg);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubPoll error", t);
+        }
+    }
+
+    public static int sentinelGetMaster(String host, int port, String masterName, int timeoutMs, MemorySegment outHost,
+            int outHostLen, MemorySegment outPort, MemorySegment errBuf, int errBufLen) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment h = arena.allocateFrom(host);
+            MemorySegment m = arena.allocateFrom(masterName);
+            return (int) MH_SENTINEL_GET_MASTER.invokeExact(h, port, m, timeoutMs, outHost, outHostLen, outPort, errBuf,
+                    errBufLen);
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelGetMaster error", t);
+        }
+    }
+
+    /**
+     * Read a C string/byte slice at {@code (ptr, len)} into a Java {@link String} (UTF-8).
+     */
+    public static String readString(MemorySegment ptr, int len) {
+        if (len == 0 || ptr.equals(MemorySegment.NULL)) {
+            return "";
+        }
+        byte[] bytes = new byte[len];
+        MemorySegment.copy(ptr.reinterpret(len), ValueLayout.JAVA_BYTE, 0, bytes, 0, len);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    public static byte[] readBytes(MemorySegment ptr, int len) {
+        if (len == 0 || ptr.equals(MemorySegment.NULL)) {
+            return new byte[0];
+        }
+        byte[] bytes = new byte[len];
+        MemorySegment.copy(ptr.reinterpret(len), ValueLayout.JAVA_BYTE, 0, bytes, 0, len);
+        return bytes;
+    }
+
+    /**
+     * Materialize a C {@code valkey_rdma_reply_t} struct into a Java value ({@code String}, {@code byte[]}, {@code Long},
+     * {@code Double}, {@code Boolean}, {@code List}, {@code Map}, or {@code null}).
+     */
+    public static Object decodeReply(MemorySegment replySeg, long baseOffset, boolean rawBytes) {
+        int type = replySeg.get(ValueLayout.JAVA_INT, baseOffset + REPLY_OFF_TYPE);
+        switch (type) {
+            case REPLY_NIL:
+                return null;
+            case REPLY_STRING: {
+                int len = replySeg.get(ValueLayout.JAVA_INT, baseOffset + REPLY_OFF_LEN);
+                MemorySegment ptr = replySeg.get(ValueLayout.ADDRESS, baseOffset + REPLY_OFF_PTR);
+                return rawBytes ? readBytes(ptr, len) : readString(ptr, len);
+            }
+            case REPLY_INTEGER:
+                return replySeg.get(ValueLayout.JAVA_LONG, baseOffset + REPLY_OFF_INT);
+            case REPLY_DOUBLE:
+                return replySeg.get(ValueLayout.JAVA_DOUBLE, baseOffset + REPLY_OFF_DBL);
+            case REPLY_BOOL:
+                return replySeg.get(ValueLayout.JAVA_LONG, baseOffset + REPLY_OFF_INT) != 0L;
+            case REPLY_ERROR: {
+                int len = replySeg.get(ValueLayout.JAVA_INT, baseOffset + REPLY_OFF_LEN);
+                MemorySegment ptr = replySeg.get(ValueLayout.ADDRESS, baseOffset + REPLY_OFF_PTR);
+                throw new ValkeyCommandException(readString(ptr, len));
+            }
+            case REPLY_ARRAY:
+            case REPLY_PUSH: {
+                int count = replySeg.get(ValueLayout.JAVA_INT, baseOffset + REPLY_OFF_LEN);
+                List<Object> list = new ArrayList<>(count);
+                if (count > 0) {
+                    MemorySegment arrPtr = replySeg.get(ValueLayout.ADDRESS, baseOffset + REPLY_OFF_PTR)
+                            .reinterpret(count * REPLY_SIZE);
+                    for (int i = 0; i < count; i++) {
+                        list.add(decodeReply(arrPtr, i * REPLY_SIZE, rawBytes));
+                    }
+                }
+                return list;
+            }
+            case REPLY_MAP: {
+                int pairs = replySeg.get(ValueLayout.JAVA_INT, baseOffset + REPLY_OFF_LEN);
+                Map<Object, Object> map = new LinkedHashMap<>(pairs);
+                if (pairs > 0) {
+                    MemorySegment arrPtr = replySeg.get(ValueLayout.ADDRESS, baseOffset + REPLY_OFF_PTR)
+                            .reinterpret((long) pairs * 2L * REPLY_SIZE);
+                    for (int i = 0; i < pairs; i++) {
+                        Object k = decodeReply(arrPtr, (long) (i * 2) * REPLY_SIZE, rawBytes);
+                        Object v = decodeReply(arrPtr, (long) (i * 2 + 1) * REPLY_SIZE, rawBytes);
+                        map.put(k, v);
+                    }
+                }
+                return map;
+            }
+            default:
+                throw new RdmaException("Unknown C reply type: " + type);
+        }
+    }
+
+}

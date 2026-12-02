@@ -1,0 +1,47 @@
+# Zettuce (Zero-Copy Lettuce) — Top-level build & test orchestrator
+
+MVN    ?= mvn
+CARGO  ?= cargo
+PYTHON ?= python3
+JAVA   ?= java
+
+.PHONY: all c java rust python test test-c test-java test-rust test-python test-jepsen clean
+
+all: c java rust python
+
+c:
+	$(MAKE) -C zettuce-c all tests
+
+java: c
+	$(MVN) -f zettuce-java/pom.xml package
+
+rust: c
+	$(CARGO) build --release --manifest-path zettuce-rs/Cargo.toml
+
+python: c
+	$(MAKE) -C py-zettuce all
+
+test: test-c test-java test-rust test-python test-jepsen
+
+test-c:
+	$(MAKE) -C zettuce-c check
+
+test-java: java
+	$(JAVA) --enable-native-access=ALL-UNNAMED \
+		-cp zettuce-java/target/zettuce-java-0.1.0-SNAPSHOT.jar:zettuce-java/target/test-classes \
+		io.zettuce.ZettuceAccuracyTests
+
+test-rust: c
+	$(CARGO) test --manifest-path zettuce-rs/Cargo.toml
+
+test-python: python
+	$(MAKE) -C py-zettuce test
+
+test-jepsen: all
+	$(PYTHON) tests-jepsen/jepsen_rdma_suite.py
+
+clean:
+	$(MAKE) -C zettuce-c clean
+	rm -rf zettuce-java/target zettuce-java/src/main/resources/META-INF
+	$(CARGO) clean --manifest-path zettuce-rs/Cargo.toml 2>/dev/null || rm -rf zettuce-rs/target
+	$(MAKE) -C py-zettuce clean

@@ -1,0 +1,17 @@
+[package]
+name = "zettuce-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Zettuce (Zero-Copy Lettuce) for Rust: ultra-low-latency Valkey-over-RDMA client backed by zettuce-c"
+license = "Apache-2.0"
+
+# Zero external runtime dependencies — pure std + direct C FFI to zettuce-c.
+[dependencies]
+
+[lib]
+name = "zettuce"
+path = "src/lib.rs"
+
+[[example]]
+name = "bench"
+path = "examples/bench.rs"

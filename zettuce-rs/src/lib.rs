@@ -1,0 +1,58 @@
+//! Ultra-low-latency Valkey-over-RDMA Rust client backed by `libvalkey_rdma_ffm.so`.
+//!
+//! Zero external crate dependencies: wraps the C RDMA engine directly via `extern "C"`,
+//! supporting:
+//! - Single-call fast commands (`ping`, `get`, `set`, `del`, `incr_by`, `hget`, `hset`)
+//! - Full Valkey command coverage (Hashes, Lists, Sets, Sorted Sets, Streams, Lua, Scan, Tx)
+//! - Transparent auto-reconnect on peer disconnect
+//! - C-side single-doorbell zero-copy pipelining (`Batch`, `ping_burst`)
+//! - Thread-safe `Send + Sync` connection pooling (`Pool`)
+//! - C-backed Valkey Cluster routing with CRC16 + automatic `MOVED`/`ASK` (`ClusterClient`)
+//! - C-backed Pub/Sub (`PubSub`) and Sentinel master discovery (`Sentinel`)
+
+mod ffi;
+
+pub mod cluster;
+pub mod connection;
+pub mod error;
+pub mod options;
+pub mod pubsub;
+pub mod value;
+
+pub use cluster::{key_slot, ClusterClient};
+pub use connection::{Batch, Client, Connection, Pool, PooledConnection, ScanResult};
+pub use error::{Error, Result};
+pub use options::RdmaOptions;
+pub use pubsub::{HostPort, PubSub, PubSubKind, PubSubMessage, Sentinel};
+pub use value::Value;
+
+/// Probe whether `librdmacm.so.1` and `libibverbs.so.1` are available on this host.
+pub fn is_available() -> bool {
+    unsafe {
+        let _ = ffi::valkey_rdma_init();
+        ffi::valkey_rdma_is_available() != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc16_key_slot_matches_valkey() {
+        assert_eq!(key_slot(b"foo"), 12182);
+        assert_eq!(key_slot(b"user:{42}:profile"), key_slot(b"user:{42}:orders"));
+        assert_eq!(key_slot(b"{user1000}.following"), key_slot(b"{user1000}.followers"));
+        // Empty braces hash the whole key
+        assert_ne!(key_slot(b"foo{}bar"), key_slot(b""));
+    }
+
+    #[test]
+    fn options_presets() {
+        let def = RdmaOptions::defaults();
+        assert!(!def.busy_poll);
+        assert!(def.auto_reconnect);
+        let ll = RdmaOptions::low_latency();
+        assert!(ll.busy_poll);
+    }
+}

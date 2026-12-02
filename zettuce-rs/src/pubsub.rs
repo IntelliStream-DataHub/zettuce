@@ -1,0 +1,244 @@
+//! C-backed Pub/Sub and Sentinel master discovery over Valkey RDMA.
+
+use std::ffi::{c_char, c_void, CStr, CString};
+
+use crate::connection::Connection;
+use crate::error::{Error, Result};
+use crate::ffi;
+use crate::options::RdmaOptions;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PubSubKind {
+    None,
+    Message,
+    PMessage,
+    Subscribe,
+    Unsubscribe,
+    PSubscribe,
+    PUnsubscribe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PubSubMessage {
+    pub kind: PubSubKind,
+    pub channel: String,
+    pub pattern: Option<String>,
+    pub payload: Vec<u8>,
+    pub sub_count: i64,
+}
+
+impl PubSubMessage {
+    pub fn payload_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.payload).ok()
+    }
+}
+
+/// Dedicated Valkey-over-RDMA Pub/Sub connection backed by `valkey_rdma_pubsub_*`.
+pub struct PubSub {
+    conn: Connection,
+}
+
+impl PubSub {
+    pub fn connect(host: &str, port: u16) -> Result<Self> {
+        Self::connect_with_options(host, port, RdmaOptions::defaults())
+    }
+
+    pub fn connect_with_options(host: &str, port: u16, options: RdmaOptions) -> Result<Self> {
+        Ok(Self {
+            conn: Connection::connect(host, port, options)?,
+        })
+    }
+
+    pub fn subscribe(&mut self, channel: &str) -> Result<()> {
+        let cb = channel.as_bytes();
+        let rc = unsafe {
+            ffi::valkey_rdma_pubsub_subscribe(
+                self.conn.raw_engine(),
+                cb.as_ptr() as *const c_void,
+                cb.len() as u32,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("SUBSCRIBE({channel}) failed")));
+        }
+        Ok(())
+    }
+
+    pub fn psubscribe(&mut self, pattern: &str) -> Result<()> {
+        let pb = pattern.as_bytes();
+        let rc = unsafe {
+            ffi::valkey_rdma_pubsub_psubscribe(
+                self.conn.raw_engine(),
+                pb.as_ptr() as *const c_void,
+                pb.len() as u32,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("PSUBSCRIBE({pattern}) failed")));
+        }
+        Ok(())
+    }
+
+    pub fn unsubscribe(&mut self, channel: &str) -> Result<()> {
+        let cb = channel.as_bytes();
+        let rc = unsafe {
+            ffi::valkey_rdma_pubsub_unsubscribe(
+                self.conn.raw_engine(),
+                cb.as_ptr() as *const c_void,
+                cb.len() as u32,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("UNSUBSCRIBE({channel}) failed")));
+        }
+        Ok(())
+    }
+
+    pub fn publish(&mut self, channel: &str, payload: &[u8]) -> Result<i64> {
+        let cb = channel.as_bytes();
+        let mut receivers: i64 = 0;
+        let rc = unsafe {
+            ffi::valkey_rdma_pubsub_publish(
+                self.conn.raw_engine(),
+                cb.as_ptr() as *const c_void,
+                cb.len() as u32,
+                payload.as_ptr() as *const c_void,
+                payload.len() as u32,
+                &mut receivers,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("PUBLISH({channel}) failed")));
+        }
+        Ok(receivers)
+    }
+
+    /// Wait up to `timeout_ms` for the next Pub/Sub event. Returns `Ok(None)` on timeout.
+    pub fn poll(&mut self, timeout_ms: i32) -> Result<Option<PubSubMessage>> {
+        let mut raw = ffi::ValkeyRdmaPubSubMsg::default();
+        let rc = unsafe {
+            ffi::valkey_rdma_pubsub_poll(self.conn.raw_engine(), timeout_ms, &mut raw)
+        };
+        if rc < 0 {
+            return Err(Error::Rdma("Pub/Sub poll failed (disconnected)".into()));
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+
+        let kind = match raw.kind {
+            ffi::VK_PUBSUB_MESSAGE => PubSubKind::Message,
+            ffi::VK_PUBSUB_PMESSAGE => PubSubKind::PMessage,
+            ffi::VK_PUBSUB_SUBSCRIBE => PubSubKind::Subscribe,
+            ffi::VK_PUBSUB_UNSUBSCRIBE => PubSubKind::Unsubscribe,
+            ffi::VK_PUBSUB_PSUBSCRIBE => PubSubKind::PSubscribe,
+            ffi::VK_PUBSUB_PUNSUBSCRIBE => PubSubKind::PUnsubscribe,
+            _ => PubSubKind::None,
+        };
+
+        let channel = unsafe { copy_str(raw.channel_ptr, raw.channel_len) };
+        let pattern = if raw.pattern_len > 0 && !raw.pattern_ptr.is_null() {
+            Some(unsafe { copy_str(raw.pattern_ptr, raw.pattern_len) })
+        } else {
+            None
+        };
+        let payload = if raw.payload_len > 0 && !raw.payload_ptr.is_null() {
+            unsafe {
+                std::slice::from_raw_parts(raw.payload_ptr as *const u8, raw.payload_len as usize)
+                    .to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+
+        Ok(Some(PubSubMessage {
+            kind,
+            channel,
+            pattern,
+            payload,
+            sub_count: raw.sub_count,
+        }))
+    }
+}
+
+unsafe fn copy_str(ptr: *const c_void, len: u32) -> String {
+    if len == 0 || ptr.is_null() {
+        return String::new();
+    }
+    let slice = std::slice::from_raw_parts(ptr as *const u8, len as usize);
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+/* =========================================================================
+ * Valkey Sentinel Master Discovery over RDMA
+ * ========================================================================= */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPort {
+    pub host: String,
+    pub port: u16,
+}
+
+pub struct Sentinel;
+
+impl Sentinel {
+    pub fn resolve_master(
+        sentinel_host: &str,
+        sentinel_port: u16,
+        master_name: &str,
+        timeout_ms: i32,
+    ) -> Result<HostPort> {
+        let c_host =
+            CString::new(sentinel_host).map_err(|_| Error::InvalidArg("invalid host".into()))?;
+        let c_name = CString::new(master_name)
+            .map_err(|_| Error::InvalidArg("invalid master_name".into()))?;
+        let mut out_host = [0u8; 128];
+        let mut out_port: i32 = 0;
+        let mut err_buf = [0u8; 256];
+
+        let rc = unsafe {
+            ffi::valkey_rdma_sentinel_get_master(
+                c_host.as_ptr(),
+                sentinel_port as i32,
+                c_name.as_ptr(),
+                timeout_ms,
+                out_host.as_mut_ptr() as *mut c_char,
+                out_host.len() as u32,
+                &mut out_port,
+                err_buf.as_mut_ptr() as *mut c_char,
+                err_buf.len() as u32,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(Error::Rdma(format!("Sentinel lookup failed: {msg}")));
+        }
+        let host = unsafe { CStr::from_ptr(out_host.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(HostPort {
+            host,
+            port: out_port as u16,
+        })
+    }
+
+    pub fn connect_master(
+        sentinels: &[(&str, u16)],
+        master_name: &str,
+        options: RdmaOptions,
+    ) -> Result<Connection> {
+        if sentinels.is_empty() {
+            return Err(Error::InvalidArg("sentinels list must not be empty".into()));
+        }
+        let mut last_err = Error::Rdma("no sentinels available".into());
+        for &(host, port) in sentinels {
+            match Self::resolve_master(host, port, master_name, options.connect_timeout_ms) {
+                Ok(master) => return Connection::connect(&master.host, master.port, options),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+}

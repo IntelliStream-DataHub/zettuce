@@ -1,0 +1,25 @@
+# Build artifacts
+**/build/
+**/target/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.so
+**/*.o
+**/*.a
+**/*.class
+*.egg-info/
+.pytest_cache/
+Cargo.lock
+
+# Generated native resource copies inside zettuce-java
+zettuce-java/src/main/resources/META-INF/
+
+# Runtime & editor artifacts
+*.log
+dump.rdb
+nodes.conf
+.DS_Store
+.idea/
+.vscode/
+*.swp
