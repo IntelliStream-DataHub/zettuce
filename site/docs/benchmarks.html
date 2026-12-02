@@ -96,23 +96,53 @@
 <tr data-len="0.2401"><th scope="row">Lettuce 7.9 (1 shared conn)</th><td>113,843 ops/s (68.17 µs p50)</td></tr>
 </tbody></table></div>
 </figure>
-</div>
-
-<div class="table-wrap">
-<table>
-<thead>
-<tr><th>Workload</th><th class="num">Lettuce 7.9 (Epoll)</th><th class="num">Zettuce TCP (io_uring)</th><th class="num">Zettuce RDMA</th><th class="num">RDMA Speedup</th></tr>
-</thead>
+<figure class="chart" id="b-java-get64-p1">
+<figcaption><h3>GET 64B throughput (pipe=1)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
 <tbody>
-<tr><td>PING (pipe=1)</td><td class="num">23,661 ops/s (38.22 µs)</td><td class="num">41,665 ops/s (23.55 µs)</td><td class="num"><strong>121,371 ops/s (7.98 µs)</strong></td><td class="num"><strong>5.13×</strong></td></tr>
-<tr><td>GET 64B (pipe=1)</td><td class="num">22,480 ops/s (41.72 µs)</td><td class="num">37,562 ops/s (25.47 µs)</td><td class="num"><strong>111,023 ops/s (9.22 µs)</strong></td><td class="num"><strong>4.94×</strong></td></tr>
-<tr><td>SET 64B (pipe=1)</td><td class="num">21,833 ops/s (42.82 µs)</td><td class="num">32,431 ops/s* (30.02 µs)</td><td class="num"><strong>101,567 ops/s (10.05 µs)</strong></td><td class="num"><strong>4.65×</strong></td></tr>
-<tr><td>GET 1 KiB (pipe=1)</td><td class="num">22,334 ops/s (42.83 µs)</td><td class="num">32,612 ops/s* (30.15 µs)</td><td class="num"><strong>101,221 ops/s (9.79 µs)</strong></td><td class="num"><strong>4.53×</strong></td></tr>
-<tr><td>PING (pipe=16)</td><td class="num">198,541 ops/s (73.98 µs)</td><td class="num">469,303 ops/s (33.30 µs)</td><td class="num"><strong>1,070,601 ops/s (14.70 µs)</strong></td><td class="num"><strong>5.39×</strong></td></tr>
-<tr><td>GET 64B (pipe=16)</td><td class="num">197,253 ops/s (72.88 µs)</td><td class="num">357,353 ops/s* (43.07 µs)</td><td class="num"><strong>722,973 ops/s (21.31 µs)</strong></td><td class="num"><strong>3.67×</strong></td></tr>
-<tr><td>GET 64B (pipe=64)</td><td class="num">259,024 ops/s (225.95 µs)</td><td class="num">678,387 ops/s (84.84 µs)</td><td class="num"><strong>1,171,494 ops/s (55.10 µs)</strong></td><td class="num"><strong>4.52×</strong></td></tr>
-</tbody>
-</table>
+<tr class="us" data-len="1.0000"><th scope="row">Zettuce Java RDMA</th><td>111,023 ops/s (9.22 µs · 4.94×)</td></tr>
+<tr class="tcp" data-len="0.3383"><th scope="row">Zettuce Java TCP (io_uring)</th><td>37,562 ops/s (25.47 µs · 1.67×)</td></tr>
+<tr data-len="0.2025"><th scope="row">Lettuce 7.9 (Netty Epoll TCP)</th><td>22,480 ops/s (41.72 µs)</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="b-java-set64-p1">
+<figcaption><h3>SET 64B throughput (pipe=1)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">Zettuce Java RDMA</th><td>101,567 ops/s (10.05 µs · 4.65×)</td></tr>
+<tr class="tcp" data-len="0.3193"><th scope="row">Zettuce Java TCP (epoll)*</th><td>32,431 ops/s (30.02 µs · 1.49×)</td></tr>
+<tr data-len="0.2150"><th scope="row">Lettuce 7.9 (Netty Epoll TCP)</th><td>21,833 ops/s (42.82 µs)</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="b-java-get1k-p1">
+<figcaption><h3>GET 1 KiB throughput (pipe=1)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">Zettuce Java RDMA</th><td>101,221 ops/s (9.79 µs · 4.53×)</td></tr>
+<tr class="tcp" data-len="0.3222"><th scope="row">Zettuce Java TCP (epoll)*</th><td>32,612 ops/s (30.15 µs · 1.46×)</td></tr>
+<tr data-len="0.2206"><th scope="row">Lettuce 7.9 (Netty Epoll TCP)</th><td>22,334 ops/s (42.83 µs)</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="b-java-get64-p64">
+<figcaption><h3>Pipelined GET 64B throughput (pipe=64)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">Zettuce Java RDMA</th><td>1,171,494 ops/s (55.10 µs · 4.52×)</td></tr>
+<tr class="tcp" data-len="0.5791"><th scope="row">Zettuce Java TCP (io_uring)</th><td>678,387 ops/s (84.84 µs · 2.62×)</td></tr>
+<tr data-len="0.2211"><th scope="row">Lettuce 7.9 (Netty Epoll TCP)</th><td>259,024 ops/s (225.95 µs)</td></tr>
+</tbody></table></div>
+</figure>
 </div>
 <p class="code-source">*Measured on Zettuce's epoll TCP path prior to the <code>io_uring</code> upgrade.</p>
 
