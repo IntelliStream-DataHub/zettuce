@@ -1,38 +1,111 @@
-name: Zettuce CI
+name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-24.04
+  ubuntu-26-04:
+    name: Ubuntu 26.04 (native io_uring + ASan + all clients)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install native & toolchain dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc make libibverbs-dev librdmacm-dev python3-dev maven
 
       - name: Set up JDK 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: "25"
+
+      - name: Install system build & server packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-dev maven
+          if apt-cache show valkey-server >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends valkey-server
+          else
+            sudo apt-get install -y --no-install-recommends redis-server
+          fi
 
       - name: Build all modules (C11, Java FFM, Rust, Python)
         run: make all
 
-      - name: Run C accuracy, TCP, session-replay, and RESP fuzz tests
-        run: make -C zettuce-c check
+      - name: Run C, Java, Rust, Python & linearizability self-tests
+        run: make test
 
-      - name: Run C ASan + UBSan + LeakSanitizer & 100k RESP fuzzer
+      - name: Run ASan + strict UBSan + LeakSanitizer
         run: make -C zettuce-c check-asan
 
-      - name: Run Java, Rust, and Python unit/integration suites
+      - name: Run live TCP (io_uring) & Unix socket smoke tests across Python, Java, Rust
+        run: bash tests/ci_live_smoke.sh
+
+  almalinux-10:
+    name: AlmaLinux 10 (container + epoll fallback + ASan + all clients)
+    runs-on: ubuntu-26.04
+    container:
+      image: almalinux:10
+      options: --cap-add=SYS_PTRACE
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install AlmaLinux 10 toolchain & Valkey
         run: |
-          make test-java
-          make test-rust
-          make test-python
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc make python3-devel java-25-openjdk-devel maven cargo rust \
+            libasan libubsan valkey
+
+      - name: Build & verify all modules, ASan/UBSan, and live Valkey TCP/Unix
+        run: |
+          JAVA_HOME="$(ls -d /usr/lib/jvm/java-25-openjdk* 2>/dev/null | head -n 1)"
+          export JAVA_HOME
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          make all
+          make test
+          make -C zettuce-c check-asan
+          bash tests/ci_live_smoke.sh
+
+  fedora:
+    name: Fedora (latest toolchain + ASan + all clients)
+    runs-on: ubuntu-26.04
+    container:
+      image: fedora:latest
+      options: --cap-add=SYS_PTRACE
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Fedora toolchain & Valkey
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc make python3-devel maven cargo rust libasan libubsan valkey
+          dnf install -y --setopt=install_weak_deps=False java-25-openjdk-devel || \
+            dnf install -y --setopt=install_weak_deps=False java-latest-openjdk-devel
+
+      - name: Build & verify all modules, ASan/UBSan, and live Valkey TCP/Unix
+        run: |
+          JAVA_HOME="$(ls -d /usr/lib/jvm/java-25-openjdk* /usr/lib/jvm/java-26-openjdk* /usr/lib/jvm/java-24-openjdk* /usr/lib/jvm/java-22-openjdk* 2>/dev/null | head -n 1)"
+          export JAVA_HOME
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          make all
+          make test
+          make -C zettuce-c check-asan
+          bash tests/ci_live_smoke.sh
+
+  site:
+    name: GitHub Pages site validation
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate links, anchors, synced language tabs, and chart bars
+        run: python3 tests/check_site.py
