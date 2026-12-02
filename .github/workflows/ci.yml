@@ -104,11 +104,13 @@ jobs:
     steps:
       - name: Install Fedora toolchain & Valkey
         run: |
-          dnf install -y --setopt=install_weak_deps=False \
+          dnf install -y \
             git gcc make rdma-core-devel python3-devel maven cargo rust \
-            libasan libubsan valkey
-          dnf install -y --setopt=install_weak_deps=False java-25-openjdk-devel || \
-            dnf install -y --setopt=install_weak_deps=False java-latest-openjdk-devel
+            libasan libubsan valkey which
+          dnf install -y java-25-openjdk-devel || dnf install -y java-latest-openjdk-devel
+          JAVA_HOME="$(ls -d /usr/lib/jvm/java-2[2-9]-openjdk* 2>/dev/null | sort -V | tail -n 1)"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
 
       - name: Checkout repository (SHA-1 / SHA-256 compatible)
         env:
@@ -122,16 +124,19 @@ jobs:
           git fetch -q --depth=1 origin "${GITHUB_SHA}"
           git checkout -q --detach FETCH_HEAD
 
-      - name: Build & verify all modules, ASan/UBSan, and live Valkey TCP/Unix
+      - name: Build all modules (C11, Java FFM, Rust, Python)
         run: |
-          JAVA_HOME="$(ls -d /usr/lib/jvm/java-25-openjdk* /usr/lib/jvm/java-26-openjdk* /usr/lib/jvm/java-24-openjdk* /usr/lib/jvm/java-22-openjdk* 2>/dev/null | head -n 1)"
-          export JAVA_HOME
-          export PATH="$JAVA_HOME/bin:$PATH"
           java -version
           make all
-          make test
-          make -C zettuce-c check-asan
-          bash tests/ci_live_smoke.sh
+
+      - name: Run C, Java, Rust, Python & linearizability self-tests
+        run: make test
+
+      - name: Run ASan + strict UBSan + LeakSanitizer
+        run: make -C zettuce-c check-asan
+
+      - name: Run live Valkey TCP & Unix socket smoke tests
+        run: bash tests/ci_live_smoke.sh
 
   site:
     name: GitHub Pages site validation
