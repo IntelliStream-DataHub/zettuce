@@ -22,7 +22,7 @@ ext = Extension(
 
 setup(
     name="py-zettuce",
-    version="0.1.0",
+    version="0.9.0",
     packages=find_packages(),
     package_data={"zettuce": ["libvalkey_rdma_ffm.so"]},
     ext_modules=[ext],

@@ -28,7 +28,7 @@ test-c:
 
 test-java: java
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
-		-cp zettuce-java/target/zettuce-java-0.1.0-SNAPSHOT.jar:zettuce-java/target/test-classes \
+		-cp zettuce-java/target/zettuce-java-0.9.0.jar:zettuce-java/target/test-classes \
 		io.zettuce.ZettuceAccuracyTests
 
 test-rust: c
