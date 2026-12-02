@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Production &amp; Security — Zettuce Docs</title>
+<meta name="description" content="Production deployment, RDMA HCA sizing, Linux io_uring/epoll tuning, authentication, network security, ASan/UBSan fuzzing, and Jepsen linearizability verification for Zettuce.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>Zettuce</span></a>
+<nav class="topnav" id="topnav" aria-label="Main">
+<a href="../index.html">Home</a>
+<a href="index.html">Docs</a>
+<a href="clients.html">Clients</a>
+<a href="benchmarks.html">Benchmarks</a>
+<a href="production.html" aria-current="page">Production</a>
+<a class="gh" href="https://github.com/olavgg/zettuce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a>
+</nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar">
+<nav aria-label="Documentation">
+<h2>Start</h2>
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="clients.html">Clients (Java, Rust, Python, C)</a></li>
+</ul>
+<h2>Performance &amp; Ops</h2>
+<ul>
+<li><a href="benchmarks.html">Benchmarks vs Lettuce</a></li>
+<li><a href="production.html" aria-current="page">Production &amp; Security</a></li>
+</ul>
+</nav>
+</aside>
+
+<main id="main" class="doc">
+<h1>Production &amp; Security</h1>
+<p class="lead">Guidelines for deploying Zettuce safely in production across RDMA fabrics, Kubernetes/Docker containers, and standard TCP networks.</p>
+
+<h2 id="rdma-sizing">RDMA host &amp; HCA sizing</h2>
+<ul>
+<li><strong>Locked memory limit:</strong> Each RDMA connection registers pinned Memory Regions (1 MiB RX + TX + command ring ≈ 2.2 MiB per QP). Set <code>LimitMEMLOCK=infinity</code> in systemd units or <code>ulimit -l unlimited</code>.</li>
+<li><strong>Bound your pool:</strong> Always use a bounded pool (<code>ValkeyRdmaPool</code> / <code>Pool</code>) with <code>maxTotal</code> sized to your HCA QP budget and a short <code>borrowTimeout</code> (e.g., 100–500 ms) to apply clean backpressure during spikes.</li>
+<li><strong>Busy-poll vs hybrid spin:</strong> Use <code>lowLatency()</code> (<code>busyPoll=true</code>) only when you have dedicated cores for ultra-low latency (&lt; 10 µs). For dense multi-tenant microservices, keep the default hybrid mode (<code>busyPoll=false, spinMicros=50</code>) so idle connections sleep in <code>epoll_wait</code> at 0% CPU.</li>
+</ul>
+
+<h2 id="tcp-tuning">TCP <code>io_uring</code> &amp; container seccomp</h2>
+<ul>
+<li><strong>Automatic <code>io_uring</code> → <code>epoll</code> fallback:</strong> On Linux 5.6+, TCP connections automatically initialize a tiny 8-entry <code>io_uring</code> ring (zero external library dependency). If Docker or Kubernetes seccomp denies <code>io_uring_setup</code> (<code>EPERM</code> / <code>ENOSYS</code>), Zettuce falls back transparently to its optimized 3-syscall <code>epoll</code> path with zero configuration changes.</li>
+<li><strong>Environment overrides:</strong>
+  <ul>
+    <li><code>ZETTUCE_TCP_NO_IOURING=1</code> — Force the <code>epoll</code> TCP path (useful when a very small shared pool migrates connections aggressively across many CPU cores).</li>
+    <li><code>ZETTUCE_TCP_BUSY_POLL=&lt;us&gt;</code> — Opt-in socket <code>SO_BUSY_POLL</code> when <code>busyPoll=true</code> on hosts tuned with <code>sysctl net.core.busy_poll</code>.</li>
+  </ul>
+</li>
+</ul>
+
+<h2 id="reliability">Reliability &amp; session replay</h2>
+<ul>
+<li><strong>Reconnect replay order:</strong> On reconnect, Zettuce automatically replays <code>AUTH</code> → <code>HELLO 3</code> → <code>SELECT</code> → <code>CLIENT SETNAME</code> with exponential backoff and full jitter to prevent thundering herds.</li>
+<li><strong>Retry policy:</strong> Keep the default <code>SAFE_ONLY</code> policy so only read-only operations retry mid-flight; writes and <code>MULTI</code>/<code>EXEC</code> transactions surface transport errors cleanly to the application.</li>
+<li><strong>Observability:</strong> Scrape <code>conn.metrics()</code> and <code>pool.metrics()</code> into Prometheus/OpenTelemetry to watch <code>reconnects</code>, <code>commands_failed</code>, <code>cq_errors</code>, <code>rx_wraps</code>, and pool <code>timeouts_total</code>.</li>
+</ul>
+
+<h2 id="security">Security &amp; encryption</h2>
+<ul>
+<li><strong>Authentication:</strong> Configure Valkey ACL credentials (<code>auth(username, password)</code>) or legacy <code>requirepass</code> (<code>auth(password)</code>) on every client and Cluster/Sentinel endpoint.</li>
+<li><strong>Network isolation / TLS:</strong> Valkey-over-RDMA (RoCEv2 / InfiniBand) runs plaintext on a private fabric and should be isolated on a dedicated VLAN/fabric or encrypted at the link layer (IPsec / MACsec). For untrusted TCP networks requiring TLS, terminate TLS via a local sidecar proxy (<code>stunnel</code> / Envoy) until native OpenSSL TLS is added to the TCP transport.</li>
+</ul>
+
+<h2 id="verification">Verification &amp; quality gates</h2>
+<p>Zettuce ships with strict continuous verification covering memory safety, parser fuzzing, and distributed linearizability:</p>
+<pre><code class="language-sh"># 1. Full C, Java, Rust, Python, and 5-scenario Jepsen linearizability suite
+make test
+
+# 2. AddressSanitizer + strict UndefinedBehaviorSanitizer + LeakSanitizer
+#    (runs 100,000 mutated RESP2/3 fuzz frames + TCP io_uring + epoll tests)
+make -C zettuce-c check-asan</code></pre>
+<p>See <a href="https://github.com/olavgg/zettuce/blob/main/PRODUCTION.md">PRODUCTION.md</a> in the repository for the complete operations checklist.</p>
+
+<nav class="pager" aria-label="Previous and next page">
+<a href="benchmarks.html"><span>Previous</span>Benchmarks vs Lettuce</a>
+<a class="next" href="index.html"><span>Back to start</span>Overview</a>
+</nav>
+</main>
+</div>
+
+<footer class="site">
+<div class="footer-in">
+<p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> Zettuce</p>
+<p>Open source under the <a href="https://github.com/olavgg/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>. Source code, issues, and releases on <a href="https://github.com/olavgg/zettuce">GitHub</a>.</p>
+</div>
+</footer>
+</body>
+</html>

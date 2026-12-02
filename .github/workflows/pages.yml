@@ -1,0 +1,48 @@
+# Publishes site/ (marketing landing page + multi-language docs) to GitHub Pages
+# from the gh-pages branch (single force-pushed commit, keeping history tiny).
+# One-time setup: Settings -> Pages -> Source: Deploy from a branch -> gh-pages / (root).
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", "tests/check_site.py", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate site links, anchors, tabs, and charts
+        run: python3 tests/check_site.py
+      - name: Publish site/ to gh-pages branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          out=$(mktemp -d)
+          cp -r site/. "$out/"
+          touch "$out/.nojekyll"
+          v=$(printf %s "$GITHUB_SHA" | cut -c1-7)
+          find "$out" -name '*.html' -exec sed -i -E "s#(assets/[A-Za-z0-9_.-]+\.(css|js))\"#\1?v=$v\"#g" {} +
+          cd "$out"
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "site from ${GITHUB_SHA}"
+          for i in 1 2 3 4 5; do
+              git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages && exit 0
+              echo "push failed (attempt $i), retrying in $((i * 15)) s"
+              sleep $((i * 15))
+          done
+          exit 1

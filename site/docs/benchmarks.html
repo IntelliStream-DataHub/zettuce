@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Benchmarks vs Lettuce — Zettuce Docs</title>
+<meta name="description" content="Two-server Valkey 9.2.0 benchmarks comparing Zettuce RDMA, Zettuce Linux io_uring TCP, Zettuce epoll TCP, and Lettuce 7.9.0 with native Netty Epoll across Java, C, Rust, and Python.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>Zettuce</span></a>
+<nav class="topnav" id="topnav" aria-label="Main">
+<a href="../index.html">Home</a>
+<a href="index.html">Docs</a>
+<a href="clients.html">Clients</a>
+<a href="benchmarks.html" aria-current="page">Benchmarks</a>
+<a href="production.html">Production</a>
+<a class="gh" href="https://github.com/olavgg/zettuce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a>
+</nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar">
+<nav aria-label="Documentation">
+<h2>Start</h2>
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="clients.html">Clients (Java, Rust, Python, C)</a></li>
+</ul>
+<h2>Performance &amp; Ops</h2>
+<ul>
+<li><a href="benchmarks.html" aria-current="page">Benchmarks vs Lettuce</a></li>
+<li><a href="production.html">Production &amp; Security</a></li>
+</ul>
+</nav>
+</aside>
+
+<main id="main" class="doc">
+<h1>Benchmarks vs Lettuce 7.9</h1>
+<p class="lead">All measurements were run across two dedicated physical servers over a Mellanox ConnectX-3 RoCE fabric against <strong>Valkey 9.2.0</strong> (<code>valkey-rdma.so</code> on port 6379, TCP on port 6380).</p>
+
+<h2 id="setup">Test environment</h2>
+<ul>
+<li><strong>Servers:</strong> Two AlmaLinux 10.2 x86_64 hosts running Linux <code>6.12.0</code>, Mellanox ConnectX-3 <code>mlx4_0</code> RoCE (<code>10.99.99.42</code> → <code>10.99.99.41</code>).</li>
+<li><strong>Server software:</strong> Valkey <code>9.2.0</code> (commit <code>d23684e3</code>) built with <code>BUILD_RDMA=module</code>, persistence disabled (<code>--save "" --appendonly no</code>).</li>
+<li><strong>Java baseline:</strong> OpenJDK 25, <code>io.lettuce:lettuce-core:7.9.0.RELEASE</code> + <code>io.netty:netty-transport-native-epoll:4.2.17.Final</code> (<code>Epoll.isAvailable() == true</code>).</li>
+</ul>
+
+<h2 id="java-head-to-head">Java 25 head-to-head</h2>
+<div class="charts">
+<figure class="chart" id="b-java-ping-p50">
+<figcaption><h3>PING p50 latency (pipe=1)</h3><p>microseconds; shorter is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">p50 latency</th></tr></thead>
+<tbody>
+<tr class="us" data-len="0.2088"><th scope="row">Zettuce Java RDMA</th><td>7.98 µs</td></tr>
+<tr class="tcp" data-len="0.6162"><th scope="row">Zettuce Java TCP (io_uring)</th><td>23.55 µs</td></tr>
+<tr class="tcp" data-len="0.6761"><th scope="row">Zettuce Java TCP (epoll)</th><td>25.84 µs</td></tr>
+<tr data-len="1.0000"><th scope="row">Lettuce 7.9 (Netty Epoll TCP)</th><td>38.22 µs</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="b-java-ping-p16">
+<figcaption><h3>Pipelined PING throughput (pipe=16)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">Zettuce Java RDMA</th><td>1,070,601 ops/s (5.39×)</td></tr>
+<tr class="tcp" data-len="0.4384"><th scope="row">Zettuce Java TCP (io_uring)</th><td>469,303 ops/s (2.36×)</td></tr>
+<tr data-len="0.1854"><th scope="row">Lettuce 7.9 (Netty Epoll TCP)</th><td>198,541 ops/s</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="b-java-8t">
+<figcaption><h3>8-Thread GET 64B throughput</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">Zettuce Java RDMA (8-conn)</th><td>474,246 ops/s (15.88 µs p50)</td></tr>
+<tr class="tcp" data-len="0.3555"><th scope="row">Zettuce Java TCP (8-conn)</th><td>168,596 ops/s (44.66 µs p50)</td></tr>
+<tr data-len="0.3334"><th scope="row">Lettuce 7.9 (8-conn)</th><td>158,113 ops/s (48.03 µs p50)</td></tr>
+<tr data-len="0.2401"><th scope="row">Lettuce 7.9 (1 shared conn)</th><td>113,843 ops/s (68.17 µs p50)</td></tr>
+</tbody></table></div>
+</figure>
+</div>
+
+<div class="table-wrap">
+<table>
+<thead>
+<tr><th>Workload</th><th class="num">Lettuce 7.9 (Epoll)</th><th class="num">Zettuce TCP (io_uring)</th><th class="num">Zettuce RDMA</th><th class="num">RDMA Speedup</th></tr>
+</thead>
+<tbody>
+<tr><td>PING (pipe=1)</td><td class="num">23,661 ops/s (38.22 µs)</td><td class="num">41,665 ops/s (23.55 µs)</td><td class="num"><strong>121,371 ops/s (7.98 µs)</strong></td><td class="num"><strong>5.13×</strong></td></tr>
+<tr><td>GET 64B (pipe=1)</td><td class="num">22,480 ops/s (41.72 µs)</td><td class="num">37,562 ops/s (25.47 µs)</td><td class="num"><strong>111,023 ops/s (9.22 µs)</strong></td><td class="num"><strong>4.94×</strong></td></tr>
+<tr><td>SET 64B (pipe=1)</td><td class="num">21,833 ops/s (42.82 µs)</td><td class="num">32,431 ops/s* (30.02 µs)</td><td class="num"><strong>101,567 ops/s (10.05 µs)</strong></td><td class="num"><strong>4.65×</strong></td></tr>
+<tr><td>GET 1 KiB (pipe=1)</td><td class="num">22,334 ops/s (42.83 µs)</td><td class="num">32,612 ops/s* (30.15 µs)</td><td class="num"><strong>101,221 ops/s (9.79 µs)</strong></td><td class="num"><strong>4.53×</strong></td></tr>
+<tr><td>PING (pipe=16)</td><td class="num">198,541 ops/s (73.98 µs)</td><td class="num">469,303 ops/s (33.30 µs)</td><td class="num"><strong>1,070,601 ops/s (14.70 µs)</strong></td><td class="num"><strong>5.39×</strong></td></tr>
+<tr><td>GET 64B (pipe=16)</td><td class="num">197,253 ops/s (72.88 µs)</td><td class="num">357,353 ops/s* (43.07 µs)</td><td class="num"><strong>722,973 ops/s (21.31 µs)</strong></td><td class="num"><strong>3.67×</strong></td></tr>
+<tr><td>GET 64B (pipe=64)</td><td class="num">259,024 ops/s (225.95 µs)</td><td class="num">678,387 ops/s (84.84 µs)</td><td class="num"><strong>1,171,494 ops/s (55.10 µs)</strong></td><td class="num"><strong>4.52×</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p class="code-source">*Measured on Zettuce's epoll TCP path prior to the <code>io_uring</code> upgrade.</p>
+
+<h2 id="iouring-vs-epoll">TCP engine: <code>io_uring</code> vs <code>epoll</code></h2>
+<p>Collapsing synchronous TCP round-trips from 5 syscalls down to <strong>1 <code>io_uring_enter()</code> syscall</strong> (linked <code>SEND</code> + <code>RECV</code> + fixed fd + <code>IORING_ENTER_EXT_ARG</code> timeout) yielded an <strong>18.8%</strong> throughput jump on C TCP <code>pipe=1</code> and cut Java TCP p99 from <code>42.40 µs</code> down to <code>36.81 µs</code>:</p>
+<div class="table-wrap">
+<table>
+<thead>
+<tr><th>C TCP Workload</th><th class="num">Original 5-syscall epoll</th><th class="num">Optimized 3-syscall epoll</th><th class="num">1-syscall <code>io_uring</code></th></tr>
+</thead>
+<tbody>
+<tr><td>PING (pipe=1)</td><td class="num">35,018 ops/s (27.45 µs)</td><td class="num">39,524 ops/s (25.04 µs)</td><td class="num"><strong>41,600 ops/s (23.58 µs)</strong></td></tr>
+<tr><td>PING (pipe=16)</td><td class="num">449,785 ops/s (33.66 µs)</td><td class="num">488,069 ops/s (31.66 µs)</td><td class="num"><strong>476,361 ops/s (32.41 µs)</strong></td></tr>
+<tr><td>PING (pipe=64)</td><td class="num">1,077,121 ops/s (54.81 µs)</td><td class="num">1,153,420 ops/s (49.81 µs)</td><td class="num"><strong>1,224,387 ops/s (48.34 µs)</strong></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="cross-language">C, Java, Rust &amp; Python comparison</h2>
+<p>Because every binding shares the same C11 engine, Rust, Python, Java, and C all achieve single-digit microsecond RDMA latencies (~8–10 µs p50) and 3× higher single-connection throughput over RDMA than over TCP:</p>
+<div class="table-wrap">
+<table>
+<thead>
+<tr><th>Client</th><th class="num">RDMA PING p=1</th><th class="num">RDMA GET 64B p=1</th><th class="num">RDMA Pipelined</th><th class="num">TCP PING p=1</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>C</strong> (<code>zettuce-c</code>)</td><td class="num">107,580 ops/s (8.54 µs)</td><td class="num">—</td><td class="num">1,674,872 ops/s (p=64)</td><td class="num">41,600 ops/s (23.58 µs)</td></tr>
+<tr><td><strong>Java 25</strong> (<code>zettuce-java</code>)</td><td class="num">121,371 ops/s (7.98 µs)</td><td class="num">111,023 ops/s (9.22 µs)</td><td class="num">1,171,494 ops/s (GET p=64)</td><td class="num">41,665 ops/s (23.55 µs)</td></tr>
+<tr><td><strong>Rust</strong> (<code>zettuce-rs</code>)</td><td class="num">96,077 ops/s (10.00 µs)</td><td class="num">87,699 ops/s (10.74 µs)</td><td class="num">780,881 ops/s (p=16)</td><td class="num">32,154 ops/s (30.19 µs)</td></tr>
+<tr><td><strong>Python</strong> (<code>py-zettuce</code>)</td><td class="num">97,338 ops/s (9.33 µs)</td><td class="num">88,930 ops/s (10.73 µs)</td><td class="num">860,728 ops/s (p=16)</td><td class="num">31,417 ops/s (30.81 µs)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="reproduce">Reproduce these benchmarks</h2>
+<p>Start Valkey 9.2.0 with <code>valkey-rdma.so</code> on Server A:</p>
+<pre><code class="language-sh">valkey-server --loadmodule /path/to/valkey-rdma.so \
+  --rdma-bind 10.99.99.41 --rdma-port 6379 \
+  --bind 10.99.99.41 --port 6380 \
+  --protected-mode no --save "" --appendonly no</code></pre>
+<p>Then run the benchmark from Server B:</p>
+<pre><code class="language-sh">./zettuce-c/build/rdma_c_bench 10.99.99.41 6379 100000 1
+cargo run --release --manifest-path zettuce-rs/Cargo.toml --example bench -- 10.99.99.41 6379 100000 6380
+PYTHONPATH=py-zettuce python3 py-zettuce/benchmarks/bench.py 10.99.99.41 6379 100000 6380</code></pre>
+
+<nav class="pager" aria-label="Previous and next page">
+<a href="clients.html"><span>Previous</span>Clients (Java, Rust, Python, C)</a>
+<a class="next" href="production.html"><span>Next</span>Production &amp; Security</a>
+</nav>
+</main>
+</div>
+
+<footer class="site">
+<div class="footer-in">
+<p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> Zettuce</p>
+<p>Open source under the <a href="https://github.com/olavgg/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>. Source code, issues, and releases on <a href="https://github.com/olavgg/zettuce">GitHub</a>.</p>
+</div>
+</footer>
+</body>
+</html>
