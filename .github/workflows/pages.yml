@@ -21,9 +21,20 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-1 / SHA-256 compatible)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
+          git init -q --object-format="$FMT" .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
       - name: Validate site links, anchors, tabs, and charts
         run: python3 tests/check_site.py
+
       - name: Publish site/ to gh-pages branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

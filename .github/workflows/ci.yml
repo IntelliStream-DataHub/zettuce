@@ -16,7 +16,16 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-1 / SHA-256 compatible)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
+          git init -q --object-format="$FMT" .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
 
       - name: Set up JDK 25
         uses: actions/setup-java@v4
@@ -27,7 +36,7 @@ jobs:
       - name: Install system build & server packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-dev maven
+          sudo apt-get install -y --no-install-recommends gcc make python3-dev maven
           if apt-cache show valkey-server >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends valkey-server
           else
@@ -54,13 +63,22 @@ jobs:
       options: --cap-add=SYS_PTRACE
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
       - name: Install AlmaLinux 10 toolchain & Valkey
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            gcc make python3-devel java-25-openjdk-devel maven cargo rust \
+            git gcc make python3-devel java-25-openjdk-devel maven cargo rust \
             libasan libubsan valkey
+
+      - name: Checkout repository (SHA-1 / SHA-256 compatible)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
+          git init -q --object-format="$FMT" .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
 
       - name: Build & verify all modules, ASan/UBSan, and live Valkey TCP/Unix
         run: |
@@ -81,14 +99,23 @@ jobs:
       options: --cap-add=SYS_PTRACE
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
       - name: Install Fedora toolchain & Valkey
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            gcc make python3-devel maven cargo rust libasan libubsan valkey
+            git gcc make python3-devel maven cargo rust libasan libubsan valkey
           dnf install -y --setopt=install_weak_deps=False java-25-openjdk-devel || \
             dnf install -y --setopt=install_weak_deps=False java-latest-openjdk-devel
+
+      - name: Checkout repository (SHA-1 / SHA-256 compatible)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
+          git init -q --object-format="$FMT" .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
 
       - name: Build & verify all modules, ASan/UBSan, and live Valkey TCP/Unix
         run: |
@@ -106,6 +133,16 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-1 / SHA-256 compatible)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
+          git init -q --object-format="$FMT" .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
       - name: Validate links, anchors, synced language tabs, and chart bars
         run: python3 tests/check_site.py
