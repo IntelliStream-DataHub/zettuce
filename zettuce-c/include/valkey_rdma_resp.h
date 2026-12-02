@@ -160,6 +160,13 @@ int32_t valkey_rdma_engine_reconnect(valkey_rdma_engine_t *eng);
 /* Read cumulative transport + command observability metrics. */
 int32_t valkey_rdma_engine_get_metrics(valkey_rdma_engine_t *eng, valkey_rdma_metrics_t *out);
 
+/*
+ * Optional callback invoked whenever an unsolicited RESP3 Push frame ('>')
+ * arrives during normal command execution (e.g., CLIENT TRACKING invalidate).
+ */
+typedef void (*valkey_rdma_push_cb_t)(const valkey_rdma_reply_t *push_frame, void *ctx);
+void valkey_rdma_engine_set_push_cb(valkey_rdma_engine_t *eng, valkey_rdma_push_cb_t cb, void *ctx);
+
 /* Standalone RESP2/3 parser fuzz entry point (parses arbitrary untrusted bytes). */
 int32_t valkey_rdma_resp_fuzz_one(const uint8_t *buf, size_t len);
 

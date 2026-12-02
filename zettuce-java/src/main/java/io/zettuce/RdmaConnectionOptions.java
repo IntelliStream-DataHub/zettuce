@@ -13,7 +13,8 @@ public final class RdmaConnectionOptions {
     public enum Transport {
         RDMA(0),
         TCP(1),
-        AUTO(2);
+        AUTO(2),
+        UNIX(3);
 
         private final int code;
 
@@ -29,6 +30,7 @@ public final class RdmaConnectionOptions {
             return switch (code) {
                 case 1 -> TCP;
                 case 2 -> AUTO;
+                case 3 -> UNIX;
                 default -> RDMA;
             };
         }
@@ -126,6 +128,10 @@ public final class RdmaConnectionOptions {
 
     public static RdmaConnectionOptions auto(int tcpFallbackPort) {
         return builder().transport(Transport.AUTO).tcpFallbackPort(tcpFallbackPort).build();
+    }
+
+    public static RdmaConnectionOptions unix() {
+        return builder().transport(Transport.UNIX).build();
     }
 
     public static Builder builder() {

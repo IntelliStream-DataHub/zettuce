@@ -130,6 +130,10 @@ struct valkey_rdma_engine {
     uint64_t m_reconnects;
     uint64_t m_retries;
 
+    /* Optional callback for unsolicited RESP3 Push frames (e.g. CLIENT TRACKING). */
+    valkey_rdma_push_cb_t push_cb;
+    void *push_ctx;
+
     char last_error[256];
 };
 
@@ -672,7 +676,7 @@ static int64_t wait_rx_bytes(valkey_rdma_engine_t *eng, uint32_t previous_avail,
         if (st->recv_offset < st->rx_offset) {
             return (int64_t)(st->rx_offset - st->recv_offset);
         }
-        if (UNLIKELY(valkey_rdma_conn_transport(c) == VALKEY_TRANSPORT_TCP)) {
+        if (UNLIKELY(valkey_rdma_conn_transport(c) != VALKEY_TRANSPORT_RDMA)) {
             return valkey_rdma_rx_wait(c, timeout_ms > 0 ? timeout_ms : eng->io_timeout_ms, 0);
         }
         int64_t avail = valkey_rdma_rx_poll_spin(c, eng->busy_poll ? FAST_SPIN_ITERS : 256);
@@ -687,7 +691,7 @@ static int64_t wait_rx_bytes(valkey_rdma_engine_t *eng, uint32_t previous_avail,
         return valkey_rdma_rx_wait(c, timeout_ms, eng->spin_us);
     }
 
-    if (UNLIKELY(valkey_rdma_conn_transport(c) == VALKEY_TRANSPORT_TCP)) {
+    if (UNLIKELY(valkey_rdma_conn_transport(c) != VALKEY_TRANSPORT_RDMA)) {
         return valkey_rdma_tcp_rx_wait_more(c, previous_avail, timeout_ms > 0 ? timeout_ms : eng->io_timeout_ms);
     }
 
@@ -863,7 +867,7 @@ static void accumulate_conn_metrics(valkey_rdma_engine_t *eng) {
 }
 
 static inline int64_t engine_tx_and_poll(valkey_rdma_engine_t *eng, uint32_t total) {
-    if (UNLIKELY(valkey_rdma_conn_transport(eng->conn) == VALKEY_TRANSPORT_TCP)) {
+    if (UNLIKELY(valkey_rdma_conn_transport(eng->conn) != VALKEY_TRANSPORT_RDMA)) {
         return valkey_rdma_tcp_send_and_recv(eng->conn, total, eng->io_timeout_ms);
     }
     return valkey_rdma_tx_commit_and_poll(eng->conn, total, FAST_SPIN_ITERS);
@@ -1191,6 +1195,14 @@ int32_t valkey_rdma_engine_get_metrics(valkey_rdma_engine_t *eng, valkey_rdma_me
     return VALKEY_RDMA_FFM_OK;
 }
 
+void valkey_rdma_engine_set_push_cb(valkey_rdma_engine_t *eng, valkey_rdma_push_cb_t cb, void *ctx) {
+    if (!eng) {
+        return;
+    }
+    eng->push_cb = cb;
+    eng->push_ctx = ctx;
+}
+
 int32_t valkey_rdma_resp_fuzz_one(const uint8_t *buf, size_t len) {
     if (!buf) {
         return VALKEY_RDMA_FFM_ERR;
@@ -1214,19 +1226,78 @@ int32_t valkey_rdma_resp_fuzz_one(const uint8_t *buf, size_t len) {
  *-------------------------------------------------------------------------
  */
 
-static inline int32_t commit_and_read(valkey_rdma_engine_t *eng, uint32_t tx_len, valkey_rdma_reply_t *out) {
+/*
+ * Read a command reply, automatically draining any unsolicited RESP3 Push
+ * frames ('>', e.g. CLIENT TRACKING invalidate) unless `allow_push` is set
+ * (used for *SUBSCRIBE / *UNSUBSCRIBE which reply with Push frames in RESP3).
+ *
+ * Also poisons the connection on VALKEY_RDMA_FFM_TIMEOUT so a delayed reply
+ * from a timed-out blocking command (BLPOP, XREAD BLOCK, etc.) can never
+ * desynchronize subsequent commands.
+ */
+static int32_t read_command_reply(valkey_rdma_engine_t *eng,
+                                  int32_t timeout_ms,
+                                  int allow_push,
+                                  valkey_rdma_reply_t *out) {
+    valkey_rdma_reply_t tmp;
+    valkey_rdma_reply_t *dst = out ? out : &tmp;
+    for (;;) {
+        arena_mark_t saved = arena_save(eng);
+        int32_t rc = valkey_rdma_engine_read_one_reply(eng, timeout_ms, dst);
+        if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+            if (rc == VALKEY_RDMA_FFM_TIMEOUT && eng->conn) {
+                valkey_rdma_mark_disconnected(eng->conn);
+                eng_set_error(eng, "command read timeout (connection reset to prevent desync)");
+            }
+            return rc;
+        }
+        if (UNLIKELY(!allow_push && dst->type == VK_REPLY_PUSH)) {
+            if (eng->push_cb) {
+                eng->push_cb(dst, eng->push_ctx);
+            }
+            arena_restore(eng, saved);
+            continue;
+        }
+        return VALKEY_RDMA_FFM_OK;
+    }
+}
+
+static int is_pubsub_control_cmd(int32_t argc, const void *const *argv, const uint32_t *argv_lens) {
+    if (argc <= 0 || !argv || !argv[0] || !argv_lens) {
+        return 0;
+    }
+    const char *c = (const char *)argv[0];
+    uint32_t n = argv_lens[0];
+    return (n == 9  && strncasecmp(c, "SUBSCRIBE", 9) == 0) ||
+           (n == 10 && strncasecmp(c, "PSUBSCRIBE", 10) == 0) ||
+           (n == 10 && strncasecmp(c, "SSUBSCRIBE", 10) == 0) ||
+           (n == 11 && strncasecmp(c, "UNSUBSCRIBE", 11) == 0) ||
+           (n == 12 && strncasecmp(c, "PUNSUBSCRIBE", 12) == 0) ||
+           (n == 12 && strncasecmp(c, "SUNSUBSCRIBE", 12) == 0);
+}
+
+static inline int32_t commit_and_read_ex(valkey_rdma_engine_t *eng, uint32_t tx_len, int allow_push, valkey_rdma_reply_t *out) {
     eng->m_commands_total++;
     int64_t rc = engine_tx_and_poll(eng, tx_len);
     if (UNLIKELY(rc < 0)) {
         eng->m_commands_failed++;
-        eng_set_error(eng, "%s", valkey_rdma_last_error(eng->conn));
+        if (rc == VALKEY_RDMA_FFM_TIMEOUT && eng->conn) {
+            valkey_rdma_mark_disconnected(eng->conn);
+            eng_set_error(eng, "command I/O timeout (connection reset to prevent desync)");
+        } else {
+            eng_set_error(eng, "%s", valkey_rdma_last_error(eng->conn));
+        }
         return (int32_t)rc;
     }
-    int32_t rrc = valkey_rdma_engine_read_one_reply(eng, eng->io_timeout_ms, out);
+    int32_t rrc = read_command_reply(eng, eng->io_timeout_ms, allow_push, out);
     if (UNLIKELY(rrc != VALKEY_RDMA_FFM_OK)) {
         eng->m_commands_failed++;
     }
     return rrc;
+}
+
+static inline int32_t commit_and_read(valkey_rdma_engine_t *eng, uint32_t tx_len, valkey_rdma_reply_t *out) {
+    return commit_and_read_ex(eng, tx_len, 0, out);
 }
 
 static void sniff_session_command(valkey_rdma_engine_t *eng,
@@ -1302,7 +1373,7 @@ int32_t valkey_rdma_cmd_ping(valkey_rdma_engine_t *eng) {
         eng->m_commands_total++;
         rc = valkey_rdma_engine_send_raw(eng, ping_wire, 14);
         if (rc != VALKEY_RDMA_FFM_OK) { eng->m_commands_failed++; return rc; }
-        rc = valkey_rdma_engine_read_one_reply(eng, eng->io_timeout_ms, &rep);
+        rc = read_command_reply(eng, eng->io_timeout_ms, 0, &rep);
         if (rc != VALKEY_RDMA_FFM_OK) eng->m_commands_failed++;
     }
     if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;
@@ -1339,7 +1410,7 @@ int32_t valkey_rdma_cmd_get(valkey_rdma_engine_t *eng,
         write_bulk(eng->tx_staging + 13, key, key_len);
         rc = valkey_rdma_engine_send_raw(eng, eng->tx_staging, total);
         if (rc != VALKEY_RDMA_FFM_OK) { eng->m_commands_failed++; return rc; }
-        rc = valkey_rdma_engine_read_one_reply(eng, eng->io_timeout_ms, &rep);
+        rc = read_command_reply(eng, eng->io_timeout_ms, 0, &rep);
         if (rc != VALKEY_RDMA_FFM_OK) eng->m_commands_failed++;
     }
 
@@ -1388,7 +1459,7 @@ int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
             write_bulk(p, val, val_len);
             rc = valkey_rdma_engine_send_raw(eng, eng->tx_staging, total);
             if (rc != VALKEY_RDMA_FFM_OK) { eng->m_commands_failed++; return rc; }
-            rc = valkey_rdma_engine_read_one_reply(eng, eng->io_timeout_ms, &rep);
+            rc = read_command_reply(eng, eng->io_timeout_ms, 0, &rep);
             if (rc != VALKEY_RDMA_FFM_OK) eng->m_commands_failed++;
         }
         if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;
@@ -1531,13 +1602,14 @@ int32_t valkey_rdma_cmd_exec(valkey_rdma_engine_t *eng,
 
     valkey_rdma_reply_t local_rep;
     valkey_rdma_reply_t *target_rep = out_reply ? out_reply : &local_rep;
+    int allow_push = is_pubsub_control_cmd(argc, argv, argv_lens);
     int32_t rc;
 
     uint32_t total = calc_resp_argv_len(argc, argv_lens);
     uint8_t *dst = try_reserve_tx(eng, total);
     if (LIKELY(dst != NULL)) {
         encode_resp_argv(dst, argc, argv, argv_lens);
-        rc = commit_and_read(eng, total, target_rep);
+        rc = commit_and_read_ex(eng, total, allow_push, target_rep);
     } else {
         eng->m_commands_total++;
         if (ensure_tx_staging(eng, total) != VALKEY_RDMA_FFM_OK) {
@@ -1550,7 +1622,7 @@ int32_t valkey_rdma_cmd_exec(valkey_rdma_engine_t *eng,
             eng->m_commands_failed++;
             return rc;
         }
-        rc = valkey_rdma_engine_read_one_reply(eng, eng->io_timeout_ms, target_rep);
+        rc = read_command_reply(eng, eng->io_timeout_ms, allow_push, target_rep);
         if (rc != VALKEY_RDMA_FFM_OK) {
             eng->m_commands_failed++;
         }
@@ -1670,14 +1742,19 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
         if (UNLIKELY(rc < 0)) {
             eng->batch_count = 0;
             eng->m_commands_failed += count;
-            eng_set_error(eng, "%s", valkey_rdma_last_error(eng->conn));
+            if (rc == VALKEY_RDMA_FFM_TIMEOUT && eng->conn) {
+                valkey_rdma_mark_disconnected(eng->conn);
+                eng_set_error(eng, "batch I/O timeout (connection reset to prevent desync)");
+            } else {
+                eng_set_error(eng, "%s", valkey_rdma_last_error(eng->conn));
+            }
             return (int32_t)rc;
         }
     }
 
     for (uint32_t i = 0; i < count; i++) {
         valkey_rdma_reply_t *slot = (out_replies && (int32_t)i < max_replies) ? &out_replies[i] : NULL;
-        int32_t rc = valkey_rdma_engine_read_one_reply(eng, eng->io_timeout_ms, slot);
+        int32_t rc = read_command_reply(eng, eng->io_timeout_ms, 0, slot);
         if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
             eng->batch_count = 0;
             eng->m_commands_failed += (count - i);

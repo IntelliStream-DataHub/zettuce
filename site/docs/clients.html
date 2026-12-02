@@ -88,8 +88,8 @@ PYTHONPATH=py-zettuce python3 -c "import zettuce; print('RDMA:', zettuce.is_avai
 </div>
 </div>
 
-<h2 id="connect">2. Connect (RDMA, TCP &amp; AUTO fallback)</h2>
-<p>Every client supports three transports—<code>RDMA</code>, <code>TCP</code> (Linux <code>io_uring</code> with automatic <code>epoll</code> fallback), and <code>AUTO</code> (try RDMA, fall back cleanly to TCP)—plus automatic session setup &amp; reconnect replay for <code>AUTH</code> (including Valkey ACL usernames), <code>HELLO 3</code> (RESP3), <code>SELECT</code>, and <code>CLIENT SETNAME</code>.</p>
+<h2 id="connect">2. Connect (RDMA, TCP, Unix sockets &amp; AUTO fallback)</h2>
+<p>Every client supports four transports—<code>RDMA</code>, <code>TCP</code> (Linux <code>io_uring</code> with automatic <code>epoll</code> fallback), <code>UNIX</code> (<code>AF_UNIX</code> socket paths like <code>/var/run/valkey/valkey.sock</code> or <code>unix:///...</code>), and <code>AUTO</code> (try RDMA, fall back cleanly to TCP)—plus automatic session setup &amp; reconnect replay for <code>AUTH</code> (including Valkey ACL usernames), <code>HELLO 3</code> (RESP3), <code>SELECT</code>, and <code>CLIENT SETNAME</code>.</p>
 
 <div class="tabs">
 <div class="tablist" role="tablist" aria-label="Language">
@@ -107,9 +107,10 @@ try (ValkeyRdmaConnection rdma = Zettuce.connectLowLatency("10.99.99.41", 6379))
     System.out.println(rdma.ping()); // "PONG"
 }
 
-// 2. Plain TCP connection (uses Linux io_uring automatically, falls back to epoll)
-try (ValkeyRdmaConnection tcp = Zettuce.connectTcp("10.99.99.41", 6380)) {
-    System.out.println(tcp.activeTransport()); // TCP
+// 2. Plain TCP or local Unix domain socket (Linux io_uring with automatic epoll fallback)
+try (ValkeyRdmaConnection tcp = Zettuce.connectTcp("10.99.99.41", 6380);
+     ValkeyRdmaConnection uds = Zettuce.connectUnix("/var/run/valkey/valkey.sock")) {
+    System.out.println(tcp.activeTransport() + " / " + uds.activeTransport()); // TCP / UNIX
 }
 
 // 3. Full production options: AUTO fallback + ACL AUTH + RESP3 + SELECT + CLIENT SETNAME
@@ -126,7 +127,7 @@ RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
         .build();
 
 try (ValkeyRdmaConnection conn = Zettuce.connect("10.99.99.41", 6379, opts)) {
-    // Reconnects transparently replay AUTH -> HELLO 3 -> SELECT 2 -> CLIENT SETNAME
+    // Reconnects transparently replay AUTH -&gt; HELLO 3 -&gt; SELECT 2 -&gt; CLIENT SETNAME
     System.out.println("Connected over " + conn.activeTransport());
 }</code></pre>
 </div>
@@ -137,9 +138,10 @@ try (ValkeyRdmaConnection conn = Zettuce.connect("10.99.99.41", 6379, opts)) {
 let mut rdma = Client::with_options("10.99.99.41", 6379, RdmaOptions::low_latency()).connect()?;
 assert_eq!(rdma.ping()?, "PONG");
 
-// 2. Plain TCP connection (Linux io_uring with automatic epoll fallback)
+// 2. Plain TCP or local Unix domain socket (Linux io_uring with automatic epoll fallback)
 let mut tcp = Client::with_options("10.99.99.41", 6380, RdmaOptions::tcp()).connect()?;
-println!("transport={:?}", tcp.active_transport());
+let mut uds = Client::unix("/var/run/valkey/valkey.sock").connect()?;
+println!("transports={:?} / {:?}", tcp.active_transport(), uds.active_transport());
 
 // 3. AUTO fallback + ACL AUTH + RESP3 + SELECT + CLIENT SETNAME
 let mut opts = RdmaOptions::auto(6380)
@@ -162,9 +164,10 @@ println!("connected over {:?}", conn.active_transport());</code></pre>
 with ValkeyRdmaClient("10.99.99.41", 6379, RdmaOptions.low_latency()).connect() as rdma:
     assert rdma.ping() == "PONG"
 
-# 2. Plain TCP connection (Linux io_uring with automatic epoll fallback)
-with ValkeyRdmaClient("10.99.99.41", 6380, RdmaOptions.tcp()).connect() as tcp:
-    print("transport=", tcp.active_transport)
+# 2. Plain TCP or local Unix domain socket (Linux io_uring with automatic epoll fallback)
+with ValkeyRdmaClient("10.99.99.41", 6380, RdmaOptions.tcp()).connect() as tcp, \
+     ValkeyRdmaClient.unix("/var/run/valkey/valkey.sock").connect() as uds:
+    print("transports=", tcp.active_transport, uds.active_transport)
 
 # 3. AUTO fallback + ACL AUTH + RESP3 + SELECT + CLIENT SETNAME
 opts = RdmaOptions(
@@ -184,11 +187,16 @@ with ValkeyRdmaClient("10.99.99.41", 6379, opts).connect() as conn:
 <pre><code class="language-c">#include "valkey_rdma_resp.h"
 
 char err[256] = {0};
-/* VALKEY_TRANSPORT_RDMA (0), VALKEY_TRANSPORT_TCP (1), or VALKEY_TRANSPORT_AUTO (2) */
+/* VALKEY_TRANSPORT_RDMA (0), TCP (1), AUTO (2), or UNIX (3, or any "/path" / "unix://") */
 valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
     "10.99.99.41", 6379, NULL, 1024 * 1024,
     3000, 5000, /* busy_poll= */ 0, /* spin_us= */ 50,
     VALKEY_TRANSPORT_AUTO, 6380, err, sizeof(err));
+
+/* Local Unix domain socket example: */
+valkey_rdma_engine_t *uds = valkey_rdma_engine_connect_ex(
+    "/var/run/valkey/valkey.sock", 0, NULL, 1024 * 1024,
+    3000, 5000, 0, 0, VALKEY_TRANSPORT_UNIX, 0, err, sizeof(err));
 
 /* Configure session state replayed automatically on valkey_rdma_engine_reconnect() */
 valkey_rdma_engine_set_auth(eng, "app-user", "strong-password");

@@ -2,7 +2,7 @@
 
 use crate::ffi::{
     VALKEY_RDMA_DEFAULT_RX_LEN, VALKEY_TRANSPORT_AUTO, VALKEY_TRANSPORT_RDMA, VALKEY_TRANSPORT_TCP,
-    VK_RETRY_ALWAYS, VK_RETRY_NONE, VK_RETRY_SAFE_ONLY,
+    VALKEY_TRANSPORT_UNIX, VK_RETRY_ALWAYS, VK_RETRY_NONE, VK_RETRY_SAFE_ONLY,
 };
 
 /// Underlying wire transport selection.
@@ -11,6 +11,7 @@ pub enum Transport {
     Rdma,
     Tcp,
     Auto,
+    Unix,
 }
 
 impl Transport {
@@ -19,6 +20,7 @@ impl Transport {
             Transport::Rdma => VALKEY_TRANSPORT_RDMA,
             Transport::Tcp => VALKEY_TRANSPORT_TCP,
             Transport::Auto => VALKEY_TRANSPORT_AUTO,
+            Transport::Unix => VALKEY_TRANSPORT_UNIX,
         }
     }
 
@@ -26,6 +28,7 @@ impl Transport {
         match v {
             VALKEY_TRANSPORT_TCP => Transport::Tcp,
             VALKEY_TRANSPORT_AUTO => Transport::Auto,
+            VALKEY_TRANSPORT_UNIX => Transport::Unix,
             _ => Transport::Rdma,
         }
     }
@@ -125,6 +128,14 @@ impl RdmaOptions {
         Self {
             transport: Transport::Auto,
             tcp_fallback_port,
+            ..Self::defaults()
+        }
+    }
+
+    /// Linux Unix domain socket (`AF_UNIX`, `io_uring` / `epoll`) preset.
+    pub fn unix() -> Self {
+        Self {
+            transport: Transport::Unix,
             ..Self::defaults()
         }
     }

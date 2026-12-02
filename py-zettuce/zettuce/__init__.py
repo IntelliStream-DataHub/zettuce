@@ -10,6 +10,7 @@ from .client import (
     TRANSPORT_AUTO,
     TRANSPORT_RDMA,
     TRANSPORT_TCP,
+    TRANSPORT_UNIX,
     PubSubMessage,
     RdmaOptions,
     ScanResult,

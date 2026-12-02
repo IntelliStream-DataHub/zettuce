@@ -46,6 +46,14 @@ public final class Zettuce {
         return ValkeyRdmaClient.create(host, rdmaPort, RdmaConnectionOptions.auto(tcpFallbackPort)).connect();
     }
 
+    public static ValkeyRdmaConnection connectUnix(String socketPath) {
+        return ValkeyRdmaClient.createUnix(socketPath).connect();
+    }
+
+    public static ValkeyRdmaConnection connectUnix(String socketPath, RdmaConnectionOptions options) {
+        return ValkeyRdmaClient.createUnix(socketPath, options).connect();
+    }
+
     public static ValkeyRdmaPool pool(String host, int port, int maxSize) {
         return ValkeyRdmaClient.create(host, port).createPool(maxSize);
     }

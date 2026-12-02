@@ -19,6 +19,7 @@ ValkeyCommandError = _ext.ValkeyCommandError
 TRANSPORT_RDMA = _ext.TRANSPORT_RDMA
 TRANSPORT_TCP = _ext.TRANSPORT_TCP
 TRANSPORT_AUTO = _ext.TRANSPORT_AUTO
+TRANSPORT_UNIX = _ext.TRANSPORT_UNIX
 RETRY_NONE = _ext.RETRY_NONE
 RETRY_SAFE_ONLY = _ext.RETRY_SAFE_ONLY
 RETRY_ALWAYS = _ext.RETRY_ALWAYS
@@ -74,6 +75,10 @@ class RdmaOptions:
     def auto(cls, tcp_fallback_port: int = 0, decode_responses: bool = True) -> "RdmaOptions":
         return cls(transport=_ext.TRANSPORT_AUTO, tcp_fallback_port=int(tcp_fallback_port), decode_responses=decode_responses)
 
+    @classmethod
+    def unix(cls, decode_responses: bool = True) -> "RdmaOptions":
+        return cls(transport=_ext.TRANSPORT_UNIX, decode_responses=decode_responses)
+
 
 @dataclass(frozen=True)
 class ScanResult:
@@ -103,6 +108,11 @@ class ValkeyRdmaClient:
         self.host = host
         self.port = int(port)
         self.options = options or RdmaOptions.defaults()
+
+    @classmethod
+    def unix(cls, socket_path: str, options: Optional[RdmaOptions] = None) -> "ValkeyRdmaClient":
+        opts = options if options is not None else RdmaOptions.unix()
+        return cls(socket_path, 0, opts)
 
     def connect(self) -> "ValkeyRdmaConnection":
         return ValkeyRdmaConnection(self.host, self.port, self.options)
@@ -387,6 +397,9 @@ class ValkeyRdmaConnection:
             args.append(v)
         return self.execute(*args)
 
+    def xread(self, stream: BytesOrStr, last_id: BytesOrStr = "0-0", count: int = 10) -> Any:
+        return self.execute("XREAD", "COUNT", str(int(count)), "STREAMS", stream, last_id)
+
     def eval(self, script: str, keys: Sequence[BytesOrStr] = (), args: Sequence[BytesOrStr] = ()) -> Any:
         return self.execute("EVAL", script, str(len(keys)), *keys, *args)
 
@@ -402,8 +415,9 @@ class ValkeyRdmaConnection:
     def multi(self) -> str:
         return self.execute("MULTI")
 
-    def exec(self) -> List[Any]:
-        return list(self.execute("EXEC"))
+    def exec(self) -> Optional[List[Any]]:
+        res = self.execute("EXEC")
+        return None if res is None else list(res)
 
     def discard(self) -> str:
         return self.execute("DISCARD")

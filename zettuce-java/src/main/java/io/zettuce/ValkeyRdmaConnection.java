@@ -548,7 +548,14 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         if (res instanceof Number n) {
             return n.doubleValue();
         }
-        return Double.parseDouble(res.toString());
+        String s = res.toString();
+        if ("inf".equalsIgnoreCase(s) || "+inf".equalsIgnoreCase(s)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        if ("-inf".equalsIgnoreCase(s)) {
+            return Double.NEGATIVE_INFINITY;
+        }
+        return Double.parseDouble(s);
     }
 
     @SuppressWarnings("unchecked")

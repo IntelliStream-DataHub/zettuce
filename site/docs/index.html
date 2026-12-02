@@ -60,15 +60,21 @@
 <li><strong>Pointer-stable C11 RESP2/3 arena:</strong> Parses replies directly out of RX memory into a slab-based bump arena with zero per-command <code>malloc</code>/<code>free</code> or JVM garbage.</li>
 </ul>
 
-<h2 id="transports">Three transport modes</h2>
+<h2 id="transports">Four transport modes</h2>
 <dl class="terms">
 <dt><code>RDMA</code> (default)</dt>
 <dd>Uses Valkey's native RDMA module (<code>valkey-rdma.so</code>) over RoCE or InfiniBand. Loads <code>libibverbs.so.1</code> and <code>librdmacm.so.1</code> dynamically at runtime via <code>dlopen</code>.</dd>
 <dt><code>TCP</code></dt>
 <dd>Works with any standard Valkey or Redis server—no RDMA NIC required. Automatically uses Linux <code>io_uring</code> on Linux 5.6+ and falls back silently to optimized <code>epoll</code> when blocked by container seccomp profiles or when <code>ZETTUCE_TCP_NO_IOURING=1</code> is set.</dd>
+<dt><code>UNIX</code> (Unix Domain Sockets)</dt>
+<dd>Connects to a local Valkey socket path (e.g., <code>/var/run/valkey/valkey.sock</code> or <code>unix:///tmp/valkey.sock</code>) over <code>AF_UNIX</code> using the same single-syscall <code>io_uring</code> / <code>epoll</code> engine—ideal for co-located sidecars and single-host deployments.</dd>
 <dt><code>AUTO</code></dt>
-<dd>Attempts RDMA on the primary port first; if RDMA hardware or the RDMA listener is unavailable, transparently connects over TCP on <code>tcpFallbackPort</code> (or the same port). Ideal for running one codebase across laptops, CI, cloud VMs, and RDMA production racks.</dd>
+<dd>Attempts RDMA on the primary port first; if RDMA hardware or the RDMA listener is unavailable, transparently connects over TCP on <code>tcpFallbackPort</code> (or the same port). Ideal for running one codebase across CI, cloud VMs, and RDMA production racks.</dd>
 </dl>
+
+<div class="note">
+<p><strong>Platform support (Linux-only vs. Lettuce):</strong> Zettuce is <strong>Linux-only</strong> because its C11 engine directly targets Linux RDMA verbs, Linux <code>io_uring</code>, <code>epoll</code>, and Linux <code>AF_UNIX</code> sockets. If you need to run on <strong>Windows, macOS, or FreeBSD</strong>, use <strong>Lettuce</strong>. On Linux servers, Zettuce delivers 1.7×–5.4× better performance with zero JVM dependencies.</p>
+</div>
 
 <h2 id="architecture">Shared C11 architecture</h2>
 <figure class="fig">

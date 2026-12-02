@@ -16,15 +16,17 @@ It works both over **RDMA** (RoCE / InfiniBand) for single-digit microsecond lat
 - **Zero dependencies & no Netty overhead**
   - No Netty, no Project Reactor, no transitive dependency tree, and no event-loop thread-handoff latency or `ByteBuf` GC churn.
   - The entire Java client is a tiny (~90 KB) zero-dependency JAR using Java's built-in Foreign Function & Memory (FFM) API.
-- **RDMA, TCP, and `AUTO` fallback in one client**
-  - Use `RDMA` on RDMA-capable clusters, `TCP` on standard networks/laptops/containers, or `AUTO` to try RDMA first and seamlessly fall back to TCP if RDMA is unavailable.
-  - On Linux containers where `io_uring` is restricted by seccomp, TCP automatically falls back to `epoll`.
+- **RDMA, TCP, Unix sockets, and `AUTO` fallback in one client**
+  - Use `RDMA` on RDMA-capable clusters, `TCP` on standard networks/containers, `UNIX` (`AF_UNIX`, e.g., `/var/run/valkey/valkey.sock` or `unix:///...`) for co-located same-host Valkey instances, or `AUTO` to try RDMA first and seamlessly fall back to TCP.
+  - On Linux containers where `io_uring` is restricted by seccomp, TCP and Unix sockets automatically fall back to `epoll`.
 - **One consistent engine for Java, C, Rust, and Python**
   - Share the exact same protocol parser, pipelined batching, Cluster routing, Sentinel discovery, Pub/Sub, and metrics across polyglot microservices (Python's C-extension releases the GIL on every round-trip and supports `asyncio`).
 - **Built for production safety**
   - Automatic session state replay on reconnect (`AUTH` / ACL, `HELLO 3` RESP3, `SELECT`, `CLIENT SETNAME`) with exponential backoff + jitter.
-  - Linearizable retry safety (`SAFE_ONLY` default: never blindly retries non-idempotent writes mid-flight or commands inside `MULTI`/`EXEC`).
-  - Bounded connection pools with borrow & idle timeouts, thread-safe Cluster failover (`MOVED`/`ASK`/`TRYAGAIN`/`CLUSTERDOWN`), Sharded Pub/Sub (`SSUBSCRIBE`/`SPUBLISH`), built-in connection & pool metrics, ASan/UBSan/100k-iteration parser fuzzing, and a 5-scenario **Jepsen linearizability & chaos suite**.
+  - Linearizable retry safety (`SAFE_ONLY` default: never blindly retries non-idempotent writes mid-flight or commands inside `MULTI`/`EXEC`), unsolicited RESP3 push handling (`CLIENT TRACKING`), and blocking-command timeout desync protection.
+  - Bounded connection pools with borrow & idle timeouts, thread-safe Cluster failover (`MOVED`/`ASK`/`TRYAGAIN`/`CLUSTERDOWN`), Sharded Pub/Sub (`SSUBSCRIBE`/`SPUBLISH`), built-in metrics, ASan/UBSan/100k-iteration parser fuzzing, and a 5-scenario **Jepsen linearizability & chaos suite**.
+
+> **Platform Support (Linux-Only vs. Lettuce):** Zettuce is **Linux-only** because its native C11 engine targets Linux RDMA verbs (`libibverbs`/`librdmacm`), Linux `io_uring`, `epoll`, and Linux `AF_UNIX` sockets. If your application needs to run on **Windows, macOS, or FreeBSD**, use **Lettuce** (which is cross-platform via pure JVM/Netty). If your servers run on **Linux**, Zettuce gives you 1.7×–5.4× better performance with zero JVM dependencies.
 
 See [PRODUCTION.md](PRODUCTION.md) for deployment tuning, security/TLS notes, observability, and operational guidelines.
 

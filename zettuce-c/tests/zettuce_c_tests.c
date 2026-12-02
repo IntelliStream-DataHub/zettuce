@@ -30,6 +30,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -592,11 +593,65 @@ static void test_tcp_transport_session_replay_and_metrics(void) {
            uring_active);
 }
 
+static void test_unix_socket_transport(void) {
+    char sock_path[96];
+    snprintf(sock_path, sizeof(sock_path), "/tmp/zettuce-test-%d.sock", (int)getpid());
+    unlink(sock_path);
+
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(lfd >= 0, "create AF_UNIX listener");
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    strncpy(sun.sun_path, sock_path, sizeof(sun.sun_path) - 1);
+    CHECK(bind(lfd, (struct sockaddr *)&sun, sizeof(sun)) == 0, "bind AF_UNIX socket");
+    CHECK(listen(lfd, 8) == 0, "listen AF_UNIX socket");
+
+    tcp_mock_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.listen_fd = lfd;
+    pthread_mutex_init(&ctx.mu, NULL);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, tcp_mock_thread, &ctx) == 0, "start unix mock thread");
+
+    /* 1. Direct path (/tmp/...) with VALKEY_TRANSPORT_UNIX */
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        sock_path, 0, NULL, 16384, 3000, 3000, 0, 0, VALKEY_TRANSPORT_UNIX, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    CHECK(valkey_rdma_engine_transport(eng) == VALKEY_TRANSPORT_UNIX, "transport == UNIX");
+    CHECK(valkey_rdma_cmd_ping(eng) == 0, "UNIX PING");
+    CHECK(valkey_rdma_batch_ping_exec(eng, 8) == 8, "UNIX batch_ping_exec(8)");
+    CHECK(valkey_rdma_engine_reconnect(eng) == 0, "UNIX reconnect");
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "k", 1, &gp, &gl) == 1 && gl == 5 && memcmp(gp, "tcpok", 5) == 0, "UNIX GET");
+    valkey_rdma_engine_close(eng);
+
+    /* 2. unix:///path URI prefix auto-detection */
+    char uri[128];
+    snprintf(uri, sizeof(uri), "unix://%s", sock_path);
+    valkey_rdma_engine_t *eng2 = valkey_rdma_engine_connect_ex(
+        uri, 0, NULL, 16384, 3000, 3000, 0, 0, VALKEY_TRANSPORT_AUTO, 0, err, sizeof(err));
+    CHECK(eng2 != NULL, err);
+    CHECK(valkey_rdma_engine_transport(eng2) == VALKEY_TRANSPORT_UNIX, "unix:// auto-detected as UNIX");
+    CHECK(valkey_rdma_cmd_ping(eng2) == 0, "unix:// PING");
+    valkey_rdma_engine_close(eng2);
+
+    ctx.stop = 1;
+    pthread_join(th, NULL);
+    close(lfd);
+    unlink(sock_path);
+    pthread_mutex_destroy(&ctx.mu);
+    printf("  [PASS] test_unix_socket_transport (AF_UNIX direct path + unix:// URI + batch + reconnect)\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
     test_crc16_exhaustive();
     test_tcp_transport_session_replay_and_metrics();
+    test_unix_socket_transport();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

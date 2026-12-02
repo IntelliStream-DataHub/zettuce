@@ -1560,6 +1560,7 @@ PyMODINIT_FUNC PyInit__zettuce_ext(void) {
     PyModule_AddIntConstant(m, "TRANSPORT_RDMA", VALKEY_TRANSPORT_RDMA);
     PyModule_AddIntConstant(m, "TRANSPORT_TCP", VALKEY_TRANSPORT_TCP);
     PyModule_AddIntConstant(m, "TRANSPORT_AUTO", VALKEY_TRANSPORT_AUTO);
+    PyModule_AddIntConstant(m, "TRANSPORT_UNIX", VALKEY_TRANSPORT_UNIX);
     PyModule_AddIntConstant(m, "RETRY_NONE", VK_RETRY_NONE);
     PyModule_AddIntConstant(m, "RETRY_SAFE_ONLY", VK_RETRY_SAFE_ONLY);
     PyModule_AddIntConstant(m, "RETRY_ALWAYS", VK_RETRY_ALWAYS);

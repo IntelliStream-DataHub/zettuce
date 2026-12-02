@@ -18,6 +18,7 @@ pub const VALKEY_RDMA_DEFAULT_RX_LEN: u32 = 1024 * 1024;
 pub const VALKEY_TRANSPORT_RDMA: i32 = 0;
 pub const VALKEY_TRANSPORT_TCP: i32 = 1;
 pub const VALKEY_TRANSPORT_AUTO: i32 = 2;
+pub const VALKEY_TRANSPORT_UNIX: i32 = 3;
 
 pub const VK_RETRY_NONE: i32 = 0;
 pub const VK_RETRY_SAFE_ONLY: i32 = 1;

@@ -58,6 +58,25 @@ impl Client {
         }
     }
 
+    /// Configure a client targeting a local Linux Unix domain socket path.
+    pub fn unix(socket_path: impl Into<String>) -> Self {
+        Self {
+            host: socket_path.into(),
+            port: 0,
+            options: RdmaOptions::unix(),
+        }
+    }
+
+    /// Configure a Unix domain socket client with custom [`RdmaOptions`].
+    pub fn unix_with_options(socket_path: impl Into<String>, mut options: RdmaOptions) -> Self {
+        options.transport = Transport::Unix;
+        Self {
+            host: socket_path.into(),
+            port: 0,
+            options,
+        }
+    }
+
     /// Open a dedicated single-owner Valkey-over-RDMA connection.
     pub fn connect(&self) -> Result<Connection> {
         Connection::connect(&self.host, self.port, self.options.clone())
@@ -736,6 +755,14 @@ impl Connection {
 
     pub fn exec(&mut self) -> Result<Vec<Value>> {
         self.execute(&["EXEC"])?.into_array()
+    }
+
+    /// Execute a MULTI transaction, returning `Ok(None)` if aborted by a WATCH conflict.
+    pub fn try_exec(&mut self) -> Result<Option<Vec<Value>>> {
+        match self.execute(&["EXEC"])? {
+            Value::Nil => Ok(None),
+            other => Ok(Some(other.into_array()?)),
+        }
     }
 
     pub fn discard(&mut self) -> Result<()> {

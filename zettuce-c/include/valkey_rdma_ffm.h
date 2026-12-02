@@ -88,8 +88,9 @@ extern "C" {
 
 /* Transport selection modes for valkey_rdma_connect_ex() / engine_connect_ex(). */
 #define VALKEY_TRANSPORT_RDMA 0 /* Pure Valkey-over-RDMA (IB/RoCE/SoftRoCE) */
-#define VALKEY_TRANSPORT_TCP  1 /* Pure TCP (TCP_NODELAY, non-blocking epoll) */
+#define VALKEY_TRANSPORT_TCP  1 /* Pure TCP (TCP_NODELAY, Linux io_uring / epoll) */
 #define VALKEY_TRANSPORT_AUTO 2 /* Try RDMA first, fall back cleanly to TCP */
+#define VALKEY_TRANSPORT_UNIX 3 /* Linux Unix domain socket (AF_UNIX, io_uring / epoll) */
 
 /*
  * Flat 80-byte transport + command observability metrics struct.
@@ -195,6 +196,7 @@ valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
                                            uint32_t err_buf_len);
 
 void valkey_rdma_close(valkey_rdma_conn_t *conn);
+void valkey_rdma_mark_disconnected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_uses_iouring(valkey_rdma_conn_t *conn);

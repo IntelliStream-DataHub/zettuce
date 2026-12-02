@@ -17,10 +17,12 @@ public final class ValkeyRdmaClient {
 
     private ValkeyRdmaClient(String host, int port, RdmaConnectionOptions options) {
         Preconditions.notEmpty(host, "Host must not be empty");
-        Preconditions.isTrue(port > 0 && port <= 65535, "Port must be between 1 and 65535");
         Preconditions.notNull(options, "Options must not be null");
+        boolean isUnix = options.getTransport() == RdmaConnectionOptions.Transport.UNIX
+                || host.startsWith("/") || host.startsWith("unix://");
+        Preconditions.isTrue(isUnix || (port > 0 && port <= 65535), "Port must be between 1 and 65535");
         this.host = host;
-        this.port = port;
+        this.port = isUnix ? 0 : port;
         this.options = options;
     }
 
@@ -30,6 +32,14 @@ public final class ValkeyRdmaClient {
 
     public static ValkeyRdmaClient create(String host, int port, RdmaConnectionOptions options) {
         return new ValkeyRdmaClient(host, port, options);
+    }
+
+    public static ValkeyRdmaClient createUnix(String socketPath) {
+        return new ValkeyRdmaClient(socketPath, 0, RdmaConnectionOptions.unix());
+    }
+
+    public static ValkeyRdmaClient createUnix(String socketPath, RdmaConnectionOptions options) {
+        return new ValkeyRdmaClient(socketPath, 0, options);
     }
 
     public static boolean isAvailable() {
