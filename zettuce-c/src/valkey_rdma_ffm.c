@@ -57,6 +57,8 @@
 #endif
 #include <limits.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -265,6 +267,8 @@ struct valkey_rdma_conn {
     valkey_rdma_state_t state;
 
     /* Cache lines 1-3: Hot data-path verbs handles, buffers, and WR templates. */
+    int transport;              /* VALKEY_TRANSPORT_RDMA (0) or VALKEY_TRANSPORT_TCP (1) */
+    int tcp_fd;                 /* Active TCP socket fd when transport == TCP, else -1 */
     struct ibv_qp *qp;
     struct ibv_cq *cq;
     uint8_t *send_buf;
@@ -287,7 +291,12 @@ struct valkey_rdma_conn {
     uint32_t repost_count;
     uint32_t cmd_send_cursor;
 
-    /* Cold management, MR, and control-plane fields. */
+    /* Cold management, MR, metrics, and control-plane fields. */
+    uint64_t m_tx_bytes;
+    uint64_t m_rx_bytes;
+    uint64_t m_tx_ops;
+    uint64_t m_rx_wraps;
+    uint64_t m_cq_errors;
     struct rdma_cm_id *cm_id;
     struct rdma_event_channel *cm_channel;
     struct ibv_comp_channel *comp_channel;
@@ -691,6 +700,7 @@ static inline int poll_cq_drain(valkey_rdma_conn_t *conn) {
             struct ibv_wc *wc = &wcs[i];
             if (UNLIKELY(wc->status != IBV_WC_SUCCESS)) {
                 conn->state.connected = 0;
+                conn->m_cq_errors++;
                 if (wc->status == IBV_WC_WR_FLUSH_ERR) {
                     conn_set_error(conn, "RDMA: connection closed (WR_FLUSH_ERR)");
                     return VALKEY_RDMA_FFM_EOF;
@@ -703,11 +713,13 @@ static inline int poll_cq_drain(valkey_rdma_conn_t *conn) {
                 uint32_t data_len = ntohl(wc->imm_data);
                 if (UNLIKELY(data_len > conn->state.recv_length - conn->state.rx_offset)) {
                     conn->state.connected = 0;
+                    conn->m_cq_errors++;
                     conn_set_error(conn, "RDMA: RX buffer overflow (%u + %u > %u)",
                                    conn->state.rx_offset, data_len, conn->state.recv_length);
                     return VALKEY_RDMA_FFM_ERR;
                 }
                 conn->state.rx_offset += data_len;
+                conn->m_rx_bytes += data_len;
                 if (UNLIKELY(enqueue_recv_repost(conn, (uint32_t)wc->wr_id) != VALKEY_RDMA_FFM_OK)) {
                     conn->state.connected = 0;
                     conn_set_error(conn, "RDMA: batched repost recv failed");
@@ -933,6 +945,293 @@ static int wait_epoll_events(valkey_rdma_conn_t *conn, int32_t timeout_ms) {
 }
 
 /*-------------------------------------------------------------------------
+ * TCP Transport Path (VALKEY_TRANSPORT_TCP / VALKEY_TRANSPORT_AUTO fallback)
+ *-------------------------------------------------------------------------
+ */
+
+static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
+                                                int32_t port,
+                                                const char *src_addr,
+                                                uint32_t rx_buf_size,
+                                                int32_t timeout_ms,
+                                                char *err_buf,
+                                                uint32_t err_buf_len) {
+    if (!host || port <= 0 || port > 65535) {
+        copy_err_buf(err_buf, err_buf_len, "TCP: invalid host or port");
+        return NULL;
+    }
+    if (timeout_ms <= 0) {
+        timeout_ms = 5000;
+    }
+
+    valkey_rdma_conn_t *conn = NULL;
+    if (posix_memalign((void **)&conn, 64, sizeof(*conn)) != 0 || !conn) {
+        copy_err_buf(err_buf, err_buf_len, "TCP: out of memory");
+        return NULL;
+    }
+    memset(conn, 0, sizeof(*conn));
+    conn->transport = VALKEY_TRANSPORT_TCP;
+    conn->tcp_fd = -1;
+    conn->epoll_fd = -1;
+    conn->evfd = -1;
+
+    struct addrinfo hints, *res = NULL, *rp = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    int gai = getaddrinfo(host, port_str, &hints, &res);
+    if (gai != 0 || !res) {
+        conn_set_error(conn, "TCP: getaddrinfo(%s:%d) failed: %s", host, port, gai_strerror(gai));
+        goto fail;
+    }
+
+    int64_t deadline = monotonic_ms() + timeout_ms;
+    int fd = -1;
+    for (rp = res; rp != NULL; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, rp->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+
+        if (src_addr && src_addr[0] != '\0') {
+            struct addrinfo shints, *sres = NULL;
+            memset(&shints, 0, sizeof(shints));
+            shints.ai_family = rp->ai_family;
+            shints.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(src_addr, NULL, &shints, &sres) == 0 && sres) {
+                (void)bind(fd, sres->ai_addr, sres->ai_addrlen);
+                freeaddrinfo(sres);
+            }
+        }
+
+        int rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+        if (rc == 0) {
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            int64_t rem = deadline - monotonic_ms();
+            if (rem <= 0) {
+                close(fd);
+                fd = -1;
+                conn_set_error(conn, "TCP: connect(%s:%d) timeout", host, port);
+                continue;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, (int)rem);
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    break;
+                }
+                conn_set_error(conn, "TCP: connect(%s:%d) failed: %s", host, port, strerror(so_err ? so_err : errno));
+            } else if (pr == 0) {
+                conn_set_error(conn, "TCP: connect(%s:%d) timeout", host, port);
+            } else {
+                conn_set_error(conn, "TCP: poll(%s:%d) failed: %s", host, port, strerror(errno));
+            }
+        } else {
+            conn_set_error(conn, "TCP: connect(%s:%d) failed: %s", host, port, strerror(errno));
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    res = NULL;
+
+    if (fd < 0) {
+        if (conn->last_error[0] == '\0') {
+            conn_set_error(conn, "TCP: unable to connect to %s:%d", host, port);
+        }
+        goto fail;
+    }
+    conn->tcp_fd = fd;
+
+    uint32_t rx_len = rx_buf_size > 0 ? rx_buf_size : VALKEY_RDMA_DEFAULT_RX_LEN;
+    uint32_t tx_len = rx_len < (256U * 1024U) ? (256U * 1024U) : rx_len;
+    if (posix_memalign((void **)&conn->send_buf, 64, tx_len) != 0 ||
+        posix_memalign((void **)&conn->recv_buf, 64, rx_len) != 0) {
+        conn_set_error(conn, "TCP: failed to allocate TX/RX buffers");
+        goto fail;
+    }
+    conn->send_length = tx_len;
+    conn->state.tx_length = tx_len;
+    conn->state.tx_offset = 0;
+    conn->state.tx_generation = 1;
+    conn->state.recv_length = rx_len;
+    conn->state.rx_offset = 0;
+    conn->state.recv_offset = 0;
+    conn->state.rx_generation = 1;
+
+    conn->evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    conn->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (conn->evfd < 0 || conn->epoll_fd < 0) {
+        conn_set_error(conn, "TCP: epoll/eventfd create failed");
+        goto fail;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLRDHUP;
+    ev.data.fd = conn->tcp_fd;
+    if (epoll_ctl(conn->epoll_fd, EPOLL_CTL_ADD, conn->tcp_fd, &ev) != 0 ||
+        epoll_add_fd(conn->epoll_fd, conn->evfd) != 0) {
+        conn_set_error(conn, "TCP: epoll_ctl add failed");
+        goto fail;
+    }
+
+    conn->state.connected = 1;
+    return conn;
+
+fail:
+    if (res) {
+        freeaddrinfo(res);
+    }
+    copy_err_buf(err_buf, err_buf_len, conn->last_error);
+    valkey_rdma_close(conn);
+    return NULL;
+}
+
+static int32_t tcp_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
+    if (UNLIKELY(!conn || !conn->state.connected || conn->tcp_fd < 0)) {
+        return VALKEY_RDMA_FFM_EOF;
+    }
+    if (UNLIKELY(length == 0)) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    if (UNLIKELY(length > conn->state.tx_length - conn->state.tx_offset)) {
+        conn_set_error(conn, "TCP: tx_commit length %u exceeds available %u",
+                       length, conn->state.tx_length - conn->state.tx_offset);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    const uint8_t *p = conn->send_buf + conn->state.tx_offset;
+    uint32_t rem = length;
+    while (rem > 0) {
+        ssize_t n = send(conn->tcp_fd, p, rem, MSG_NOSIGNAL);
+        if (n > 0) {
+            p += (size_t)n;
+            rem -= (uint32_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd;
+            pfd.fd = conn->tcp_fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 5000);
+            if (pr > 0) {
+                continue;
+            }
+            if (pr == 0) {
+                conn_set_error(conn, "TCP: send timeout");
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+        }
+        conn->state.connected = 0;
+        conn_set_error(conn, "TCP: send failed: %s", strerror(errno));
+        return VALKEY_RDMA_FFM_EOF;
+    }
+
+    conn->state.tx_offset = 0;
+    conn->m_tx_bytes += length;
+    conn->m_tx_ops++;
+    return VALKEY_RDMA_FFM_OK;
+}
+
+static int64_t tcp_rx_poll(valkey_rdma_conn_t *conn) {
+    if (UNLIKELY(!conn || conn->tcp_fd < 0)) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (conn->state.recv_offset == conn->state.rx_offset) {
+        conn->state.recv_offset = 0;
+        conn->state.rx_offset = 0;
+    }
+    uint32_t space = conn->state.recv_length - conn->state.rx_offset;
+    if (space > 0 && conn->state.connected) {
+        for (;;) {
+            ssize_t n = recv(conn->tcp_fd, conn->recv_buf + conn->state.rx_offset, space, MSG_DONTWAIT);
+            if (n > 0) {
+                conn->state.rx_offset += (uint32_t)n;
+                conn->m_rx_bytes += (uint64_t)n;
+                break;
+            }
+            if (n == 0) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "TCP: peer closed connection");
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            conn->state.connected = 0;
+            conn_set_error(conn, "TCP: recv failed: %s", strerror(errno));
+            return VALKEY_RDMA_FFM_EOF;
+        }
+    }
+    if (conn->state.recv_offset < conn->state.rx_offset) {
+        return (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+    }
+    return LIKELY(conn->state.connected) ? 0 : VALKEY_RDMA_FFM_EOF;
+}
+
+static int64_t tcp_rx_wait(valkey_rdma_conn_t *conn, int32_t timeout_ms) {
+    int64_t avail = tcp_rx_poll(conn);
+    if (avail != 0) {
+        return avail;
+    }
+    if (timeout_ms == 0) {
+        return 0;
+    }
+
+    int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 30000);
+    for (;;) {
+        int64_t rem = deadline - monotonic_ms();
+        if (rem <= 0) {
+            return VALKEY_RDMA_FFM_TIMEOUT;
+        }
+        struct epoll_event evs[2];
+        int n = epoll_wait(conn->epoll_fd, evs, 2, (int)rem);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            conn_set_error(conn, "TCP: epoll_wait failed: %s", strerror(errno));
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        if (n == 0) {
+            return VALKEY_RDMA_FFM_TIMEOUT;
+        }
+        for (int i = 0; i < n; i++) {
+            if (evs[i].data.fd == conn->evfd) {
+                eventfd_ack(conn->evfd);
+            }
+        }
+        avail = tcp_rx_poll(conn);
+        if (avail != 0) {
+            return avail;
+        }
+    }
+}
+
+/*-------------------------------------------------------------------------
  * Public Connection Lifecycle API
  *-------------------------------------------------------------------------
  */
@@ -966,6 +1265,8 @@ valkey_rdma_conn_t *valkey_rdma_connect(const char *host,
         return NULL;
     }
     memset(conn, 0, sizeof(*conn));
+    conn->transport = VALKEY_TRANSPORT_RDMA;
+    conn->tcp_fd = -1;
     conn->epoll_fd = -1;
     conn->evfd = -1;
     conn->busy_poll = busy_poll ? 1 : 0;
@@ -1107,8 +1408,66 @@ fail:
     return NULL;
 }
 
+valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
+                                           int32_t port,
+                                           const char *src_addr,
+                                           uint32_t rx_buf_size,
+                                           int32_t timeout_ms,
+                                           int32_t busy_poll,
+                                           int32_t transport,
+                                           int32_t tcp_fallback_port,
+                                           char *err_buf,
+                                           uint32_t err_buf_len) {
+    if (transport == VALKEY_TRANSPORT_TCP) {
+        int32_t target_port = (port > 0) ? port : tcp_fallback_port;
+        return tcp_connect_internal(host, target_port, src_addr, rx_buf_size, timeout_ms, err_buf, err_buf_len);
+    }
+    if (transport == VALKEY_TRANSPORT_AUTO) {
+        char rdma_err[256] = {0};
+        if (valkey_rdma_is_available()) {
+            valkey_rdma_conn_t *c = valkey_rdma_connect(
+                host, port, src_addr, rx_buf_size, timeout_ms, busy_poll, rdma_err, sizeof(rdma_err));
+            if (c) {
+                return c;
+            }
+        }
+        int32_t fb_port = (tcp_fallback_port > 0) ? tcp_fallback_port : port;
+        char tcp_err[256] = {0};
+        valkey_rdma_conn_t *tc = tcp_connect_internal(
+            host, fb_port, src_addr, rx_buf_size, timeout_ms, tcp_err, sizeof(tcp_err));
+        if (!tc && err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "AUTO connect failed (RDMA: %s; TCP:%d: %s)",
+                     rdma_err[0] ? rdma_err : "unavailable", fb_port, tcp_err);
+        }
+        return tc;
+    }
+    return valkey_rdma_connect(host, port, src_addr, rx_buf_size, timeout_ms, busy_poll, err_buf, err_buf_len);
+}
+
 void valkey_rdma_close(valkey_rdma_conn_t *conn) {
     if (!conn) {
+        return;
+    }
+
+    if (conn->transport == VALKEY_TRANSPORT_TCP) {
+        conn->state.connected = 0;
+        if (conn->tcp_fd >= 0) {
+            close(conn->tcp_fd);
+            conn->tcp_fd = -1;
+        }
+        free(conn->send_buf);
+        conn->send_buf = NULL;
+        free(conn->recv_buf);
+        conn->recv_buf = NULL;
+        if (conn->evfd >= 0) {
+            close(conn->evfd);
+            conn->evfd = -1;
+        }
+        if (conn->epoll_fd >= 0) {
+            close(conn->epoll_fd);
+            conn->epoll_fd = -1;
+        }
+        free(conn);
         return;
     }
 
@@ -1173,6 +1532,24 @@ int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn) {
     return (conn && conn->state.connected) ? 1 : 0;
 }
 
+int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn) {
+    return conn ? conn->transport : VALKEY_RDMA_FFM_ERR;
+}
+
+int32_t valkey_rdma_conn_get_metrics(valkey_rdma_conn_t *conn, valkey_rdma_metrics_t *out) {
+    if (!conn || !out) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    memset(out, 0, sizeof(*out));
+    out->tx_bytes = conn->m_tx_bytes;
+    out->rx_bytes = conn->m_rx_bytes;
+    out->tx_ops = conn->m_tx_ops;
+    out->rx_wraps = conn->m_rx_wraps;
+    out->cq_errors = conn->m_cq_errors;
+    out->active_transport = conn->transport;
+    return VALKEY_RDMA_FFM_OK;
+}
+
 const char *valkey_rdma_last_error(valkey_rdma_conn_t *conn) {
     if (!conn) {
         return "null connection";
@@ -1191,6 +1568,13 @@ int64_t valkey_rdma_tx_acquire(valkey_rdma_conn_t *conn, void **out_ptr, int32_t
     }
 
     if (LIKELY(conn->state.tx_offset < conn->state.tx_length)) {
+        if (out_ptr) {
+            *out_ptr = conn->send_buf + conn->state.tx_offset;
+        }
+        return (int64_t)(conn->state.tx_length - conn->state.tx_offset);
+    }
+
+    if (UNLIKELY(conn->transport == VALKEY_TRANSPORT_TCP)) {
         if (out_ptr) {
             *out_ptr = conn->send_buf + conn->state.tx_offset;
         }
@@ -1302,10 +1686,15 @@ static inline int32_t tx_post_inline(valkey_rdma_conn_t *conn, uint32_t length) 
     }
 
     conn->state.tx_offset = off + length;
+    conn->m_tx_bytes += length;
+    conn->m_tx_ops++;
     return VALKEY_RDMA_FFM_OK;
 }
 
 int32_t valkey_rdma_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
+    if (UNLIKELY(conn && conn->transport == VALKEY_TRANSPORT_TCP)) {
+        return tcp_tx_commit(conn, length);
+    }
     int32_t rc = tx_post_inline(conn, length);
     if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
         return rc;
@@ -1326,6 +1715,9 @@ int32_t valkey_rdma_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
 int64_t valkey_rdma_rx_poll_spin(valkey_rdma_conn_t *conn, int32_t max_spins) {
     if (UNLIKELY(!conn)) {
         return VALKEY_RDMA_FFM_ERR;
+    }
+    if (UNLIKELY(conn->transport == VALKEY_TRANSPORT_TCP)) {
+        return tcp_rx_poll(conn);
     }
     if (conn->state.recv_offset < conn->state.rx_offset) {
         return (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
@@ -1356,6 +1748,13 @@ int64_t valkey_rdma_rx_poll_spin(valkey_rdma_conn_t *conn, int32_t max_spins) {
  *      downcall. Cuts synchronous Valkey RTT down to 1 FFM transition total.
  */
 int64_t valkey_rdma_tx_commit_and_poll(valkey_rdma_conn_t *conn, uint32_t length, int32_t max_spins) {
+    if (UNLIKELY(conn && conn->transport == VALKEY_TRANSPORT_TCP)) {
+        int32_t rc = tcp_tx_commit(conn, length);
+        if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+            return (int64_t)rc;
+        }
+        return tcp_rx_poll(conn);
+    }
     int32_t rc = tx_post_inline(conn, length);
     if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
         return (int64_t)rc;
@@ -1410,6 +1809,9 @@ int64_t valkey_rdma_rx_poll(valkey_rdma_conn_t *conn) {
     if (UNLIKELY(!conn)) {
         return VALKEY_RDMA_FFM_ERR;
     }
+    if (UNLIKELY(conn->transport == VALKEY_TRANSPORT_TCP)) {
+        return tcp_rx_poll(conn);
+    }
     int rc = poll_cq_drain(conn);
     if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
         return rc;
@@ -1423,6 +1825,9 @@ int64_t valkey_rdma_rx_poll(valkey_rdma_conn_t *conn) {
 int64_t valkey_rdma_rx_wait(valkey_rdma_conn_t *conn, int32_t timeout_ms, int32_t spin_us) {
     if (UNLIKELY(!conn)) {
         return VALKEY_RDMA_FFM_ERR;
+    }
+    if (UNLIKELY(conn->transport == VALKEY_TRANSPORT_TCP)) {
+        return tcp_rx_wait(conn, timeout_ms);
     }
 
     int64_t avail = valkey_rdma_rx_poll(conn);
@@ -1491,6 +1896,12 @@ int32_t valkey_rdma_rx_consume(valkey_rdma_conn_t *conn, uint32_t consumed) {
     conn->state.recv_offset += consumed;
 
     if (UNLIKELY(conn->state.recv_offset == conn->state.recv_length)) {
+        conn->m_rx_wraps++;
+        if (UNLIKELY(conn->transport == VALKEY_TRANSPORT_TCP)) {
+            conn->state.recv_offset = 0;
+            conn->state.rx_offset = 0;
+            return VALKEY_RDMA_FFM_OK;
+        }
         /* Flush any deferred recv WRs before granting the next RX buffer cycle. */
         if (UNLIKELY(flush_recv_repost(conn) != VALKEY_RDMA_FFM_OK)) {
             return VALKEY_RDMA_FFM_ERR;
@@ -1504,6 +1915,9 @@ int32_t valkey_rdma_rx_consume(valkey_rdma_conn_t *conn, uint32_t consumed) {
 int64_t valkey_rdma_process_events(valkey_rdma_conn_t *conn) {
     if (UNLIKELY(!conn)) {
         return VALKEY_RDMA_FFM_ERR;
+    }
+    if (UNLIKELY(conn->transport == VALKEY_TRANSPORT_TCP)) {
+        return tcp_rx_poll(conn);
     }
     int rc = wait_epoll_events(conn, 0);
     if (rc != VALKEY_RDMA_FFM_OK && rc != VALKEY_RDMA_FFM_TIMEOUT) {
@@ -1565,7 +1979,13 @@ int32_t valkey_rdma_epoll_fd(valkey_rdma_conn_t *conn) {
 }
 
 int32_t valkey_rdma_arm_cq(valkey_rdma_conn_t *conn) {
-    if (!conn || !conn->cq) {
+    if (!conn) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (conn->transport == VALKEY_TRANSPORT_TCP) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    if (!conn->cq) {
         return VALKEY_RDMA_FFM_ERR;
     }
     return ibv_req_notify_cq(conn->cq, 0) == 0 ? VALKEY_RDMA_FFM_OK : VALKEY_RDMA_FFM_ERR;

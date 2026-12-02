@@ -86,6 +86,42 @@ extern "C" {
 /* Default local RX Memory Region size (1 MiB, matching Valkey's rdma.c). */
 #define VALKEY_RDMA_DEFAULT_RX_LEN (1024U * 1024U)
 
+/* Transport selection modes for valkey_rdma_connect_ex() / engine_connect_ex(). */
+#define VALKEY_TRANSPORT_RDMA 0 /* Pure Valkey-over-RDMA (IB/RoCE/SoftRoCE) */
+#define VALKEY_TRANSPORT_TCP  1 /* Pure TCP (TCP_NODELAY, non-blocking epoll) */
+#define VALKEY_TRANSPORT_AUTO 2 /* Try RDMA first, fall back cleanly to TCP */
+
+/*
+ * Flat 80-byte transport + command observability metrics struct.
+ * Layout (LP64):
+ *   offset  0: uint64_t tx_bytes
+ *   offset  8: uint64_t rx_bytes
+ *   offset 16: uint64_t tx_ops
+ *   offset 24: uint64_t rx_wraps
+ *   offset 32: uint64_t cq_errors
+ *   offset 40: uint64_t commands_total
+ *   offset 48: uint64_t commands_failed
+ *   offset 56: uint64_t reconnects
+ *   offset 64: uint64_t retries
+ *   offset 72: int32_t  active_transport (VALKEY_TRANSPORT_RDMA or _TCP)
+ *   offset 76: int32_t  reserved
+ */
+typedef struct valkey_rdma_metrics {
+    uint64_t tx_bytes;
+    uint64_t rx_bytes;
+    uint64_t tx_ops;
+    uint64_t rx_wraps;
+    uint64_t cq_errors;
+    uint64_t commands_total;
+    uint64_t commands_failed;
+    uint64_t reconnects;
+    uint64_t retries;
+    int32_t active_transport;
+    int32_t reserved;
+} valkey_rdma_metrics_t;
+
+_Static_assert(sizeof(valkey_rdma_metrics_t) == 80, "valkey_rdma_metrics_t must be 80 bytes");
+
 /*
  * Shared 64-byte cache-line-aligned state header placed at offset 0 of
  * valkey_rdma_conn_t. Java FFM maps this block directly to avoid per-field
@@ -141,8 +177,27 @@ valkey_rdma_conn_t *valkey_rdma_connect(const char *host,
                                         char *err_buf,
                                         uint32_t err_buf_len);
 
+/*
+ * valkey_rdma_connect_ex
+ *      Extended connect supporting VALKEY_TRANSPORT_RDMA, VALKEY_TRANSPORT_TCP,
+ *      and VALKEY_TRANSPORT_AUTO (try RDMA on `port`, fall back to TCP on
+ *      `tcp_fallback_port > 0 ? tcp_fallback_port : port`).
+ */
+valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
+                                           int32_t port,
+                                           const char *src_addr,
+                                           uint32_t rx_buf_size,
+                                           int32_t timeout_ms,
+                                           int32_t busy_poll,
+                                           int32_t transport,
+                                           int32_t tcp_fallback_port,
+                                           char *err_buf,
+                                           uint32_t err_buf_len);
+
 void valkey_rdma_close(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn);
+int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn);
+int32_t valkey_rdma_conn_get_metrics(valkey_rdma_conn_t *conn, valkey_rdma_metrics_t *out);
 const char *valkey_rdma_last_error(valkey_rdma_conn_t *conn);
 
 /*

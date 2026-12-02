@@ -38,6 +38,14 @@ public final class Zettuce {
         return ValkeyRdmaClient.create(host, port, RdmaConnectionOptions.lowLatency()).connect();
     }
 
+    public static ValkeyRdmaConnection connectTcp(String host, int port) {
+        return ValkeyRdmaClient.create(host, port, RdmaConnectionOptions.tcp()).connect();
+    }
+
+    public static ValkeyRdmaConnection connectAuto(String host, int rdmaPort, int tcpFallbackPort) {
+        return ValkeyRdmaClient.create(host, rdmaPort, RdmaConnectionOptions.auto(tcpFallbackPort)).connect();
+    }
+
     public static ValkeyRdmaPool pool(String host, int port, int maxSize) {
         return ValkeyRdmaClient.create(host, port).createPool(maxSize);
     }
@@ -46,12 +54,21 @@ public final class Zettuce {
         return ValkeyRdmaClient.create(host, port, options).createPool(maxSize);
     }
 
+    public static ValkeyRdmaPool boundedPool(String host, int port, int maxTotal, int maxIdle, Duration borrowTimeout,
+            Duration idleTimeout, RdmaConnectionOptions options) {
+        return new ValkeyRdmaPool(ValkeyRdmaClient.create(host, port, options), maxTotal, maxIdle, borrowTimeout, idleTimeout);
+    }
+
     public static ValkeyRdmaClusterClient cluster(String seedHost, int seedPort) {
         return ValkeyRdmaClusterClient.connect(seedHost, seedPort);
     }
 
     public static ValkeyRdmaClusterClient cluster(String seedHost, int seedPort, RdmaConnectionOptions options) {
         return ValkeyRdmaClusterClient.connect(seedHost, seedPort, options);
+    }
+
+    public static ValkeyRdmaClusterClient clusterSeeds(String seedEndpoints, RdmaConnectionOptions options) {
+        return ValkeyRdmaClusterClient.connectSeeds(seedEndpoints, options);
     }
 
     public static ValkeyRdmaPubSub pubsub(String host, int port) {

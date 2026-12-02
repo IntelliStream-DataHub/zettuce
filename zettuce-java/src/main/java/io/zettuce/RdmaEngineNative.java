@@ -120,8 +120,34 @@ public final class RdmaEngineNative {
 
     public static final int PUBSUB_PUNSUBSCRIBE = 6;
 
+    public static final int PUBSUB_SMESSAGE = 7;
+
+    public static final int PUBSUB_SSUBSCRIBE = 8;
+
+    public static final int PUBSUB_SUNSUBSCRIBE = 9;
+
+    public static final long METRICS_SIZE = 80L;
+
     /* Engine lifecycle */
-    private static final MethodHandle MH_ENG_CONNECT;
+    private static final MethodHandle MH_ENG_CONNECT_EX;
+
+    private static final MethodHandle MH_ENG_RECONNECT;
+
+    private static final MethodHandle MH_ENG_TRANSPORT;
+
+    private static final MethodHandle MH_ENG_IN_TX;
+
+    private static final MethodHandle MH_ENG_SET_AUTH;
+
+    private static final MethodHandle MH_ENG_SET_DB;
+
+    private static final MethodHandle MH_ENG_SET_RESP;
+
+    private static final MethodHandle MH_ENG_SET_NAME;
+
+    private static final MethodHandle MH_ENG_SET_RETRY;
+
+    private static final MethodHandle MH_ENG_GET_METRICS;
 
     private static final MethodHandle MH_ENG_CLOSE;
 
@@ -164,7 +190,7 @@ public final class RdmaEngineNative {
     /* Cluster */
     private static final MethodHandle MH_KEY_SLOT;
 
-    private static final MethodHandle MH_CLUSTER_CONNECT;
+    private static final MethodHandle MH_CLUSTER_CONNECT_EX;
 
     private static final MethodHandle MH_CLUSTER_CLOSE;
 
@@ -191,7 +217,15 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_PS_UNSUBSCRIBE;
 
+    private static final MethodHandle MH_PS_PUNSUBSCRIBE;
+
+    private static final MethodHandle MH_PS_SSUBSCRIBE;
+
+    private static final MethodHandle MH_PS_SUNSUBSCRIBE;
+
     private static final MethodHandle MH_PS_PUBLISH;
+
+    private static final MethodHandle MH_PS_SPUBLISH;
 
     private static final MethodHandle MH_PS_POLL;
 
@@ -202,10 +236,30 @@ public final class RdmaEngineNative {
         Linker linker = Linker.nativeLinker();
         Linker.Option critical = Linker.Option.critical(false);
 
-        MH_ENG_CONNECT = bind(linker, lookup, "valkey_rdma_engine_connect",
+        MH_ENG_CONNECT_EX = bind(linker, lookup, "valkey_rdma_engine_connect_ex",
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT));
+        MH_ENG_RECONNECT = bind(linker, lookup, "valkey_rdma_engine_reconnect",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_ENG_TRANSPORT = bind(linker, lookup, "valkey_rdma_engine_transport",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_ENG_IN_TX = bind(linker, lookup, "valkey_rdma_engine_in_transaction",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_ENG_SET_AUTH = bind(linker, lookup, "valkey_rdma_engine_set_auth",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_ENG_SET_DB = bind(linker, lookup, "valkey_rdma_engine_set_db",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_ENG_SET_RESP = bind(linker, lookup, "valkey_rdma_engine_set_resp_version",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_ENG_SET_NAME = bind(linker, lookup, "valkey_rdma_engine_set_client_name",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_ENG_SET_RETRY = bind(linker, lookup, "valkey_rdma_engine_set_retry_policy",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT));
+        MH_ENG_GET_METRICS = bind(linker, lookup, "valkey_rdma_engine_get_metrics",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         MH_ENG_CLOSE = bind(linker, lookup, "valkey_rdma_engine_close", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_ENG_IS_CONNECTED = bind(linker, lookup, "valkey_rdma_engine_is_connected",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
@@ -249,10 +303,11 @@ public final class RdmaEngineNative {
 
         MH_KEY_SLOT = bind(linker, lookup, "valkey_rdma_key_slot",
                 FunctionDescriptor.of(ValueLayout.JAVA_SHORT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT), critical);
-        MH_CLUSTER_CONNECT = bind(linker, lookup, "valkey_rdma_cluster_connect",
+        MH_CLUSTER_CONNECT_EX = bind(linker, lookup, "valkey_rdma_cluster_connect_ex",
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT));
         MH_CLUSTER_CLOSE = bind(linker, lookup, "valkey_rdma_cluster_close", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_CLUSTER_REFRESH = bind(linker, lookup, "valkey_rdma_cluster_refresh_slots",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
@@ -279,7 +334,16 @@ public final class RdmaEngineNative {
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_PS_UNSUBSCRIBE = bind(linker, lookup, "valkey_rdma_pubsub_unsubscribe",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_PS_PUNSUBSCRIBE = bind(linker, lookup, "valkey_rdma_pubsub_punsubscribe",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_PS_SSUBSCRIBE = bind(linker, lookup, "valkey_rdma_pubsub_ssubscribe",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_PS_SUNSUBSCRIBE = bind(linker, lookup, "valkey_rdma_pubsub_sunsubscribe",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_PS_PUBLISH = bind(linker, lookup, "valkey_rdma_pubsub_publish",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_PS_SPUBLISH = bind(linker, lookup, "valkey_rdma_pubsub_spublish",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_PS_POLL = bind(linker, lookup, "valkey_rdma_pubsub_poll",
@@ -305,17 +369,91 @@ public final class RdmaEngineNative {
             MemorySegment src = opts.getSourceAddress() != null ? arena.allocateFrom(opts.getSourceAddress())
                     : MemorySegment.NULL;
             MemorySegment err = arena.allocate(256);
-            MemorySegment eng = (MemorySegment) MH_ENG_CONNECT.invokeExact(h, port, src, opts.getRxBufferSize(),
+            MemorySegment eng = (MemorySegment) MH_ENG_CONNECT_EX.invokeExact(h, port, src, opts.getRxBufferSize(),
                     Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
-                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), err, 256);
+                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), opts.getTransport().code(), opts.getTcpFallbackPort(),
+                    err, 256);
             if (eng.equals(MemorySegment.NULL)) {
-                throw new RdmaException("RDMA engine connect failed (" + host + ":" + port + "): " + err.getString(0));
+                throw new RdmaException("Zettuce engine connect failed (" + host + ":" + port + "): " + err.getString(0));
+            }
+            try {
+                int ignored = (int) MH_ENG_SET_RETRY.invokeExact(eng, opts.getRetryPolicy().code(), opts.getMaxRetries(),
+                        Math.toIntExact(opts.getRetryBackoff().toMillis()));
+                if (opts.getRespVersion() == 3) {
+                    ignored = (int) MH_ENG_SET_RESP.invokeExact(eng, 3);
+                }
+                if (opts.getPassword() != null && !opts.getPassword().isEmpty()) {
+                    MemorySegment u = opts.getUsername() != null ? arena.allocateFrom(opts.getUsername()) : MemorySegment.NULL;
+                    MemorySegment p = arena.allocateFrom(opts.getPassword());
+                    ignored = (int) MH_ENG_SET_AUTH.invokeExact(eng, u, p);
+                }
+                if (opts.getDatabase() > 0) {
+                    ignored = (int) MH_ENG_SET_DB.invokeExact(eng, opts.getDatabase());
+                }
+                if (opts.getClientName() != null && !opts.getClientName().isEmpty()) {
+                    MemorySegment cn = arena.allocateFrom(opts.getClientName());
+                    ignored = (int) MH_ENG_SET_NAME.invokeExact(eng, cn);
+                }
+                if (ignored < 0) {
+                    throw new RdmaException("Failed to configure session options");
+                }
+            } catch (Throwable cfgErr) {
+                engineClose(eng);
+                throw cfgErr;
             }
             return eng;
         } catch (RdmaException e) {
             throw e;
         } catch (Throwable t) {
-            throw new RdmaException("RDMA engine connect error", t);
+            throw new RdmaException("Zettuce engine connect error", t);
+        }
+    }
+
+    public static void engineReconnect(MemorySegment eng) {
+        try {
+            int rc = (int) MH_ENG_RECONNECT.invokeExact(eng);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("Zettuce reconnect failed: " + engineLastError(eng));
+            }
+        } catch (RdmaException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("Zettuce reconnect error", t);
+        }
+    }
+
+    public static int engineTransport(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return -1;
+        }
+        try {
+            return (int) MH_ENG_TRANSPORT.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("engineTransport error", t);
+        }
+    }
+
+    public static boolean engineInTransaction(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return false;
+        }
+        try {
+            return ((int) MH_ENG_IN_TX.invokeExact(eng)) != 0;
+        } catch (Throwable t) {
+            throw new RdmaException("engineInTransaction error", t);
+        }
+    }
+
+    public static void engineGetMetrics(MemorySegment eng, MemorySegment outMetrics) {
+        try {
+            int rc = (int) MH_ENG_GET_METRICS.invokeExact(eng, outMetrics);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("engineGetMetrics failed");
+            }
+        } catch (RdmaException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("engineGetMetrics error", t);
         }
     }
 
@@ -483,20 +621,27 @@ public final class RdmaEngineNative {
     }
 
     public static MemorySegment clusterConnect(String host, int port, RdmaConnectionOptions opts) {
+        return clusterConnectSeeds(host + ":" + port, opts);
+    }
+
+    public static MemorySegment clusterConnectSeeds(String seedEndpoints, RdmaConnectionOptions opts) {
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment h = arena.allocateFrom(host);
+            MemorySegment seeds = arena.allocateFrom(seedEndpoints);
+            MemorySegment user = opts.getUsername() != null ? arena.allocateFrom(opts.getUsername()) : MemorySegment.NULL;
+            MemorySegment pass = opts.getPassword() != null ? arena.allocateFrom(opts.getPassword()) : MemorySegment.NULL;
             MemorySegment err = arena.allocate(256);
-            MemorySegment cl = (MemorySegment) MH_CLUSTER_CONNECT.invokeExact(h, port, opts.getRxBufferSize(),
+            MemorySegment cl = (MemorySegment) MH_CLUSTER_CONNECT_EX.invokeExact(seeds, opts.getRxBufferSize(),
                     Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
-                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), err, 256);
+                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), opts.getTransport().code(), opts.getRdmaPortOffset(),
+                    user, pass, err, 256);
             if (cl.equals(MemorySegment.NULL)) {
-                throw new RdmaException("RDMA cluster connect failed: " + err.getString(0));
+                throw new RdmaException("Zettuce cluster connect failed: " + err.getString(0));
             }
             return cl;
         } catch (RdmaException e) {
             throw e;
         } catch (Throwable t) {
-            throw new RdmaException("RDMA cluster connect error", t);
+            throw new RdmaException("Zettuce cluster connect error", t);
         }
     }
 
@@ -602,12 +747,45 @@ public final class RdmaEngineNative {
         }
     }
 
+    public static int pubsubPunsubscribe(MemorySegment eng, MemorySegment pat, int patLen) {
+        try {
+            return (int) MH_PS_PUNSUBSCRIBE.invokeExact(eng, pat, patLen);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubPunsubscribe error", t);
+        }
+    }
+
+    public static int pubsubSsubscribe(MemorySegment eng, MemorySegment ch, int chLen) {
+        try {
+            return (int) MH_PS_SSUBSCRIBE.invokeExact(eng, ch, chLen);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubSsubscribe error", t);
+        }
+    }
+
+    public static int pubsubSunsubscribe(MemorySegment eng, MemorySegment ch, int chLen) {
+        try {
+            return (int) MH_PS_SUNSUBSCRIBE.invokeExact(eng, ch, chLen);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubSunsubscribe error", t);
+        }
+    }
+
     public static int pubsubPublish(MemorySegment eng, MemorySegment ch, int chLen, MemorySegment payload, int payLen,
             MemorySegment outReceivers) {
         try {
             return (int) MH_PS_PUBLISH.invokeExact(eng, ch, chLen, payload, payLen, outReceivers);
         } catch (Throwable t) {
             throw new RdmaException("pubsubPublish error", t);
+        }
+    }
+
+    public static int pubsubSpublish(MemorySegment eng, MemorySegment ch, int chLen, MemorySegment payload, int payLen,
+            MemorySegment outReceivers) {
+        try {
+            return (int) MH_PS_SPUBLISH.invokeExact(eng, ch, chLen, payload, payLen, outReceivers);
+        } catch (Throwable t) {
+            throw new RdmaException("pubsubSpublish error", t);
         }
     }
 

@@ -29,6 +29,9 @@ typedef enum valkey_rdma_pubsub_kind {
     VK_PUBSUB_UNSUBSCRIBE = 4,
     VK_PUBSUB_PSUBSCRIBE = 5,
     VK_PUBSUB_PUNSUBSCRIBE = 6,
+    VK_PUBSUB_SMESSAGE = 7,
+    VK_PUBSUB_SSUBSCRIBE = 8,
+    VK_PUBSUB_SUNSUBSCRIBE = 9,
 } valkey_rdma_pubsub_kind_t;
 
 /*
@@ -67,12 +70,31 @@ int32_t valkey_rdma_pubsub_unsubscribe(valkey_rdma_engine_t *eng,
                                        const void *channel,
                                        uint32_t channel_len);
 
+int32_t valkey_rdma_pubsub_punsubscribe(valkey_rdma_engine_t *eng,
+                                        const void *pattern,
+                                        uint32_t pattern_len);
+
+int32_t valkey_rdma_pubsub_ssubscribe(valkey_rdma_engine_t *eng,
+                                      const void *channel,
+                                      uint32_t channel_len);
+
+int32_t valkey_rdma_pubsub_sunsubscribe(valkey_rdma_engine_t *eng,
+                                        const void *channel,
+                                        uint32_t channel_len);
+
 int32_t valkey_rdma_pubsub_publish(valkey_rdma_engine_t *eng,
                                    const void *channel,
                                    uint32_t channel_len,
                                    const void *payload,
                                    uint32_t payload_len,
                                    int64_t *out_receivers);
+
+int32_t valkey_rdma_pubsub_spublish(valkey_rdma_engine_t *eng,
+                                    const void *channel,
+                                    uint32_t channel_len,
+                                    const void *payload,
+                                    uint32_t payload_len,
+                                    int64_t *out_receivers);
 
 /*
  * valkey_rdma_pubsub_poll
@@ -99,6 +121,25 @@ int32_t valkey_rdma_sentinel_get_master(const char *sentinel_host,
                                         int32_t *out_port,
                                         char *err_buf,
                                         uint32_t err_buf_len);
+
+/*
+ * valkey_rdma_sentinel_get_master_ex
+ *      Extended Sentinel discovery supporting RDMA, TCP, or AUTO (try RDMA
+ *      then TCP, enabling standard TCP Valkey Sentinel -> RDMA data plane)
+ *      plus optional ACL authentication.
+ */
+int32_t valkey_rdma_sentinel_get_master_ex(const char *sentinel_host,
+                                           int32_t sentinel_port,
+                                           const char *master_name,
+                                           int32_t timeout_ms,
+                                           int32_t transport,
+                                           const char *username,
+                                           const char *password,
+                                           char *out_host,
+                                           uint32_t out_host_len,
+                                           int32_t *out_port,
+                                           char *err_buf,
+                                           uint32_t err_buf_len);
 
 #ifdef __cplusplus
 }

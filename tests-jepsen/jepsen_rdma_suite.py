@@ -48,27 +48,31 @@ def detect_rdma_ip() -> Optional[str]:
     if not ib_class.is_dir():
         return None
     for dev in sorted(ib_class.iterdir()):
-        state_file = dev / "ports" / "1" / "state"
-        if not state_file.is_file() or not state_file.read_text().strip().startswith("4:"):
+        ports_dir = dev / "ports"
+        if not ports_dir.is_dir():
             continue
-        ndevs = dev / "ports" / "1" / "gid_attrs" / "ndevs"
-        if not ndevs.is_dir():
-            continue
-        for gid in sorted(ndevs.iterdir()):
-            iface = gid.read_text().strip()
-            if not iface:
+        for port_dir in sorted(ports_dir.iterdir()):
+            state_file = port_dir / "state"
+            if not state_file.is_file() or not state_file.read_text().strip().startswith("4:"):
                 continue
-            try:
-                out = subprocess.check_output(
-                    ["ip", "-4", "-o", "addr", "show", "dev", iface],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                )
-            except (subprocess.CalledProcessError, FileNotFoundError):
+            ndevs = port_dir / "gid_attrs" / "ndevs"
+            if not ndevs.is_dir():
                 continue
-            for tok in out.split():
-                if "/" in tok and tok.split("/")[0].count(".") == 3:
-                    return tok.split("/")[0]
+            for gid in sorted(ndevs.iterdir()):
+                iface = gid.read_text().strip()
+                if not iface:
+                    continue
+                try:
+                    out = subprocess.check_output(
+                        ["ip", "-4", "-o", "addr", "show", "dev", iface],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except (subprocess.CalledProcessError, FileNotFoundError):
+                    continue
+                for tok in out.split():
+                    if "/" in tok and tok.split("/")[0].count(".") == 3:
+                        return tok.split("/")[0]
     return None
 
 
@@ -154,9 +158,10 @@ def scenario_linearizable_register_under_chaos(host: str, port: int) -> None:
                             with hist_lock:
                                 history.append(HistoryOp(wid, t0, t1, "write", arg=val, result="OK" if ok else None, status="ok"))
                         except zt.RdmaError:
-                            # Indeterminate: write may have executed before QP dropped!
+                            # Indeterminate: write may have executed before server severed the QP!
+                            t1 = time.monotonic_ns()
                             with hist_lock:
-                                history.append(HistoryOp(wid, t0, sys.maxsize, "write", arg=val, result=None, status="info"))
+                                history.append(HistoryOp(wid, t0, t1, "write", arg=val, result=None, status="info"))
                             try:
                                 conn.reconnect()
                             except Exception:

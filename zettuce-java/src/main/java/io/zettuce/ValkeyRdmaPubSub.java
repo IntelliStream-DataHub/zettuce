@@ -23,7 +23,8 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
     public record PubSubMessage(int kind, String pattern, String channel, String payload, long subscriptionCount) {
 
         public boolean isMessage() {
-            return kind == RdmaEngineNative.PUBSUB_MESSAGE || kind == RdmaEngineNative.PUBSUB_PMESSAGE;
+            return kind == RdmaEngineNative.PUBSUB_MESSAGE || kind == RdmaEngineNative.PUBSUB_PMESSAGE
+                    || kind == RdmaEngineNative.PUBSUB_SMESSAGE;
         }
 
     }
@@ -35,6 +36,12 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
     private final MemorySegment msgStruct;
 
     private final MemorySegment outLong;
+
+    private final java.util.Set<String> channels = new java.util.LinkedHashSet<>();
+
+    private final java.util.Set<String> patterns = new java.util.LinkedHashSet<>();
+
+    private final java.util.Set<String> shardChannels = new java.util.LinkedHashSet<>();
 
     private ValkeyRdmaPubSub(ValkeyRdmaConnection connection) {
         this.connection = connection;
@@ -60,6 +67,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
             if (rc != RdmaNative.OK) {
                 throw new RdmaException("SUBSCRIBE failed: " + RdmaEngineNative.engineLastError(connection.nativeHandle()));
             }
+            channels.add(channel);
         }
     }
 
@@ -72,6 +80,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
             if (rc != RdmaNative.OK) {
                 throw new RdmaException("PSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(connection.nativeHandle()));
             }
+            patterns.add(pattern);
         }
     }
 
@@ -84,6 +93,77 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
             if (rc != RdmaNative.OK) {
                 throw new RdmaException("UNSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(connection.nativeHandle()));
             }
+            channels.remove(channel);
+        }
+    }
+
+    public void punsubscribe(String pattern) {
+        byte[] bytes = pattern.getBytes(StandardCharsets.UTF_8);
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment seg = a.allocate(bytes.length);
+            MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            int rc = RdmaEngineNative.pubsubPunsubscribe(connection.nativeHandle(), seg, bytes.length);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("PUNSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(connection.nativeHandle()));
+            }
+            patterns.remove(pattern);
+        }
+    }
+
+    public void ssubscribe(String shardChannel) {
+        byte[] bytes = shardChannel.getBytes(StandardCharsets.UTF_8);
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment seg = a.allocate(bytes.length);
+            MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            int rc = RdmaEngineNative.pubsubSsubscribe(connection.nativeHandle(), seg, bytes.length);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("SSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(connection.nativeHandle()));
+            }
+            shardChannels.add(shardChannel);
+        }
+    }
+
+    public void sunsubscribe(String shardChannel) {
+        byte[] bytes = shardChannel.getBytes(StandardCharsets.UTF_8);
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment seg = a.allocate(bytes.length);
+            MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            int rc = RdmaEngineNative.pubsubSunsubscribe(connection.nativeHandle(), seg, bytes.length);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("SUNSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(connection.nativeHandle()));
+            }
+            shardChannels.remove(shardChannel);
+        }
+    }
+
+    public long spublish(String shardChannel, String payload) {
+        byte[] chBytes = shardChannel.getBytes(StandardCharsets.UTF_8);
+        byte[] pBytes = payload.getBytes(StandardCharsets.UTF_8);
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment chSeg = a.allocate(Math.max(1, chBytes.length));
+            MemorySegment pSeg = a.allocate(Math.max(1, pBytes.length));
+            if (chBytes.length > 0) MemorySegment.copy(chBytes, 0, chSeg, ValueLayout.JAVA_BYTE, 0, chBytes.length);
+            if (pBytes.length > 0) MemorySegment.copy(pBytes, 0, pSeg, ValueLayout.JAVA_BYTE, 0, pBytes.length);
+            int rc = RdmaEngineNative.pubsubSpublish(connection.nativeHandle(), chSeg, chBytes.length, pSeg, pBytes.length,
+                    outLong);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("SPUBLISH failed: " + RdmaEngineNative.engineLastError(connection.nativeHandle()));
+            }
+            return outLong.get(ValueLayout.JAVA_LONG, 0);
+        }
+    }
+
+    /** Reconnect the underlying transport and re-subscribe all tracked channels, patterns, and shard channels. */
+    public void reconnectAndResubscribe() {
+        connection.reconnect();
+        for (String ch : java.util.List.copyOf(channels)) {
+            subscribe(ch);
+        }
+        for (String pat : java.util.List.copyOf(patterns)) {
+            psubscribe(pat);
+        }
+        for (String sch : java.util.List.copyOf(shardChannels)) {
+            ssubscribe(sch);
         }
     }
 

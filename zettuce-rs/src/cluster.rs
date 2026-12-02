@@ -22,6 +22,7 @@ pub struct ClusterClient {
 }
 
 unsafe impl Send for ClusterClient {}
+unsafe impl Sync for ClusterClient {}
 
 impl Drop for ClusterClient {
     fn drop(&mut self) {
@@ -42,18 +43,33 @@ impl ClusterClient {
         seed_port: u16,
         options: RdmaOptions,
     ) -> Result<Self> {
-        let c_host =
-            CString::new(seed_host).map_err(|_| Error::InvalidArg("host contains NUL".into()))?;
+        Self::connect_seeds(&format!("{seed_host}:{seed_port}"), options)
+    }
+
+    pub fn connect_seeds(seed_endpoints: &str, options: RdmaOptions) -> Result<Self> {
+        let c_seeds = CString::new(seed_endpoints)
+            .map_err(|_| Error::InvalidArg("seeds contain NUL".into()))?;
+        let c_user = options
+            .username
+            .as_ref()
+            .and_then(|u| CString::new(u.as_str()).ok());
+        let c_pass = options
+            .password
+            .as_ref()
+            .and_then(|p| CString::new(p.as_str()).ok());
         let mut err_buf = [0u8; 256];
         let handle = unsafe {
-            ffi::valkey_rdma_cluster_connect(
-                c_host.as_ptr(),
-                seed_port as i32,
+            ffi::valkey_rdma_cluster_connect_ex(
+                c_seeds.as_ptr(),
                 options.rx_buffer_size,
                 options.connect_timeout_ms,
                 options.io_timeout_ms,
                 if options.busy_poll { 1 } else { 0 },
                 options.spin_micros,
+                options.transport.as_c_int(),
+                options.rdma_port_offset,
+                c_user.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
+                c_pass.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
                 err_buf.as_mut_ptr() as *mut c_char,
                 err_buf.len() as u32,
             )
@@ -63,7 +79,7 @@ impl ClusterClient {
                 .to_string_lossy()
                 .into_owned();
             return Err(Error::Rdma(format!(
-                "cluster connect({seed_host}:{seed_port}) failed: {msg}"
+                "cluster connect({seed_endpoints}) failed: {msg}"
             )));
         }
         Ok(Self { handle })

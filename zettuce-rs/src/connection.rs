@@ -8,8 +8,23 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::error::{Error, Result};
 use crate::ffi;
-use crate::options::RdmaOptions;
+use crate::options::{RdmaOptions, RetryPolicy, Transport};
 use crate::value::{decode_reply, Value};
+
+/// Observability metrics snapshot for a [`Connection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metrics {
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_ops: u64,
+    pub rx_wraps: u64,
+    pub cq_errors: u64,
+    pub commands_total: u64,
+    pub commands_failed: u64,
+    pub reconnects: u64,
+    pub retries: u64,
+    pub active_transport: Transport,
+}
 
 /// Scan result returned by [`Connection::scan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,14 +125,64 @@ impl Connection {
         self.options.auto_reconnect = enabled;
     }
 
-    /// Close the current RDMA Queue Pair and establish a fresh connection to the same endpoint.
+    /// Reconnect with exponential backoff + jitter and replay HELLO/AUTH/SELECT/CLIENT SETNAME.
     pub fn reconnect(&mut self) -> Result<()> {
-        if !self.eng.is_null() {
-            unsafe { ffi::valkey_rdma_engine_close(self.eng) };
-            self.eng = ptr::null_mut();
+        if self.eng.is_null() {
+            self.eng = open_engine(&self.host, self.port, &self.options)?;
+            return Ok(());
         }
-        self.eng = open_engine(&self.host, self.port, &self.options)?;
+        let rc = unsafe { ffi::valkey_rdma_engine_reconnect(self.eng) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("reconnect failed: {}", self.last_error())));
+        }
         Ok(())
+    }
+
+    pub fn active_transport(&self) -> Transport {
+        if self.eng.is_null() {
+            return self.options.transport;
+        }
+        Transport::from_c_int(unsafe { ffi::valkey_rdma_engine_transport(self.eng) })
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_in_transaction(self.eng) != 0 }
+    }
+
+    pub fn metrics(&self) -> Result<Metrics> {
+        if self.eng.is_null() {
+            return Err(Error::Rdma("connection is closed".into()));
+        }
+        let mut raw = ffi::ValkeyRdmaMetrics::default();
+        let rc = unsafe { ffi::valkey_rdma_engine_get_metrics(self.eng, &mut raw) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma("failed to fetch metrics".into()));
+        }
+        Ok(Metrics {
+            tx_bytes: raw.tx_bytes,
+            rx_bytes: raw.rx_bytes,
+            tx_ops: raw.tx_ops,
+            rx_wraps: raw.rx_wraps,
+            cq_errors: raw.cq_errors,
+            commands_total: raw.commands_total,
+            commands_failed: raw.commands_failed,
+            reconnects: raw.reconnects,
+            retries: raw.retries,
+            active_transport: Transport::from_c_int(raw.active_transport),
+        })
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn can_retry_mid_flight(&self, idempotent: bool) -> bool {
+        if !self.options.auto_reconnect || self.in_transaction() {
+            return false;
+        }
+        match self.options.retry_policy {
+            RetryPolicy::None => false,
+            RetryPolicy::SafeOnly => idempotent,
+            RetryPolicy::Always => true,
+        }
     }
 
     #[inline]
@@ -184,7 +249,7 @@ impl Connection {
                 &mut out_len,
             )
         };
-        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+        if rc < 0 && self.can_retry_mid_flight(true) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_get(
@@ -271,7 +336,7 @@ impl Connection {
                 flags,
             )
         };
-        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+        if rc < 0 && self.can_retry_mid_flight(false) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_set(
@@ -296,7 +361,7 @@ impl Connection {
         let kb = key.as_bytes();
         let mut rc =
             unsafe { ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb.len() as u32) };
-        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+        if rc < 0 && self.can_retry_mid_flight(false) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb.len() as u32)
@@ -852,16 +917,23 @@ impl<'a> Batch<'a> {
 struct PoolInner {
     client: Client,
     max_size: usize,
+    borrow_timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
     state: Mutex<PoolState>,
     available: Condvar,
 }
 
+struct PooledEntry {
+    conn: Connection,
+    last_used: std::time::Instant,
+}
+
 struct PoolState {
-    idle: Vec<Connection>,
+    idle: Vec<PooledEntry>,
     created: usize,
 }
 
-/// Thread-safe, clonable Valkey-over-RDMA connection pool (`Send + Sync`).
+/// Thread-safe, clonable Valkey-over-RDMA/TCP bounded connection pool (`Send + Sync`).
 #[derive(Clone)]
 pub struct Pool {
     inner: Arc<PoolInner>,
@@ -869,6 +941,20 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(client: Client, max_size: usize) -> Result<Self> {
+        Self::with_timeouts(
+            client,
+            max_size,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    pub fn with_timeouts(
+        client: Client,
+        max_size: usize,
+        borrow_timeout: std::time::Duration,
+        idle_timeout: std::time::Duration,
+    ) -> Result<Self> {
         if max_size == 0 {
             return Err(Error::InvalidArg("pool max_size must be > 0".into()));
         }
@@ -876,6 +962,8 @@ impl Pool {
             inner: Arc::new(PoolInner {
                 client,
                 max_size,
+                borrow_timeout,
+                idle_timeout,
                 state: Mutex::new(PoolState {
                     idle: Vec::with_capacity(max_size),
                     created: 0,
@@ -885,11 +973,20 @@ impl Pool {
         })
     }
 
-    /// Borrow a connection from the pool (automatically returned on `Drop`).
+    /// Borrow a connection from the pool with bounded timeout & idle eviction.
     pub fn get(&self) -> Result<PooledConnection> {
+        let deadline = std::time::Instant::now() + self.inner.borrow_timeout;
         let mut guard = self.inner.state.lock().unwrap();
         loop {
-            if let Some(mut conn) = guard.idle.pop() {
+            if let Some(entry) = guard.idle.pop() {
+                let expired = !self.inner.idle_timeout.is_zero()
+                    && entry.last_used.elapsed() > self.inner.idle_timeout;
+                if expired || entry.conn.in_transaction() {
+                    guard.created = guard.created.saturating_sub(1);
+                    drop(entry);
+                    continue;
+                }
+                let mut conn = entry.conn;
                 drop(guard);
                 if !conn.is_connected() && conn.is_auto_reconnect() {
                     conn.reconnect()?;
@@ -917,7 +1014,21 @@ impl Pool {
                     }
                 }
             }
-            guard = self.inner.available.wait(guard).unwrap();
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::Rdma(format!(
+                    "pool exhausted (max_size={}): borrow timeout",
+                    self.inner.max_size
+                )));
+            }
+            let (g, res) = self.inner.available.wait_timeout(guard, deadline - now).unwrap();
+            guard = g;
+            if res.timed_out() && guard.idle.is_empty() && guard.created >= self.inner.max_size {
+                return Err(Error::Rdma(format!(
+                    "pool exhausted (max_size={}): borrow timeout",
+                    self.inner.max_size
+                )));
+            }
         }
     }
 
@@ -955,8 +1066,11 @@ impl Drop for PooledConnection {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             let mut guard = self.pool.state.lock().unwrap();
-            if conn.is_connected() {
-                guard.idle.push(conn);
+            if conn.is_connected() && !conn.in_transaction() {
+                guard.idle.push(PooledEntry {
+                    conn,
+                    last_used: std::time::Instant::now(),
+                });
             } else {
                 guard.created = guard.created.saturating_sub(1);
             }
@@ -984,7 +1098,7 @@ pub(crate) fn open_engine(
     };
     let mut err_buf = [0u8; 256];
     let eng = unsafe {
-        ffi::valkey_rdma_engine_connect(
+        ffi::valkey_rdma_engine_connect_ex(
             c_host.as_ptr(),
             port as i32,
             c_src.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
@@ -993,6 +1107,8 @@ pub(crate) fn open_engine(
             options.io_timeout_ms,
             if options.busy_poll { 1 } else { 0 },
             options.spin_micros,
+            options.transport.as_c_int(),
+            options.tcp_fallback_port as i32,
             err_buf.as_mut_ptr() as *mut std::ffi::c_char,
             err_buf.len() as u32,
         )
@@ -1001,7 +1117,77 @@ pub(crate) fn open_engine(
         let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const std::ffi::c_char) }
             .to_string_lossy()
             .into_owned();
-        return Err(Error::Rdma(format!("RDMA connect({host}:{port}) failed: {msg}")));
+        return Err(Error::Rdma(format!("Zettuce connect({host}:{port}) failed: {msg}")));
     }
+
+    unsafe {
+        ffi::valkey_rdma_engine_set_retry_policy(
+            eng,
+            options.retry_policy.as_c_int(),
+            options.max_retries,
+            options.base_backoff_ms,
+        );
+        if options.resp_version == 3 {
+            ffi::valkey_rdma_engine_set_resp_version(eng, 3);
+        }
+        if let Some(ref pass) = options.password {
+            let c_pass = CString::new(pass.as_str()).unwrap();
+            let c_user = options.username.as_ref().and_then(|u| CString::new(u.as_str()).ok());
+            ffi::valkey_rdma_engine_set_auth(
+                eng,
+                c_user.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
+                c_pass.as_ptr(),
+            );
+        }
+        if options.database > 0 {
+            ffi::valkey_rdma_engine_set_db(eng, options.database);
+        }
+        if let Some(ref cn) = options.client_name {
+            if let Ok(c_cn) = CString::new(cn.as_str()) {
+                ffi::valkey_rdma_engine_set_client_name(eng, c_cn.as_ptr());
+            }
+        }
+    }
+
+    // Apply initial session handshake commands if configured.
+    let need_handshake = options.resp_version == 3
+        || options.password.is_some()
+        || options.database > 0
+        || options.client_name.is_some();
+    if need_handshake {
+        let mut tmp_conn = Connection {
+            host: host.to_owned(),
+            port,
+            options: options.clone(),
+            eng,
+        };
+        let init_res: Result<()> = (|| {
+            if let Some(ref pass) = options.password {
+                if let Some(ref user) = options.username {
+                    tmp_conn.execute(&["AUTH", user.as_str(), pass.as_str()])?;
+                } else {
+                    tmp_conn.execute(&["AUTH", pass.as_str()])?;
+                }
+            }
+            if options.resp_version == 3 {
+                tmp_conn.execute(&["HELLO", "3"])?;
+            }
+            if options.database > 0 {
+                let db_s = options.database.to_string();
+                tmp_conn.execute(&["SELECT", db_s.as_str()])?;
+            }
+            if let Some(ref cn) = options.client_name {
+                tmp_conn.execute(&["CLIENT", "SETNAME", cn.as_str()])?;
+            }
+            Ok(())
+        })();
+        let raw = tmp_conn.eng;
+        std::mem::forget(tmp_conn);
+        if let Err(e) = init_res {
+            unsafe { ffi::valkey_rdma_engine_close(raw) };
+            return Err(e);
+        }
+    }
+
     Ok(eng)
 }

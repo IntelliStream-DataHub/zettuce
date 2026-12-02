@@ -16,6 +16,9 @@ pub enum PubSubKind {
     Unsubscribe,
     PSubscribe,
     PUnsubscribe,
+    SMessage,
+    SSubscribe,
+    SUnsubscribe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +97,36 @@ impl PubSub {
         Ok(())
     }
 
+    pub fn ssubscribe(&mut self, shard_channel: &str) -> Result<()> {
+        let cb = shard_channel.as_bytes();
+        let rc = unsafe {
+            ffi::valkey_rdma_pubsub_ssubscribe(
+                self.conn.raw_engine(),
+                cb.as_ptr() as *const c_void,
+                cb.len() as u32,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("SSUBSCRIBE({shard_channel}) failed")));
+        }
+        Ok(())
+    }
+
+    pub fn sunsubscribe(&mut self, shard_channel: &str) -> Result<()> {
+        let cb = shard_channel.as_bytes();
+        let rc = unsafe {
+            ffi::valkey_rdma_pubsub_sunsubscribe(
+                self.conn.raw_engine(),
+                cb.as_ptr() as *const c_void,
+                cb.len() as u32,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("SUNSUBSCRIBE({shard_channel}) failed")));
+        }
+        Ok(())
+    }
+
     pub fn publish(&mut self, channel: &str, payload: &[u8]) -> Result<i64> {
         let cb = channel.as_bytes();
         let mut receivers: i64 = 0;
@@ -109,6 +142,25 @@ impl PubSub {
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
             return Err(Error::Rdma(format!("PUBLISH({channel}) failed")));
+        }
+        Ok(receivers)
+    }
+
+    pub fn spublish(&mut self, shard_channel: &str, payload: &[u8]) -> Result<i64> {
+        let cb = shard_channel.as_bytes();
+        let mut receivers: i64 = 0;
+        let rc = unsafe {
+            ffi::valkey_rdma_pubsub_spublish(
+                self.conn.raw_engine(),
+                cb.as_ptr() as *const c_void,
+                cb.len() as u32,
+                payload.as_ptr() as *const c_void,
+                payload.len() as u32,
+                &mut receivers,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("SPUBLISH({shard_channel}) failed")));
         }
         Ok(receivers)
     }
@@ -133,6 +185,9 @@ impl PubSub {
             ffi::VK_PUBSUB_UNSUBSCRIBE => PubSubKind::Unsubscribe,
             ffi::VK_PUBSUB_PSUBSCRIBE => PubSubKind::PSubscribe,
             ffi::VK_PUBSUB_PUNSUBSCRIBE => PubSubKind::PUnsubscribe,
+            ffi::VK_PUBSUB_SMESSAGE => PubSubKind::SMessage,
+            ffi::VK_PUBSUB_SSUBSCRIBE => PubSubKind::SSubscribe,
+            ffi::VK_PUBSUB_SUNSUBSCRIBE => PubSubKind::SUnsubscribe,
             _ => PubSubKind::None,
         };
 

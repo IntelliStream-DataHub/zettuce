@@ -20,9 +20,9 @@ pub mod pubsub;
 pub mod value;
 
 pub use cluster::{key_slot, ClusterClient};
-pub use connection::{Batch, Client, Connection, Pool, PooledConnection, ScanResult};
+pub use connection::{Batch, Client, Connection, Metrics, Pool, PooledConnection, ScanResult};
 pub use error::{Error, Result};
-pub use options::RdmaOptions;
+pub use options::{RdmaOptions, RetryPolicy, Transport};
 pub use pubsub::{HostPort, PubSub, PubSubKind, PubSubMessage, Sentinel};
 pub use value::Value;
 

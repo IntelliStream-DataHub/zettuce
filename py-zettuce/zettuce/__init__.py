@@ -4,6 +4,12 @@ Valkey-over-RDMA high-performance Python client backed by CPython METH_FASTCALL 
 
 from . import _zettuce_ext as _ext
 from .client import (
+    RETRY_ALWAYS,
+    RETRY_NONE,
+    RETRY_SAFE_ONLY,
+    TRANSPORT_AUTO,
+    TRANSPORT_RDMA,
+    TRANSPORT_TCP,
     PubSubMessage,
     RdmaOptions,
     ScanResult,

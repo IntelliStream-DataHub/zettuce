@@ -6,14 +6,22 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from queue import LifoQueue
+from queue import Empty, LifoQueue
 from threading import Lock
+import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from . import _zettuce_ext as _ext
 
 RdmaError = _ext.RdmaError
 ValkeyCommandError = _ext.ValkeyCommandError
+
+TRANSPORT_RDMA = _ext.TRANSPORT_RDMA
+TRANSPORT_TCP = _ext.TRANSPORT_TCP
+TRANSPORT_AUTO = _ext.TRANSPORT_AUTO
+RETRY_NONE = _ext.RETRY_NONE
+RETRY_SAFE_ONLY = _ext.RETRY_SAFE_ONLY
+RETRY_ALWAYS = _ext.RETRY_ALWAYS
 
 BytesOrStr = Union[str, bytes, bytearray]
 
@@ -38,6 +46,17 @@ class RdmaOptions:
     spin_micros: int = 50
     auto_reconnect: bool = True
     decode_responses: bool = True
+    transport: int = _ext.TRANSPORT_RDMA
+    tcp_fallback_port: int = 0
+    username: Optional[str] = None
+    password: Optional[str] = None
+    database: int = 0
+    resp_version: int = 2
+    client_name: Optional[str] = None
+    retry_policy: int = _ext.RETRY_SAFE_ONLY
+    max_retries: int = 2
+    base_backoff_ms: int = 5
+    rdma_port_offset: int = 0
 
     @classmethod
     def defaults(cls) -> "RdmaOptions":
@@ -46,6 +65,14 @@ class RdmaOptions:
     @classmethod
     def low_latency(cls, decode_responses: bool = True) -> "RdmaOptions":
         return cls(busy_poll=True, spin_micros=0, decode_responses=decode_responses)
+
+    @classmethod
+    def tcp(cls, decode_responses: bool = True) -> "RdmaOptions":
+        return cls(transport=_ext.TRANSPORT_TCP, decode_responses=decode_responses)
+
+    @classmethod
+    def auto(cls, tcp_fallback_port: int = 0, decode_responses: bool = True) -> "RdmaOptions":
+        return cls(transport=_ext.TRANSPORT_AUTO, tcp_fallback_port=int(tcp_fallback_port), decode_responses=decode_responses)
 
 
 @dataclass(frozen=True)
@@ -64,7 +91,7 @@ class PubSubMessage:
 
     @property
     def is_message(self) -> bool:
-        return self.kind in (_ext.PUBSUB_MESSAGE, _ext.PUBSUB_PMESSAGE)
+        return self.kind in (_ext.PUBSUB_MESSAGE, _ext.PUBSUB_PMESSAGE, _ext.PUBSUB_SMESSAGE)
 
 
 class ValkeyRdmaClient:
@@ -104,7 +131,7 @@ class ValkeyRdmaConnection:
 
     def _open_engine(self) -> Any:
         o = self.options
-        return _ext.engine_connect(
+        eng = _ext.engine_connect_ex(
             self.host,
             self.port,
             o.src_addr,
@@ -113,20 +140,63 @@ class ValkeyRdmaConnection:
             o.io_timeout_ms,
             o.busy_poll,
             o.spin_micros,
+            o.transport,
+            o.tcp_fallback_port,
         )
+        _ext.engine_set_session(
+            eng,
+            o.username,
+            o.password,
+            o.database,
+            o.resp_version,
+            o.client_name,
+            o.retry_policy,
+            o.max_retries,
+            o.base_backoff_ms,
+        )
+        try:
+            if o.password:
+                if o.username:
+                    _ext.cmd_exec(eng, ("AUTH", o.username, o.password), True)
+                else:
+                    _ext.cmd_exec(eng, ("AUTH", o.password), True)
+            if o.resp_version == 3:
+                _ext.cmd_exec(eng, ("HELLO", "3"), True)
+            if o.database > 0:
+                _ext.cmd_exec(eng, ("SELECT", str(o.database)), True)
+            if o.client_name:
+                _ext.cmd_exec(eng, ("CLIENT", "SETNAME", o.client_name), True)
+        except Exception:
+            _ext.engine_close(eng)
+            raise
+        return eng
 
     @property
     def is_open(self) -> bool:
         return (not self._closed) and (self._eng is not None) and bool(_ext.engine_is_connected(self._eng))
 
+    @property
+    def active_transport(self) -> int:
+        if self._closed or self._eng is None:
+            return self.options.transport
+        return int(_ext.engine_transport(self._eng))
+
+    @property
+    def in_transaction(self) -> bool:
+        return (not self._closed) and (self._eng is not None) and bool(_ext.engine_in_transaction(self._eng))
+
+    def metrics(self) -> Dict[str, int]:
+        if self._closed or self._eng is None:
+            raise RdmaError("Connection is closed")
+        return dict(_ext.engine_get_metrics(self._eng))
+
     def reconnect(self) -> None:
         if self._closed:
             raise RdmaError("Connection is closed")
-        old = self._eng
-        self._eng = None
-        if old is not None:
-            _ext.engine_close(old)
-        self._eng = self._open_engine()
+        if self._eng is None:
+            self._eng = self._open_engine()
+            return
+        _ext.engine_reconnect(self._eng)
 
     def _ensure_connected(self) -> Any:
         if self._closed:
@@ -138,14 +208,24 @@ class ValkeyRdmaConnection:
                 raise RdmaError("RDMA connection is disconnected")
         return self._eng
 
-    def _call_with_reconnect(self, fn: Callable[[Any], Any]) -> Any:
+    def _can_retry_mid_flight(self, idempotent: bool) -> bool:
+        if (not self.auto_reconnect) or self.in_transaction:
+            return False
+        pol = self.options.retry_policy
+        if pol == RETRY_NONE:
+            return False
+        if pol == RETRY_ALWAYS:
+            return True
+        return idempotent
+
+    def _call_with_reconnect(self, fn: Callable[[Any], Any], *, idempotent: bool = False) -> Any:
         eng = self._ensure_connected()
         try:
             return fn(eng)
         except ValkeyCommandError:
             raise
         except RdmaError:
-            if self.auto_reconnect and (self._eng is None or not _ext.engine_is_connected(self._eng)):
+            if self._can_retry_mid_flight(idempotent) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
                 self.reconnect()
                 return fn(self._eng)
             raise
@@ -157,13 +237,11 @@ class ValkeyRdmaConnection:
     def ping(self) -> str:
         if self._closed:
             raise RdmaError("Connection is closed")
-        eng = self._eng
-        if eng is None:
-            eng = self._ensure_connected()
+        eng = self._ensure_connected()
         try:
             return _ext.cmd_ping(eng)
         except RdmaError:
-            if self.auto_reconnect and (self._eng is None or not _ext.engine_is_connected(self._eng)):
+            if self._can_retry_mid_flight(True) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
                 self.reconnect()
                 return _ext.cmd_ping(self._eng)
             raise
@@ -175,13 +253,11 @@ class ValkeyRdmaConnection:
         if self._closed:
             raise RdmaError("Connection is closed")
         dec = self.decode_responses if decode is None else decode
-        eng = self._eng
-        if eng is None:
-            eng = self._ensure_connected()
+        eng = self._ensure_connected()
         try:
             return _ext.cmd_get(eng, key, dec)
         except RdmaError:
-            if self.auto_reconnect and (self._eng is None or not _ext.engine_is_connected(self._eng)):
+            if self._can_retry_mid_flight(True) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
                 self.reconnect()
                 return _ext.cmd_get(self._eng, key, dec)
             raise
@@ -203,13 +279,11 @@ class ValkeyRdmaConnection:
             raise RdmaError("Connection is closed")
         px_ms = int(px) if px is not None else (int(ex) * 1000 if ex is not None else 0)
         flags = _ext.SET_FLAG_NX if nx else (_ext.SET_FLAG_XX if xx else _ext.SET_FLAG_NONE)
-        eng = self._eng
-        if eng is None:
-            eng = self._ensure_connected()
+        eng = self._ensure_connected()
         try:
             return bool(_ext.cmd_set(eng, key, value, px_ms, flags))
         except RdmaError:
-            if self.auto_reconnect and (self._eng is None or not _ext.engine_is_connected(self._eng)):
+            if self._can_retry_mid_flight(False) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
                 self.reconnect()
                 return bool(_ext.cmd_set(self._eng, key, value, px_ms, flags))
             raise
@@ -413,28 +487,50 @@ class ValkeyRdmaBatch:
 
 
 class ValkeyRdmaPool:
-    """Thread-safe RDMA connection pool scaling across Python threads (GIL released in C)."""
+    """Bounded thread-safe RDMA/TCP connection pool with borrow timeout & idle eviction."""
 
-    def __init__(self, client: ValkeyRdmaClient, max_size: int = 8) -> None:
+    def __init__(
+        self,
+        client: ValkeyRdmaClient,
+        max_size: int = 8,
+        borrow_timeout_s: float = 5.0,
+        idle_timeout_s: float = 60.0,
+    ) -> None:
         if max_size <= 0:
             raise ValueError("max_size must be > 0")
         self._client = client
         self._max_size = max_size
-        self._idle: LifoQueue[ValkeyRdmaConnection] = LifoQueue(maxsize=max_size)
+        self._borrow_timeout_s = borrow_timeout_s
+        self._idle_timeout_s = idle_timeout_s
+        self._idle: LifoQueue[Tuple[ValkeyRdmaConnection, float]] = LifoQueue(maxsize=max_size)
         self._lock = Lock()
         self._created = 0
+        self._borrowed_total = 0
+        self._evicted_total = 0
+        self._timeouts_total = 0
         self._closed = False
 
     def acquire(self) -> ValkeyRdmaConnection:
         if self._closed:
             raise RdmaError("Pool is closed")
-        try:
-            conn = self._idle.get_nowait()
+        now = time.monotonic()
+        while True:
+            try:
+                conn, last_used = self._idle.get_nowait()
+            except Empty:
+                break
+            expired = self._idle_timeout_s > 0 and (now - last_used) > self._idle_timeout_s
+            if expired or conn.in_transaction:
+                conn.close()
+                with self._lock:
+                    self._created = max(0, self._created - 1)
+                    self._evicted_total += 1
+                continue
             if not conn.is_open and conn.auto_reconnect:
                 conn.reconnect()
+            with self._lock:
+                self._borrowed_total += 1
             return conn
-        except Exception:
-            pass
 
         create_new = False
         with self._lock:
@@ -443,24 +539,46 @@ class ValkeyRdmaPool:
                 create_new = True
         if create_new:
             try:
-                return self._client.connect()
+                conn = self._client.connect()
+                with self._lock:
+                    self._borrowed_total += 1
+                return conn
             except Exception:
                 with self._lock:
                     self._created -= 1
                 raise
 
-        conn = self._idle.get()
+        try:
+            conn, _ = self._idle.get(timeout=self._borrow_timeout_s)
+        except Empty as exc:
+            with self._lock:
+                self._timeouts_total += 1
+            raise RdmaError(f"Pool exhausted (max_size={self._max_size}): borrow timeout") from exc
         if not conn.is_open and conn.auto_reconnect:
             conn.reconnect()
+        with self._lock:
+            self._borrowed_total += 1
         return conn
 
     def release(self, conn: ValkeyRdmaConnection) -> None:
-        if self._closed or not conn.is_open:
+        if self._closed or not conn.is_open or conn.in_transaction:
             conn.close()
             with self._lock:
                 self._created = max(0, self._created - 1)
             return
-        self._idle.put(conn)
+        self._idle.put((conn, time.monotonic()))
+
+    def metrics(self) -> Dict[str, int]:
+        with self._lock:
+            idle_n = self._idle.qsize()
+            return {
+                "active": max(0, self._created - idle_n),
+                "idle": idle_n,
+                "max_size": self._max_size,
+                "borrowed_total": self._borrowed_total,
+                "evicted_total": self._evicted_total,
+                "timeouts_total": self._timeouts_total,
+            }
 
     @contextmanager
     def connection(self) -> Iterator[ValkeyRdmaConnection]:
@@ -478,9 +596,9 @@ class ValkeyRdmaPool:
         self._closed = True
         while True:
             try:
-                c = self._idle.get_nowait()
+                c, _ = self._idle.get_nowait()
                 c.close()
-            except Exception:
+            except Empty:
                 break
 
     def __enter__(self) -> "ValkeyRdmaPool":
@@ -491,22 +609,34 @@ class ValkeyRdmaPool:
 
 
 class ValkeyRdmaClusterClient:
-    """C-backed Valkey Cluster RDMA client with CRC16 slot routing and automatic MOVED/ASK."""
+    """Thread-safe C-backed Valkey Cluster RDMA/TCP client with CRC16 routing, MOVED/ASK, and failover."""
 
     def __init__(self, seed_host: str, seed_port: int, options: Optional[RdmaOptions] = None) -> None:
+        self._init_seeds(f"{seed_host}:{int(seed_port)}", options)
+
+    def _init_seeds(self, seed_endpoints: str, options: Optional[RdmaOptions]) -> None:
         opts = options or RdmaOptions.defaults()
         self.options = opts
         self.decode_responses = opts.decode_responses
         self._closed = False
-        self._handle = _ext.cluster_connect(
-            seed_host,
-            int(seed_port),
+        self._handle = _ext.cluster_connect_ex(
+            seed_endpoints,
             opts.rx_buffer_size,
             opts.connect_timeout_ms,
             opts.io_timeout_ms,
             opts.busy_poll,
             opts.spin_micros,
+            opts.transport,
+            opts.rdma_port_offset,
+            opts.username,
+            opts.password,
         )
+
+    @classmethod
+    def from_seeds(cls, seed_endpoints: str, options: Optional[RdmaOptions] = None) -> "ValkeyRdmaClusterClient":
+        inst = cls.__new__(cls)
+        inst._init_seeds(seed_endpoints, options)
+        return inst
 
     @property
     def node_count(self) -> int:
@@ -559,22 +689,53 @@ class ValkeyRdmaClusterClient:
 
 
 class ValkeyRdmaPubSub:
-    """C-backed Pub/Sub subscriber & publisher over Valkey RDMA."""
+    """C-backed Pub/Sub & Sharded Pub/Sub subscriber/publisher over Valkey RDMA/TCP."""
 
     def __init__(self, host: str, port: int, options: Optional[RdmaOptions] = None) -> None:
         self._conn = ValkeyRdmaConnection(host, port, options or RdmaOptions.defaults())
+        self._channels: List[BytesOrStr] = []
+        self._patterns: List[BytesOrStr] = []
+        self._shard_channels: List[BytesOrStr] = []
 
     def subscribe(self, channel: BytesOrStr) -> None:
         _ext.pubsub_subscribe(self._conn._eng, channel)
+        if channel not in self._channels:
+            self._channels.append(channel)
 
     def psubscribe(self, pattern: BytesOrStr) -> None:
         _ext.pubsub_psubscribe(self._conn._eng, pattern)
+        if pattern not in self._patterns:
+            self._patterns.append(pattern)
 
     def unsubscribe(self, channel: BytesOrStr) -> None:
         _ext.pubsub_unsubscribe(self._conn._eng, channel)
+        if channel in self._channels:
+            self._channels.remove(channel)
+
+    def ssubscribe(self, shard_channel: BytesOrStr) -> None:
+        _ext.pubsub_ssubscribe(self._conn._eng, shard_channel)
+        if shard_channel not in self._shard_channels:
+            self._shard_channels.append(shard_channel)
+
+    def sunsubscribe(self, shard_channel: BytesOrStr) -> None:
+        _ext.pubsub_sunsubscribe(self._conn._eng, shard_channel)
+        if shard_channel in self._shard_channels:
+            self._shard_channels.remove(shard_channel)
 
     def publish(self, channel: BytesOrStr, payload: BytesOrStr) -> int:
         return int(_ext.pubsub_publish(self._conn._eng, channel, payload))
+
+    def spublish(self, shard_channel: BytesOrStr, payload: BytesOrStr) -> int:
+        return int(_ext.pubsub_spublish(self._conn._eng, shard_channel, payload))
+
+    def reconnect_and_resubscribe(self) -> None:
+        self._conn.reconnect()
+        for ch in list(self._channels):
+            _ext.pubsub_subscribe(self._conn._eng, ch)
+        for pat in list(self._patterns):
+            _ext.pubsub_psubscribe(self._conn._eng, pat)
+        for sch in list(self._shard_channels):
+            _ext.pubsub_ssubscribe(self._conn._eng, sch)
 
     def poll(self, timeout_ms: int = 1000, *, decode: Optional[bool] = None) -> Optional[PubSubMessage]:
         dec = self._conn.decode_responses if decode is None else decode

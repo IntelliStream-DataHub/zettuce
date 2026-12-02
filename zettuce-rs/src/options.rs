@@ -1,8 +1,55 @@
-//! Configuration options for Valkey-over-RDMA connections.
+//! Configuration options for Zettuce Valkey RDMA/TCP connections.
 
-use crate::ffi::VALKEY_RDMA_DEFAULT_RX_LEN;
+use crate::ffi::{
+    VALKEY_RDMA_DEFAULT_RX_LEN, VALKEY_TRANSPORT_AUTO, VALKEY_TRANSPORT_RDMA, VALKEY_TRANSPORT_TCP,
+    VK_RETRY_ALWAYS, VK_RETRY_NONE, VK_RETRY_SAFE_ONLY,
+};
 
-/// RDMA connection tuning parameters.
+/// Underlying wire transport selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Rdma,
+    Tcp,
+    Auto,
+}
+
+impl Transport {
+    pub(crate) fn as_c_int(self) -> i32 {
+        match self {
+            Transport::Rdma => VALKEY_TRANSPORT_RDMA,
+            Transport::Tcp => VALKEY_TRANSPORT_TCP,
+            Transport::Auto => VALKEY_TRANSPORT_AUTO,
+        }
+    }
+
+    pub(crate) fn from_c_int(v: i32) -> Self {
+        match v {
+            VALKEY_TRANSPORT_TCP => Transport::Tcp,
+            VALKEY_TRANSPORT_AUTO => Transport::Auto,
+            _ => Transport::Rdma,
+        }
+    }
+}
+
+/// Retry policy for mid-flight transport drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPolicy {
+    None,
+    SafeOnly,
+    Always,
+}
+
+impl RetryPolicy {
+    pub(crate) fn as_c_int(self) -> i32 {
+        match self {
+            RetryPolicy::None => VK_RETRY_NONE,
+            RetryPolicy::SafeOnly => VK_RETRY_SAFE_ONLY,
+            RetryPolicy::Always => VK_RETRY_ALWAYS,
+        }
+    }
+}
+
+/// Connection, session-replay, transport, and retry tuning parameters.
 #[derive(Debug, Clone)]
 pub struct RdmaOptions {
     pub src_addr: Option<String>,
@@ -12,6 +59,17 @@ pub struct RdmaOptions {
     pub busy_poll: bool,
     pub spin_micros: i32,
     pub auto_reconnect: bool,
+    pub transport: Transport,
+    pub tcp_fallback_port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub database: i32,
+    pub resp_version: i32,
+    pub client_name: Option<String>,
+    pub retry_policy: RetryPolicy,
+    pub max_retries: i32,
+    pub base_backoff_ms: i32,
+    pub rdma_port_offset: i32,
 }
 
 impl Default for RdmaOptions {
@@ -21,7 +79,7 @@ impl Default for RdmaOptions {
 }
 
 impl RdmaOptions {
-    /// Balanced hybrid spin (50 us) + interrupt-driven epoll defaults.
+    /// Balanced hybrid spin (50 us) + interrupt-driven epoll defaults over RDMA.
     pub fn defaults() -> Self {
         Self {
             src_addr: None,
@@ -31,14 +89,42 @@ impl RdmaOptions {
             busy_poll: false,
             spin_micros: 50,
             auto_reconnect: true,
+            transport: Transport::Rdma,
+            tcp_fallback_port: 0,
+            username: None,
+            password: None,
+            database: 0,
+            resp_version: 2,
+            client_name: None,
+            retry_policy: RetryPolicy::SafeOnly,
+            max_retries: 2,
+            base_backoff_ms: 5,
+            rdma_port_offset: 0,
         }
     }
 
-    /// Dedicated userspace CQ busy-poll preset for minimum microsecond latency.
+    /// Dedicated userspace CQ busy-poll preset for minimum microsecond latency over RDMA.
     pub fn low_latency() -> Self {
         Self {
             busy_poll: true,
             spin_micros: 0,
+            ..Self::defaults()
+        }
+    }
+
+    /// Pure TCP transport preset (`TCP_NODELAY` + non-blocking epoll).
+    pub fn tcp() -> Self {
+        Self {
+            transport: Transport::Tcp,
+            ..Self::defaults()
+        }
+    }
+
+    /// Automatic RDMA-first with transparent TCP fallback on `tcp_fallback_port`.
+    pub fn auto(tcp_fallback_port: u16) -> Self {
+        Self {
+            transport: Transport::Auto,
+            tcp_fallback_port,
             ..Self::defaults()
         }
     }
@@ -75,6 +161,47 @@ impl RdmaOptions {
 
     pub fn auto_reconnect(mut self, enabled: bool) -> Self {
         self.auto_reconnect = enabled;
+        self
+    }
+
+    pub fn transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn tcp_fallback_port(mut self, port: u16) -> Self {
+        self.tcp_fallback_port = port;
+        self
+    }
+
+    pub fn auth(mut self, username: Option<String>, password: impl Into<String>) -> Self {
+        self.username = username;
+        self.password = Some(password.into());
+        self
+    }
+
+    pub fn database(mut self, db: i32) -> Self {
+        self.database = db;
+        self
+    }
+
+    pub fn resp_version(mut self, version: i32) -> Self {
+        self.resp_version = version;
+        self
+    }
+
+    pub fn client_name(mut self, name: impl Into<String>) -> Self {
+        self.client_name = Some(name.into());
+        self
+    }
+
+    pub fn retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    pub fn rdma_port_offset(mut self, offset: i32) -> Self {
+        self.rdma_port_offset = offset;
         self
     }
 }

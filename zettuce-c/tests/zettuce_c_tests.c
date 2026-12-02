@@ -25,7 +25,11 @@
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -378,10 +382,207 @@ static void test_nemesis_drop_and_timeout(const char *ip, int port) {
     printf("  [PASS] test_nemesis_drop_and_timeout (timeout fired in %.1f ms)\n", elapsed_ms);
 }
 
+/*-------------------------------------------------------------------------
+ * In-process loopback TCP RESP mock for testing TCP, AUTO fallback,
+ * AUTH/SELECT/CLIENT SETNAME reconnect replay, MULTI state, and metrics.
+ *-------------------------------------------------------------------------
+ */
+
+typedef struct tcp_mock_ctx {
+    int listen_fd;
+    volatile int stop;
+    int auth_count;
+    int select3_count;
+    int setname_count;
+    pthread_mutex_t mu;
+} tcp_mock_ctx_t;
+
+static void *tcp_mock_thread(void *arg) {
+    tcp_mock_ctx_t *ctx = (tcp_mock_ctx_t *)arg;
+    while (!ctx->stop) {
+        struct timeval tv = {0, 50000};
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ctx->listen_fd, &rfds);
+        if (select(ctx->listen_fd + 1, &rfds, NULL, NULL, &tv) <= 0) {
+            continue;
+        }
+        int cfd = accept(ctx->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+
+        char rbuf[65536];
+        size_t rlen = 0;
+        for (;;) {
+            ssize_t n = recv(cfd, rbuf + rlen, sizeof(rbuf) - rlen - 1, 0);
+            if (n <= 0) break;
+            rlen += (size_t)n;
+            rbuf[rlen] = '\0';
+
+            /* Parse simple RESP arrays in buffer */
+            size_t pos = 0;
+            while (pos < rlen && rbuf[pos] == '*') {
+                char *nl = strstr(rbuf + pos, "\r\n");
+                if (!nl) break;
+                int argc = atoi(rbuf + pos + 1);
+                size_t cur = (size_t)(nl - rbuf) + 2;
+                const char *argv[8] = {0};
+                int alens[8] = {0};
+                int complete = 1;
+                for (int i = 0; i < argc; i++) {
+                    if (cur >= rlen || rbuf[cur] != '$') { complete = 0; break; }
+                    char *bnl = strstr(rbuf + cur, "\r\n");
+                    if (!bnl) { complete = 0; break; }
+                    int bl = atoi(rbuf + cur + 1);
+                    size_t ds = (size_t)(bnl - rbuf) + 2;
+                    if (ds + (size_t)bl + 2 > rlen) { complete = 0; break; }
+                    if (i < 8) { argv[i] = rbuf + ds; alens[i] = bl; }
+                    cur = ds + (size_t)bl + 2;
+                }
+                if (!complete) break;
+                pos = cur;
+
+                const char *reply = "+OK\r\n";
+                char dyn[64];
+                if (argc >= 1 && alens[0] == 4 && strncasecmp(argv[0], "PING", 4) == 0) {
+                    reply = "+PONG\r\n";
+                } else if (argc >= 1 && alens[0] == 4 && strncasecmp(argv[0], "AUTH", 4) == 0) {
+                    pthread_mutex_lock(&ctx->mu);
+                    ctx->auth_count++;
+                    pthread_mutex_unlock(&ctx->mu);
+                    reply = "+OK\r\n";
+                } else if (argc >= 2 && alens[0] == 6 && strncasecmp(argv[0], "SELECT", 6) == 0) {
+                    if (alens[1] == 1 && argv[1][0] == '3') {
+                        pthread_mutex_lock(&ctx->mu);
+                        ctx->select3_count++;
+                        pthread_mutex_unlock(&ctx->mu);
+                    }
+                    reply = "+OK\r\n";
+                } else if (argc >= 3 && alens[0] == 6 && strncasecmp(argv[0], "CLIENT", 6) == 0) {
+                    pthread_mutex_lock(&ctx->mu);
+                    ctx->setname_count++;
+                    pthread_mutex_unlock(&ctx->mu);
+                    reply = "+OK\r\n";
+                } else if (argc >= 1 && alens[0] == 3 && strncasecmp(argv[0], "GET", 3) == 0) {
+                    reply = "$5\r\ntcpok\r\n";
+                } else if (argc >= 1 && alens[0] == 4 && strncasecmp(argv[0], "EXEC", 4) == 0) {
+                    reply = "*0\r\n";
+                } else if (argc >= 1 && alens[0] == 4 && strncasecmp(argv[0], "QUIT", 4) == 0) {
+                    (void)send(cfd, "+OK\r\n", 5, MSG_NOSIGNAL);
+                    goto close_client;
+                } else {
+                    snprintf(dyn, sizeof(dyn), "+OK\r\n");
+                    reply = dyn;
+                }
+                (void)send(cfd, reply, strlen(reply), MSG_NOSIGNAL);
+            }
+            if (pos > 0) {
+                memmove(rbuf, rbuf + pos, rlen - pos);
+                rlen -= pos;
+            }
+        }
+close_client:
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_tcp_transport_session_replay_and_metrics(void) {
+    CHECK(sizeof(valkey_rdma_metrics_t) == 80, "valkey_rdma_metrics_t must be 80 bytes");
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0, "tcp mock socket");
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0, "tcp mock bind");
+    CHECK(listen(lfd, 8) == 0, "tcp mock listen");
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(lfd, (struct sockaddr *)&addr, &alen) == 0, "getsockname");
+    int port = ntohs(addr.sin_port);
+
+    tcp_mock_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.listen_fd = lfd;
+    pthread_mutex_init(&ctx.mu, NULL);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, tcp_mock_thread, &ctx) == 0, "start tcp mock thread");
+
+    /* 1. Explicit VALKEY_TRANSPORT_TCP + session replay + MULTI tracking + metrics */
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 16384, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    CHECK(valkey_rdma_engine_transport(eng) == VALKEY_TRANSPORT_TCP, "transport == TCP");
+    CHECK(valkey_rdma_cmd_ping(eng) == 0, "TCP PING");
+
+    /* Execute AUTH, SELECT 3, CLIENT SETNAME via cmd_exec (sniffed automatically) */
+    valkey_rdma_reply_t rep;
+    const void *a1[2] = {"AUTH", "s3cr3t"};
+    uint32_t l1[2] = {4, 6};
+    CHECK(valkey_rdma_cmd_exec(eng, 2, a1, l1, &rep) == 0, "AUTH");
+    const void *a2[2] = {"SELECT", "3"};
+    uint32_t l2[2] = {6, 1};
+    CHECK(valkey_rdma_cmd_exec(eng, 2, a2, l2, &rep) == 0, "SELECT 3");
+    const void *a3[3] = {"CLIENT", "SETNAME", "zettuce-prod"};
+    uint32_t l3[3] = {6, 7, 12};
+    CHECK(valkey_rdma_cmd_exec(eng, 3, a3, l3, &rep) == 0, "CLIENT SETNAME");
+
+    /* MULTI / EXEC transaction state tracking */
+    const void *am[1] = {"MULTI"};
+    uint32_t lm[1] = {5};
+    CHECK(valkey_rdma_cmd_exec(eng, 1, am, lm, &rep) == 0, "MULTI");
+    CHECK(valkey_rdma_engine_in_transaction(eng) == 1, "in_transaction == 1 after MULTI");
+    const void *ae[1] = {"EXEC"};
+    uint32_t le[1] = {4};
+    CHECK(valkey_rdma_cmd_exec(eng, 1, ae, le, &rep) == 0, "EXEC");
+    CHECK(valkey_rdma_engine_in_transaction(eng) == 0, "in_transaction == 0 after EXEC");
+
+    /* Batch pipeline over TCP */
+    CHECK(valkey_rdma_batch_ping_exec(eng, 16) == 16, "TCP batch_ping_exec(16)");
+
+    /* Trigger reconnect -> must replay AUTH, SELECT 3, CLIENT SETNAME automatically! */
+    CHECK(valkey_rdma_engine_reconnect(eng) == 0, "TCP reconnect with session replay");
+    const void *gptr = NULL;
+    uint32_t glen = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "k", 1, &gptr, &glen) == 1 && glen == 5 && memcmp(gptr, "tcpok", 5) == 0,
+          "post-reconnect TCP GET");
+
+    pthread_mutex_lock(&ctx.mu);
+    int ac = ctx.auth_count, sc = ctx.select3_count, nc = ctx.setname_count;
+    pthread_mutex_unlock(&ctx.mu);
+    CHECK(ac == 2 && sc == 2 && nc == 2, "AUTH + SELECT 3 + CLIENT SETNAME replayed on reconnect");
+
+    valkey_rdma_metrics_t m;
+    CHECK(valkey_rdma_engine_get_metrics(eng, &m) == 0, "get_metrics");
+    CHECK(m.active_transport == VALKEY_TRANSPORT_TCP && m.reconnects == 1 &&
+              m.tx_bytes > 0 && m.rx_bytes > 0 && m.commands_total >= 20,
+          "metrics counters populated");
+    valkey_rdma_engine_close(eng);
+
+    /* 2. VALKEY_TRANSPORT_AUTO fallback: RDMA fails on closed port 1 -> falls back to TCP on `port` */
+    valkey_rdma_engine_t *auto_eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", 1, NULL, 16384, 500, 3000, 0, 0, VALKEY_TRANSPORT_AUTO, port, err, sizeof(err));
+    CHECK(auto_eng != NULL, err);
+    CHECK(valkey_rdma_engine_transport(auto_eng) == VALKEY_TRANSPORT_TCP, "AUTO fell back to TCP");
+    CHECK(valkey_rdma_cmd_ping(auto_eng) == 0, "AUTO fallback TCP PING");
+    valkey_rdma_engine_close(auto_eng);
+
+    ctx.stop = 1;
+    pthread_join(th, NULL);
+    close(lfd);
+    pthread_mutex_destroy(&ctx.mu);
+    printf("  [PASS] test_tcp_transport_session_replay_and_metrics (TCP + AUTO fallback + AUTH/SELECT replay + MULTI + metrics)\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
     test_crc16_exhaustive();
+    test_tcp_transport_session_replay_and_metrics();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

@@ -87,10 +87,58 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         this.batchReplyBuf = scratchArena.allocate(RdmaEngineNative.REPLY_SIZE * batchReplyCap);
 
         this.engHandle = RdmaEngineNative.engineConnect(host, port, options);
+        /* Replay configured initial session state (AUTH -> HELLO 3 -> SELECT -> CLIENT SETNAME). */
+        try {
+            if (options.getPassword() != null && !options.getPassword().isEmpty()) {
+                if (options.getUsername() != null && !options.getUsername().isEmpty()) {
+                    auth(options.getUsername(), options.getPassword());
+                } else {
+                    auth(options.getPassword());
+                }
+            }
+            if (options.getRespVersion() == 3) {
+                hello(3);
+            }
+            if (options.getDatabase() > 0) {
+                select(options.getDatabase());
+            }
+            if (options.getClientName() != null && !options.getClientName().isEmpty()) {
+                execute("CLIENT", "SETNAME", options.getClientName());
+            }
+        } catch (RuntimeException e) {
+            close();
+            throw e;
+        }
+    }
+
+    public record Metrics(long txBytes, long rxBytes, long txOps, long rxWraps, long cqErrors, long commandsTotal,
+            long commandsFailed, long reconnects, long retries, RdmaConnectionOptions.Transport activeTransport) {
     }
 
     public boolean isOpen() {
         return !closed && engHandle != null && RdmaEngineNative.engineIsConnected(engHandle);
+    }
+
+    public RdmaConnectionOptions.Transport activeTransport() {
+        ensureOpen();
+        return RdmaConnectionOptions.Transport.fromCode(RdmaEngineNative.engineTransport(engHandle));
+    }
+
+    public boolean inTransaction() {
+        return !closed && engHandle != null && RdmaEngineNative.engineInTransaction(engHandle);
+    }
+
+    public Metrics metrics() {
+        ensureOpen();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment m = a.allocate(RdmaEngineNative.METRICS_SIZE);
+            RdmaEngineNative.engineGetMetrics(engHandle, m);
+            return new Metrics(m.get(ValueLayout.JAVA_LONG, 0), m.get(ValueLayout.JAVA_LONG, 8),
+                    m.get(ValueLayout.JAVA_LONG, 16), m.get(ValueLayout.JAVA_LONG, 24), m.get(ValueLayout.JAVA_LONG, 32),
+                    m.get(ValueLayout.JAVA_LONG, 40), m.get(ValueLayout.JAVA_LONG, 48), m.get(ValueLayout.JAVA_LONG, 56),
+                    m.get(ValueLayout.JAVA_LONG, 64),
+                    RdmaConnectionOptions.Transport.fromCode(m.get(ValueLayout.JAVA_INT, 72)));
+        }
     }
 
     public String getHost() {
@@ -110,18 +158,28 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     /**
-     * Reconnect to the same RDMA endpoint if the connection dropped.
+     * Reconnect to the same endpoint with exponential backoff + jitter and replay HELLO/AUTH/SELECT/CLIENT SETNAME.
      */
     public void reconnect() {
         if (closed) {
             throw new RdmaException("Connection is closed");
         }
-        MemorySegment old = this.engHandle;
-        this.engHandle = null;
-        if (old != null) {
-            RdmaEngineNative.engineClose(old);
+        if (this.engHandle == null) {
+            this.engHandle = RdmaEngineNative.engineConnect(host, port, options);
+            return;
         }
-        this.engHandle = RdmaEngineNative.engineConnect(host, port, options);
+        RdmaEngineNative.engineReconnect(this.engHandle);
+    }
+
+    private boolean canRetryMidFlight(boolean idempotent) {
+        if (!autoReconnect || inTransaction()) {
+            return false;
+        }
+        return switch (options.getRetryPolicy()) {
+            case NONE -> false;
+            case SAFE_ONLY -> idempotent;
+            case ALWAYS -> true;
+        };
     }
 
     private void ensureConnected() {
@@ -151,7 +209,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     public String ping() {
         ensureConnected();
         int rc = RdmaEngineNative.cmdPing(engHandle);
-        if (rc != RdmaNative.OK && autoReconnect && !RdmaEngineNative.engineIsConnected(engHandle)) {
+        if (rc != RdmaNative.OK && canRetryMidFlight(true) && !RdmaEngineNative.engineIsConnected(engHandle)) {
             reconnect();
             rc = RdmaEngineNative.cmdPing(engHandle);
         }
@@ -169,7 +227,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         ensureConnected();
         int kLen = writeArgString(0, key);
         int rc = RdmaEngineNative.cmdGet(engHandle, argBuf, kLen, outPtr, outLen);
-        if (rc < 0 && autoReconnect && !RdmaEngineNative.engineIsConnected(engHandle)) {
+        if (rc < 0 && canRetryMidFlight(true) && !RdmaEngineNative.engineIsConnected(engHandle)) {
             reconnect();
             rc = RdmaEngineNative.cmdGet(engHandle, argBuf, kLen, outPtr, outLen);
         }
@@ -186,7 +244,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         ensureConnected();
         int kLen = writeArgBytes(0, key);
         int rc = RdmaEngineNative.cmdGet(engHandle, argBuf, kLen, outPtr, outLen);
-        if (rc < 0 && autoReconnect && !RdmaEngineNative.engineIsConnected(engHandle)) {
+        if (rc < 0 && canRetryMidFlight(true) && !RdmaEngineNative.engineIsConnected(engHandle)) {
             reconnect();
             rc = RdmaEngineNative.cmdGet(engHandle, argBuf, kLen, outPtr, outLen);
         }
@@ -225,7 +283,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         int vLen = writeArgBytes(kLen, value);
         MemorySegment valSlice = argBuf.asSlice(kLen, vLen);
         int rc = RdmaEngineNative.cmdSet(engHandle, argBuf, kLen, valSlice, vLen, 0L, RdmaEngineNative.SET_FLAG_NONE);
-        if (rc < 0 && autoReconnect && !RdmaEngineNative.engineIsConnected(engHandle)) {
+        if (rc < 0 && canRetryMidFlight(false) && !RdmaEngineNative.engineIsConnected(engHandle)) {
             reconnect();
             rc = RdmaEngineNative.cmdSet(engHandle, argBuf, kLen, valSlice, vLen, 0L, RdmaEngineNative.SET_FLAG_NONE);
         }
@@ -241,7 +299,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         int vLen = writeArgString(kLen, value);
         MemorySegment valSlice = argBuf.asSlice(kLen, vLen);
         int rc = RdmaEngineNative.cmdSet(engHandle, argBuf, kLen, valSlice, vLen, pxMs, flags);
-        if (rc < 0 && autoReconnect && !RdmaEngineNative.engineIsConnected(engHandle)) {
+        if (rc < 0 && canRetryMidFlight(false) && !RdmaEngineNative.engineIsConnected(engHandle)) {
             reconnect();
             rc = RdmaEngineNative.cmdSet(engHandle, argBuf, kLen, valSlice, vLen, pxMs, flags);
         }
@@ -255,7 +313,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         ensureConnected();
         int kLen = writeArgString(0, key);
         int rc = RdmaEngineNative.cmdDel(engHandle, argBuf, kLen);
-        if (rc < 0 && autoReconnect && !RdmaEngineNative.engineIsConnected(engHandle)) {
+        if (rc < 0 && canRetryMidFlight(false) && !RdmaEngineNative.engineIsConnected(engHandle)) {
             reconnect();
             rc = RdmaEngineNative.cmdDel(engHandle, argBuf, kLen);
         }
@@ -294,7 +352,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         ensureConnected();
         int kLen = writeArgString(0, key);
         int rc = RdmaEngineNative.cmdIncrBy(engHandle, argBuf, kLen, delta, outLong);
-        if (rc != RdmaNative.OK && autoReconnect && !RdmaEngineNative.engineIsConnected(engHandle)) {
+        if (rc != RdmaNative.OK && canRetryMidFlight(false) && !RdmaEngineNative.engineIsConnected(engHandle)) {
             reconnect();
             rc = RdmaEngineNative.cmdIncrBy(engHandle, argBuf, kLen, delta, outLong);
         }

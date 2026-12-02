@@ -46,8 +46,8 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
     private volatile boolean closed;
 
-    private ValkeyRdmaClusterClient(String seedHost, int seedPort, RdmaConnectionOptions options) {
-        Preconditions.notEmpty(seedHost, "Seed host must not be empty");
+    private ValkeyRdmaClusterClient(String seedEndpoints, RdmaConnectionOptions options) {
+        Preconditions.notEmpty(seedEndpoints, "Seed endpoints must not be empty");
         Preconditions.notNull(options, "Options must not be null");
         this.scratchArena = Arena.ofShared();
         this.argBuf = scratchArena.allocate(64 * 1024);
@@ -57,15 +57,19 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         this.outLen = scratchArena.allocate(ValueLayout.JAVA_INT);
         this.outLong = scratchArena.allocate(ValueLayout.JAVA_LONG);
         this.replySlot = scratchArena.allocate(RdmaEngineNative.REPLY_SIZE);
-        this.clusterHandle = RdmaEngineNative.clusterConnect(seedHost, seedPort, options);
+        this.clusterHandle = RdmaEngineNative.clusterConnectSeeds(seedEndpoints, options);
     }
 
     public static ValkeyRdmaClusterClient connect(String seedHost, int seedPort) {
-        return new ValkeyRdmaClusterClient(seedHost, seedPort, RdmaConnectionOptions.defaults());
+        return new ValkeyRdmaClusterClient(seedHost + ":" + seedPort, RdmaConnectionOptions.defaults());
     }
 
     public static ValkeyRdmaClusterClient connect(String seedHost, int seedPort, RdmaConnectionOptions options) {
-        return new ValkeyRdmaClusterClient(seedHost, seedPort, options);
+        return new ValkeyRdmaClusterClient(seedHost + ":" + seedPort, options);
+    }
+
+    public static ValkeyRdmaClusterClient connectSeeds(String seedEndpoints, RdmaConnectionOptions options) {
+        return new ValkeyRdmaClusterClient(seedEndpoints, options);
     }
 
     /**

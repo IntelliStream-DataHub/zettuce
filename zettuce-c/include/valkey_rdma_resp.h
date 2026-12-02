@@ -77,6 +77,11 @@ _Static_assert(sizeof(valkey_rdma_reply_t) == 32, "valkey_rdma_reply_t must be 3
 #define VK_SET_FLAG_NX   1
 #define VK_SET_FLAG_XX   2
 
+/* Reconnect / retry safety policies */
+#define VK_RETRY_NONE      0 /* Never auto-retry on transport drop */
+#define VK_RETRY_SAFE_ONLY 1 /* Auto-reconnect when disconnected; retry mid-flight only if idempotent & not in MULTI */
+#define VK_RETRY_ALWAYS    2 /* Auto-reconnect and retry mid-flight drops (still never inside MULTI) */
+
 typedef struct valkey_rdma_engine valkey_rdma_engine_t;
 
 /*-------------------------------------------------------------------------
@@ -95,10 +100,68 @@ valkey_rdma_engine_t *valkey_rdma_engine_connect(const char *host,
                                                  char *err_buf,
                                                  uint32_t err_buf_len);
 
+/*
+ * valkey_rdma_engine_connect_ex
+ *      Extended engine connect supporting RDMA, TCP, or AUTO fallback
+ *      (try RDMA on `port`, fall back to TCP on `tcp_fallback_port > 0 ? tcp_fallback_port : port`).
+ */
+valkey_rdma_engine_t *valkey_rdma_engine_connect_ex(const char *host,
+                                                    int32_t port,
+                                                    const char *src_addr,
+                                                    uint32_t rx_buf_size,
+                                                    int32_t connect_timeout_ms,
+                                                    int32_t io_timeout_ms,
+                                                    int32_t busy_poll,
+                                                    int32_t spin_us,
+                                                    int32_t transport,
+                                                    int32_t tcp_fallback_port,
+                                                    char *err_buf,
+                                                    uint32_t err_buf_len);
+
 void valkey_rdma_engine_close(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_is_connected(valkey_rdma_engine_t *eng);
+int32_t valkey_rdma_engine_transport(valkey_rdma_engine_t *eng);
+int32_t valkey_rdma_engine_in_transaction(valkey_rdma_engine_t *eng);
 const char *valkey_rdma_engine_last_error(valkey_rdma_engine_t *eng);
 valkey_rdma_conn_t *valkey_rdma_engine_conn(valkey_rdma_engine_t *eng);
+
+/*-------------------------------------------------------------------------
+ * Session State Replay, Reconnect, Retry Policy & Observability
+ *-------------------------------------------------------------------------
+ */
+
+/* Configure credentials replayed automatically on valkey_rdma_engine_reconnect(). */
+int32_t valkey_rdma_engine_set_auth(valkey_rdma_engine_t *eng,
+                                    const char *username,
+                                    const char *password);
+
+/* Configure logical database index replayed via SELECT on reconnect. */
+int32_t valkey_rdma_engine_set_db(valkey_rdma_engine_t *eng, int32_t db_index);
+
+/* Configure RESP protocol version (2 or 3) replayed via HELLO on reconnect. */
+int32_t valkey_rdma_engine_set_resp_version(valkey_rdma_engine_t *eng, int32_t proto_version);
+
+/* Configure client name replayed via CLIENT SETNAME on reconnect. */
+int32_t valkey_rdma_engine_set_client_name(valkey_rdma_engine_t *eng, const char *client_name);
+
+/* Configure retry policy (VK_RETRY_*), max retries, and exponential backoff base (ms). */
+int32_t valkey_rdma_engine_set_retry_policy(valkey_rdma_engine_t *eng,
+                                            int32_t policy,
+                                            int32_t max_retries,
+                                            int32_t base_backoff_ms);
+
+/*
+ * valkey_rdma_engine_reconnect
+ *      Re-establish the underlying transport connection with exponential
+ *      backoff + jitter and replay HELLO -> AUTH -> SELECT -> CLIENT SETNAME.
+ */
+int32_t valkey_rdma_engine_reconnect(valkey_rdma_engine_t *eng);
+
+/* Read cumulative transport + command observability metrics. */
+int32_t valkey_rdma_engine_get_metrics(valkey_rdma_engine_t *eng, valkey_rdma_metrics_t *out);
+
+/* Standalone RESP2/3 parser fuzz entry point (parses arbitrary untrusted bytes). */
+int32_t valkey_rdma_resp_fuzz_one(const uint8_t *buf, size_t len);
 
 /*-------------------------------------------------------------------------
  * Single-Call Fast Commands (1 FFM call = encode + RDMA RTT + decode)

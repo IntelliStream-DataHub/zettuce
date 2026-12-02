@@ -263,6 +263,124 @@ static PyObject *py_engine_connect(PyObject *self, PyObject *const *args, Py_ssi
     return PyCapsule_New(eng, ENGINE_CAPSULE_NAME, engine_capsule_destructor);
 }
 
+static PyObject *py_engine_connect_ex(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 10) {
+        PyErr_SetString(PyExc_TypeError, "engine_connect_ex expects 10 arguments");
+        return NULL;
+    }
+    const char *host = PyUnicode_AsUTF8(args[0]);
+    if (!host) return NULL;
+    int32_t port = (int32_t)PyLong_AsLong(args[1]);
+    const char *src_addr = (args[2] == Py_None) ? NULL : PyUnicode_AsUTF8(args[2]);
+    if (args[2] != Py_None && !src_addr) return NULL;
+    uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[3]);
+    int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[4]);
+    int32_t io_timeout_ms = (int32_t)PyLong_AsLong(args[5]);
+    int32_t busy_poll = PyObject_IsTrue(args[6]);
+    int32_t spin_us = (int32_t)PyLong_AsLong(args[7]);
+    int32_t transport = (int32_t)PyLong_AsLong(args[8]);
+    int32_t tcp_fallback_port = (int32_t)PyLong_AsLong(args[9]);
+    if (PyErr_Occurred()) return NULL;
+
+    char err_buf[256];
+    err_buf[0] = '\0';
+    valkey_rdma_engine_t *eng = NULL;
+
+    Py_BEGIN_ALLOW_THREADS
+    eng = valkey_rdma_engine_connect_ex(host, port, src_addr, rx_buf_size,
+                                        connect_timeout_ms, io_timeout_ms,
+                                        busy_poll, spin_us, transport, tcp_fallback_port,
+                                        err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+
+    if (eng == NULL) {
+        PyErr_Format(RdmaError, "Zettuce connect(%s:%d) failed: %s", host, port, err_buf);
+        return NULL;
+    }
+    return PyCapsule_New(eng, ENGINE_CAPSULE_NAME, engine_capsule_destructor);
+}
+
+static PyObject *py_engine_set_session(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 9) {
+        PyErr_SetString(PyExc_TypeError, "engine_set_session expects 9 arguments");
+        return NULL;
+    }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const char *username = (args[1] == Py_None) ? NULL : PyUnicode_AsUTF8(args[1]);
+    const char *password = (args[2] == Py_None) ? NULL : PyUnicode_AsUTF8(args[2]);
+    int32_t db = (int32_t)PyLong_AsLong(args[3]);
+    int32_t resp_ver = (int32_t)PyLong_AsLong(args[4]);
+    const char *client_name = (args[5] == Py_None) ? NULL : PyUnicode_AsUTF8(args[5]);
+    int32_t retry_policy = (int32_t)PyLong_AsLong(args[6]);
+    int32_t max_retries = (int32_t)PyLong_AsLong(args[7]);
+    int32_t base_backoff_ms = (int32_t)PyLong_AsLong(args[8]);
+    if (PyErr_Occurred()) return NULL;
+
+    (void)valkey_rdma_engine_set_auth(eng, username, password);
+    (void)valkey_rdma_engine_set_db(eng, db);
+    (void)valkey_rdma_engine_set_resp_version(eng, resp_ver);
+    (void)valkey_rdma_engine_set_client_name(eng, client_name);
+    (void)valkey_rdma_engine_set_retry_policy(eng, retry_policy, max_retries, base_backoff_ms);
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_engine_reconnect(PyObject *self, PyObject *cap) {
+    (void)self;
+    valkey_rdma_engine_t *eng = get_engine(cap);
+    if (!eng) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_engine_reconnect(eng);
+    Py_END_ALLOW_THREADS
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Reconnect failed: %s", valkey_rdma_engine_last_error(eng));
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_engine_transport(PyObject *self, PyObject *cap) {
+    (void)self;
+    valkey_rdma_engine_t *eng = get_engine(cap);
+    if (!eng) return NULL;
+    return PyLong_FromLong(valkey_rdma_engine_transport(eng));
+}
+
+static PyObject *py_engine_in_transaction(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (!PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        Py_RETURN_FALSE;
+    }
+    valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+    return PyBool_FromLong(eng && valkey_rdma_engine_in_transaction(eng) != 0);
+}
+
+static PyObject *py_engine_get_metrics(PyObject *self, PyObject *cap) {
+    (void)self;
+    valkey_rdma_engine_t *eng = get_engine(cap);
+    if (!eng) return NULL;
+    valkey_rdma_metrics_t m;
+    if (valkey_rdma_engine_get_metrics(eng, &m) != VALKEY_RDMA_FFM_OK) {
+        PyErr_SetString(RdmaError, "Failed to read engine metrics");
+        return NULL;
+    }
+    return Py_BuildValue(
+        "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:i}",
+        "tx_bytes", (unsigned long long)m.tx_bytes,
+        "rx_bytes", (unsigned long long)m.rx_bytes,
+        "tx_ops", (unsigned long long)m.tx_ops,
+        "rx_wraps", (unsigned long long)m.rx_wraps,
+        "cq_errors", (unsigned long long)m.cq_errors,
+        "commands_total", (unsigned long long)m.commands_total,
+        "commands_failed", (unsigned long long)m.commands_failed,
+        "reconnects", (unsigned long long)m.reconnects,
+        "retries", (unsigned long long)m.retries,
+        "active_transport", (int)m.active_transport);
+}
+
 static PyObject *py_engine_close(PyObject *self, PyObject *cap) {
     (void)self;
     if (PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
@@ -1247,6 +1365,88 @@ static PyObject *py_sentinel_get_master(PyObject *self, PyObject *const *args, P
     return Py_BuildValue("(si)", out_host, (int)out_port);
 }
 
+static PyObject *py_cluster_connect_ex(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 10) {
+        PyErr_SetString(PyExc_TypeError, "cluster_connect_ex expects 10 arguments");
+        return NULL;
+    }
+    const char *seeds = PyUnicode_AsUTF8(args[0]);
+    if (!seeds) return NULL;
+    uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[1]);
+    int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[2]);
+    int32_t io_timeout_ms = (int32_t)PyLong_AsLong(args[3]);
+    int32_t busy_poll = PyObject_IsTrue(args[4]);
+    int32_t spin_us = (int32_t)PyLong_AsLong(args[5]);
+    int32_t transport = (int32_t)PyLong_AsLong(args[6]);
+    int32_t rdma_port_offset = (int32_t)PyLong_AsLong(args[7]);
+    const char *username = (args[8] == Py_None) ? NULL : PyUnicode_AsUTF8(args[8]);
+    const char *password = (args[9] == Py_None) ? NULL : PyUnicode_AsUTF8(args[9]);
+    if (PyErr_Occurred()) return NULL;
+
+    char err_buf[256] = {0};
+    valkey_rdma_cluster_t *cl = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    cl = valkey_rdma_cluster_connect_ex(seeds, rx_buf_size, connect_timeout_ms, io_timeout_ms,
+                                        busy_poll, spin_us, transport, rdma_port_offset,
+                                        username, password, err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+    if (!cl) {
+        PyErr_Format(RdmaError, "Cluster connect(%s) failed: %s", seeds, err_buf);
+        return NULL;
+    }
+    return PyCapsule_New(cl, CLUSTER_CAPSULE_NAME, cluster_capsule_destructor);
+}
+
+static PyObject *py_pubsub_ssubscribe(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) { PyErr_SetString(PyExc_TypeError, "pubsub_ssubscribe(eng, channel)"); return NULL; }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *cp = NULL; uint32_t cl = 0; PyObject *co = NULL;
+    if (extract_arg_bytes(args[1], &cp, &cl, &co) != 0) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_pubsub_ssubscribe(eng, cp, cl);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(co);
+    if (rc != VALKEY_RDMA_FFM_OK) { PyErr_Format(RdmaError, "SSUBSCRIBE failed: %s", valkey_rdma_engine_last_error(eng)); return NULL; }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_pubsub_sunsubscribe(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) { PyErr_SetString(PyExc_TypeError, "pubsub_sunsubscribe(eng, channel)"); return NULL; }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *cp = NULL; uint32_t cl = 0; PyObject *co = NULL;
+    if (extract_arg_bytes(args[1], &cp, &cl, &co) != 0) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_pubsub_sunsubscribe(eng, cp, cl);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(co);
+    if (rc != VALKEY_RDMA_FFM_OK) { PyErr_Format(RdmaError, "SUNSUBSCRIBE failed: %s", valkey_rdma_engine_last_error(eng)); return NULL; }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_pubsub_spublish(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) { PyErr_SetString(PyExc_TypeError, "pubsub_spublish(eng, channel, payload)"); return NULL; }
+    valkey_rdma_engine_t *eng = get_engine(args[0]);
+    if (!eng) return NULL;
+    const void *cp = NULL, *pp = NULL; uint32_t cl = 0, pl = 0; PyObject *co = NULL, *po = NULL;
+    if (extract_arg_bytes(args[1], &cp, &cl, &co) != 0) return NULL;
+    if (extract_arg_bytes(args[2], &pp, &pl, &po) != 0) { Py_XDECREF(co); return NULL; }
+    int64_t receivers = 0; int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_pubsub_spublish(eng, cp, cl, pp, pl, &receivers);
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(co); Py_XDECREF(po);
+    if (rc != VALKEY_RDMA_FFM_OK) { PyErr_Format(RdmaError, "SPUBLISH failed: %s", valkey_rdma_engine_last_error(eng)); return NULL; }
+    return PyLong_FromLongLong((long long)receivers);
+}
+
 /*-------------------------------------------------------------------------
  * Module Registration
  *-------------------------------------------------------------------------
@@ -1258,6 +1458,12 @@ static PyObject *py_sentinel_get_master(PyObject *self, PyObject *const *args, P
 static PyMethodDef ValkeyRdmaMethods[] = {
     {"is_available", py_is_available, METH_NOARGS, "Probe whether RDMA runtime libraries are available."},
     {"engine_connect", FASTCALL_CAST(py_engine_connect), METH_FASTCALL, "Connect a native valkey_rdma_engine_t."},
+    {"engine_connect_ex", FASTCALL_CAST(py_engine_connect_ex), METH_FASTCALL, "Connect RDMA/TCP/AUTO valkey_rdma_engine_t."},
+    {"engine_set_session", FASTCALL_CAST(py_engine_set_session), METH_FASTCALL, "Configure auth/db/resp/retry replay state."},
+    {"engine_reconnect", py_engine_reconnect, METH_O, "Reconnect with backoff+jitter and replay session state."},
+    {"engine_transport", py_engine_transport, METH_O, "Return active transport (0=RDMA, 1=TCP)."},
+    {"engine_in_transaction", py_engine_in_transaction, METH_O, "Check whether inside MULTI transaction."},
+    {"engine_get_metrics", py_engine_get_metrics, METH_O, "Read transport and command observability metrics dict."},
     {"engine_close", py_engine_close, METH_O, "Close a native valkey_rdma_engine_t."},
     {"engine_is_connected", py_engine_is_connected, METH_O, "Check whether the native RDMA engine is connected."},
     {"cmd_ping", py_cmd_ping, METH_O, "Execute single-call RDMA PING."},
@@ -1277,6 +1483,7 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"batch_ping_exec", FASTCALL_CAST(py_batch_ping_exec), METH_FASTCALL, "Execute count pipelined PINGs in one C call."},
     {"key_slot", py_key_slot, METH_O, "Compute Valkey Cluster CRC16 slot (0..16383) with hash-tag support."},
     {"cluster_connect", FASTCALL_CAST(py_cluster_connect), METH_FASTCALL, "Connect a C Valkey Cluster RDMA client."},
+    {"cluster_connect_ex", FASTCALL_CAST(py_cluster_connect_ex), METH_FASTCALL, "Connect multi-seed RDMA/TCP/AUTO Valkey Cluster client."},
     {"cluster_close", py_cluster_close, METH_O, "Close a C Valkey Cluster RDMA client."},
     {"cluster_node_count", py_cluster_node_count, METH_O, "Return active cluster master node count."},
     {"cluster_refresh_slots", py_cluster_refresh_slots, METH_O, "Refresh CLUSTER SLOTS topology."},
@@ -1288,7 +1495,10 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"pubsub_subscribe", FASTCALL_CAST(py_pubsub_subscribe), METH_FASTCALL, "SUBSCRIBE to a channel."},
     {"pubsub_psubscribe", FASTCALL_CAST(py_pubsub_psubscribe), METH_FASTCALL, "PSUBSCRIBE to a glob pattern."},
     {"pubsub_unsubscribe", FASTCALL_CAST(py_pubsub_unsubscribe), METH_FASTCALL, "UNSUBSCRIBE from a channel."},
+    {"pubsub_ssubscribe", FASTCALL_CAST(py_pubsub_ssubscribe), METH_FASTCALL, "SSUBSCRIBE to a shard channel."},
+    {"pubsub_sunsubscribe", FASTCALL_CAST(py_pubsub_sunsubscribe), METH_FASTCALL, "SUNSUBSCRIBE from a shard channel."},
     {"pubsub_publish", FASTCALL_CAST(py_pubsub_publish), METH_FASTCALL, "PUBLISH a message to a channel."},
+    {"pubsub_spublish", FASTCALL_CAST(py_pubsub_spublish), METH_FASTCALL, "SPUBLISH a message to a shard channel."},
     {"pubsub_poll", FASTCALL_CAST(py_pubsub_poll), METH_FASTCALL, "Poll next Pub/Sub message with timeout."},
     {"sentinel_get_master", FASTCALL_CAST(py_sentinel_get_master), METH_FASTCALL, "Resolve master from Valkey Sentinel."},
     {NULL, NULL, 0, NULL},
@@ -1344,6 +1554,15 @@ PyMODINIT_FUNC PyInit__zettuce_ext(void) {
     PyModule_AddIntConstant(m, "PUBSUB_UNSUBSCRIBE", VK_PUBSUB_UNSUBSCRIBE);
     PyModule_AddIntConstant(m, "PUBSUB_PSUBSCRIBE", VK_PUBSUB_PSUBSCRIBE);
     PyModule_AddIntConstant(m, "PUBSUB_PUNSUBSCRIBE", VK_PUBSUB_PUNSUBSCRIBE);
+    PyModule_AddIntConstant(m, "PUBSUB_SMESSAGE", VK_PUBSUB_SMESSAGE);
+    PyModule_AddIntConstant(m, "PUBSUB_SSUBSCRIBE", VK_PUBSUB_SSUBSCRIBE);
+    PyModule_AddIntConstant(m, "PUBSUB_SUNSUBSCRIBE", VK_PUBSUB_SUNSUBSCRIBE);
+    PyModule_AddIntConstant(m, "TRANSPORT_RDMA", VALKEY_TRANSPORT_RDMA);
+    PyModule_AddIntConstant(m, "TRANSPORT_TCP", VALKEY_TRANSPORT_TCP);
+    PyModule_AddIntConstant(m, "TRANSPORT_AUTO", VALKEY_TRANSPORT_AUTO);
+    PyModule_AddIntConstant(m, "RETRY_NONE", VK_RETRY_NONE);
+    PyModule_AddIntConstant(m, "RETRY_SAFE_ONLY", VK_RETRY_SAFE_ONLY);
+    PyModule_AddIntConstant(m, "RETRY_ALWAYS", VK_RETRY_ALWAYS);
     PyModule_AddIntConstant(m, "DEFAULT_RX_LEN", VALKEY_RDMA_DEFAULT_RX_LEN);
     return m;
 }

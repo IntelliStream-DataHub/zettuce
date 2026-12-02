@@ -59,6 +59,27 @@ valkey_rdma_cluster_t *valkey_rdma_cluster_connect(const char *seed_host,
                                                    char *err_buf,
                                                    uint32_t err_buf_len);
 
+/*
+ * valkey_rdma_cluster_connect_ex
+ *      Production cluster bootstrap supporting comma-separated multi-seed
+ *      endpoints ("host1:port1,host2:port2"), RDMA/TCP/AUTO transport,
+ *      RDMA port offset mapping (e.g. -1 when CLUSTER SLOTS/MOVED announce
+ *      TCP ports while RDMA listens on tcp_port + offset), and ACL auth.
+ *      All operations on valkey_rdma_cluster_t are internally thread-safe.
+ */
+valkey_rdma_cluster_t *valkey_rdma_cluster_connect_ex(const char *seed_endpoints,
+                                                      uint32_t rx_buf_size,
+                                                      int32_t connect_timeout_ms,
+                                                      int32_t io_timeout_ms,
+                                                      int32_t busy_poll,
+                                                      int32_t spin_us,
+                                                      int32_t transport,
+                                                      int32_t rdma_port_offset,
+                                                      const char *username,
+                                                      const char *password,
+                                                      char *err_buf,
+                                                      uint32_t err_buf_len);
+
 void valkey_rdma_cluster_close(valkey_rdma_cluster_t *cluster);
 
 int32_t valkey_rdma_cluster_refresh_slots(valkey_rdma_cluster_t *cluster);

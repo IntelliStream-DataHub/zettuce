@@ -168,29 +168,47 @@ def _check_window_large(
     # Sort by (complete_ns, invoke_ns) and verify with local DFS search
     ordered = sorted(win, key=lambda o: (o.complete_ns, o.invoke_ns))
     end_states: Set[Any] = set()
+    visited: Set[Tuple[int, Any]] = set()
     budget = [200_000]
+    n = len(ordered)
+    must_mask = 0
+    for i, op in enumerate(ordered):
+        if op.status == "ok":
+            must_mask |= 1 << i
 
-    def search(remaining: List[HistoryOp], state: Any) -> bool:
-        if budget[0] <= 0:
-            return False
-        budget[0] -= 1
-        must_left = [o for o in remaining if o.status == "ok"]
-        if not must_left:
+    def search(done_mask: int, state: Any) -> bool:
+        if (done_mask & must_mask) == must_mask:
             end_states.add(state)
             return True
-        min_end = min(o.complete_ns for o in must_left)
-        candidates = [idx for idx, o in enumerate(remaining) if o.invoke_ns <= min_end]
-        for idx in candidates:
-            op = remaining[idx]
+        if budget[0] <= 0:
+            return False
+        key = (done_mask, state)
+        if key in visited:
+            return False
+        visited.add(key)
+        budget[0] -= 1
+
+        min_end = None
+        for i in range(n):
+            if not (done_mask & (1 << i)) and ordered[i].status == "ok":
+                c = ordered[i].complete_ns
+                if min_end is None or c < min_end:
+                    min_end = c
+        assert min_end is not None
+
+        # Prefer valid reads first (they don't branch state), then writes matching upcoming reads
+        cands = [i for i in range(n) if not (done_mask & (1 << i)) and ordered[i].invoke_ns <= min_end]
+        cands.sort(key=lambda i: (0 if ordered[i].kind == "read" else 1, ordered[i].complete_ns))
+        for i in cands:
+            op = ordered[i]
             valid, next_state = step_fn(state, op)
             if valid:
-                nxt = remaining[:idx] + remaining[idx + 1 :]
-                if search(nxt, next_state):
+                if search(done_mask | (1 << i), next_state):
                     return True
         return False
 
     for st in start_states:
-        if search(ordered, st):
+        if search(0, st):
             break
     return bool(end_states), end_states
 
