@@ -271,8 +271,8 @@ public class OrderCacheService {
     }
 }</code></pre>
 
-<h2 id="micronaut">Micronaut (4.x)</h2>
-<p>Use a <code>@Factory</code> with <code>@Singleton @Bean(preDestroy = "close")</code>, pre-warm on <code>StartupEvent</code>, and offload synchronous Zettuce calls off Netty's HTTP event-loop threads via <code>@ExecuteOn(TaskExecutors.BLOCKING)</code>.</p>
+<h2 id="micronaut">Micronaut (5.x / 4.x)</h2>
+<p>Use a <code>@Factory</code> with <code>@Singleton @Bean(preDestroy = "close")</code>, pre-warm on <code>StartupEvent</code>, and offload synchronous Zettuce calls off Netty's HTTP event-loop threads via <code>@ExecuteOn(TaskExecutors.BLOCKING)</code> (which maps to virtual threads out of the box on Java 22+/25 in Micronaut 5). For callers that run directly on Netty event loops and return <code>CompletableFuture</code>, inject <code>ValkeyRdmaAsyncCommands</code> backed by <code>TaskExecutors.BLOCKING</code>.</p>
 
 <pre><code class="language-yaml"># src/main/resources/application.yml
 zettuce:
@@ -293,7 +293,7 @@ zettuce:
 micronaut:
   executors:
     blocking:
-      type: virtual   # Uses JDK 22+/25 virtual threads for @ExecuteOn(BLOCKING)</code></pre>
+      type: virtual   # Default on Java 22+/25 in Micronaut 5; explicit for Micronaut 4.x</code></pre>
 
 <pre><code class="language-java">package com.example.cache;
 
