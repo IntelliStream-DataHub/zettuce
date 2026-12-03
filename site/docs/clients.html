@@ -62,7 +62,7 @@
 <button type="button" role="tab" data-key="c">C</button>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
-<p>Requires <strong>JDK 22+</strong> and Maven. <code>make</code> bundles <code>libvalkey_rdma_ffm.so</code> directly inside the zero-dependency JAR (<code>zettuce-java/target/zettuce-java-0.9.1.jar</code>).</p>
+<p>Requires <strong>JDK 22+</strong>. Available on <a href="https://central.sonatype.com/artifact/ai.intellistream.zettuce/zettuce-java">Maven Central</a> with bundled Linux <code>x86_64</code> and <code>aarch64</code> native libraries (glibc 2.38+; build from source on RHEL 9 / Debian 12 via <code>make java</code>):</p>
 <pre><code class="language-xml">&lt;dependency&gt;
   &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
   &lt;artifactId&gt;zettuce-java&lt;/artifactId&gt;

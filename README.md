@@ -1,5 +1,7 @@
 # Zettuce (Zero-Copy Lettuce)
 
+[![Maven Central](https://img.shields.io/maven-central/v/ai.intellistream.zettuce/zettuce-java?label=Maven%20Central)](https://central.sonatype.com/artifact/ai.intellistream.zettuce/zettuce-java)
+
 **[Website & Documentation](https://intellistream-datahub.github.io/zettuce/)** · **[Client Guides](https://intellistream-datahub.github.io/zettuce/docs/clients.html)** · **[Spring Boot / Micronaut / Quarkus](https://intellistream-datahub.github.io/zettuce/docs/java-frameworks.html)** · **[Benchmarks](https://intellistream-datahub.github.io/zettuce/docs/benchmarks.html)** · **[Production Guide](https://intellistream-datahub.github.io/zettuce/docs/production.html)**
 
 **Zettuce** is a high-performance, modern alternative to the Java **Lettuce** library for **Valkey** and **Redis**.
@@ -88,6 +90,23 @@ Measured back-to-back on the same dual-port ConnectX-3 HCA (`mlx4_0` port 1 nati
 ## Quick Examples
 
 ### Java 22+ (Zero-Dependency FFM)
+
+Available on [Maven Central](https://central.sonatype.com/artifact/ai.intellistream.zettuce/zettuce-java) (bundles Linux `x86_64` and `aarch64` native libraries for glibc 2.38+):
+
+```xml
+<dependency>
+    <groupId>ai.intellistream.zettuce</groupId>
+    <artifactId>zettuce-java</artifactId>
+    <version>0.9.1</version>
+</dependency>
+```
+
+```kotlin
+// Gradle (Kotlin DSL)
+implementation("ai.intellistream.zettuce:zettuce-java:0.9.1")
+```
+
+Run your JVM with `--enable-native-access=ALL-UNNAMED` to allow Panama FFM without warnings.
 
 ```java
 import ai.intellistream.zettuce.*;
