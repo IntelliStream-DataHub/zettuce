@@ -213,7 +213,7 @@ public class ZettuceAccuracyTests {
         Process p = pb.start();
         BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
         String line = r.readLine();
-        check("mock server started", line != null && line.contains("RDMA_VALKEY_SERVER_READY"));
+        check("mock server started (got: " + line + ")", line != null && line.contains("RDMA_VALKEY_SERVER_READY"));
         return p;
     }
 
@@ -227,9 +227,20 @@ public class ZettuceAccuracyTests {
     }
 
     private static String detectRdmaIp() {
+        String skip = System.getenv("VALKEY_RDMA_SKIP");
+        if (skip != null && !skip.isBlank() && !"0".equals(skip.trim())) {
+            return null;
+        }
         String env = System.getenv("VALKEY_RDMA_HOST");
         if (env != null && !env.isBlank()) {
-            return env.trim();
+            String trimmed = env.trim();
+            if ("none".equalsIgnoreCase(trimmed) || "skip".equalsIgnoreCase(trimmed)) {
+                return null;
+            }
+            return trimmed;
+        }
+        if (!Files.exists(Path.of("/dev/infiniband/rdma_cm"))) {
+            return null;
         }
         Path ib = Path.of("/sys/class/infiniband");
         if (!Files.isDirectory(ib)) {

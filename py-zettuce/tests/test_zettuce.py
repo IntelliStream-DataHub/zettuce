@@ -19,9 +19,16 @@ def _find_mock_server() -> Path | None:
 
 
 def _detect_rdma_ip() -> str | None:
+    skip = os.environ.get("VALKEY_RDMA_SKIP", "").strip()
+    if skip and skip != "0":
+        return None
     env_host = os.environ.get("VALKEY_RDMA_HOST", "").strip()
     if env_host:
+        if env_host.lower() in ("none", "skip"):
+            return None
         return env_host
+    if not Path("/dev/infiniband/rdma_cm").exists():
+        return None
     ib_class = Path("/sys/class/infiniband")
     if not ib_class.is_dir():
         return None

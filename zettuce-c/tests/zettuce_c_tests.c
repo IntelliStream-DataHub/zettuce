@@ -132,10 +132,20 @@ static void test_crc16_exhaustive(void) {
  */
 
 static int detect_rdma_ip(char *out_ip, size_t out_len) {
+    const char *skip = getenv("VALKEY_RDMA_SKIP");
+    if (skip && skip[0] && strcmp(skip, "0") != 0) {
+        return 0;
+    }
     const char *env = getenv("VALKEY_RDMA_HOST");
     if (env && env[0]) {
+        if (strcmp(env, "none") == 0 || strcmp(env, "skip") == 0) {
+            return 0;
+        }
         snprintf(out_ip, out_len, "%s", env);
         return 1;
+    }
+    if (access("/dev/infiniband/rdma_cm", R_OK | W_OK) != 0) {
+        return 0;
     }
     DIR *d = opendir("/sys/class/infiniband");
     if (!d) return 0;

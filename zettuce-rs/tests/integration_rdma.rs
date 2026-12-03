@@ -33,10 +33,23 @@ fn find_mock_server_bin() -> Option<PathBuf> {
 }
 
 fn detect_active_rdma_ip() -> Option<String> {
-    if let Ok(host) = std::env::var("VALKEY_RDMA_HOST") {
-        if !host.trim().is_empty() {
-            return Some(host.trim().to_string());
+    if let Ok(skip) = std::env::var("VALKEY_RDMA_SKIP") {
+        let s = skip.trim();
+        if !s.is_empty() && s != "0" {
+            return None;
         }
+    }
+    if let Ok(host) = std::env::var("VALKEY_RDMA_HOST") {
+        let h = host.trim();
+        if !h.is_empty() {
+            if h.eq_ignore_ascii_case("none") || h.eq_ignore_ascii_case("skip") {
+                return None;
+            }
+            return Some(h.to_string());
+        }
+    }
+    if !Path::new("/dev/infiniband/rdma_cm").exists() {
+        return None;
     }
     let ib_dir = Path::new("/sys/class/infiniband");
     let entries = fs::read_dir(ib_dir).ok()?;

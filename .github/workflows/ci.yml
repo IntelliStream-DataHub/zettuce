@@ -13,6 +13,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # GitHub-hosted Azure VMs (including ARM64) can expose Accelerated Networking / MANA
+  # devices under /sys/class/infiniband that do not support RoCE RC QP loopback.
+  VALKEY_RDMA_SKIP: "1"
+
 jobs:
   ubuntu:
     name: ${{ matrix.name }}
