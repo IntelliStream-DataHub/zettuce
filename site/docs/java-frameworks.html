@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Spring Boot, Micronaut &amp; Quarkus — Zettuce Docs</title>
+<meta name="description" content="Production-optimized Zettuce setup for Spring Boot, Micronaut, and Quarkus: bounded ValkeyRdmaPool beans, pre-warming, virtual threads, non-blocking event-loop safety, health checks, and JVM flags.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>Zettuce</span></a>
+<nav class="topnav" id="topnav" aria-label="Main">
+<a href="../index.html">Home</a>
+<a href="index.html">Docs</a>
+<a href="clients.html" aria-current="page">Clients</a>
+<a href="benchmarks.html">Benchmarks</a>
+<a href="production.html">Production</a>
+<a class="gh" href="https://github.com/IntelliStream-DataHub/zettuce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a>
+</nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar">
+<nav aria-label="Documentation">
+<h2>Start</h2>
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="clients.html">Clients (Java, Rust, Python, C)</a></li>
+<li><a href="java-frameworks.html" aria-current="page">Spring Boot, Micronaut &amp; Quarkus</a></li>
+</ul>
+<h2>Performance &amp; Ops</h2>
+<ul>
+<li><a href="benchmarks.html">Benchmarks vs Lettuce</a></li>
+<li><a href="production.html">Production &amp; Security</a></li>
+</ul>
+</nav>
+</aside>
+
+<main id="main" class="doc">
+<h1>Spring Boot, Micronaut &amp; Quarkus</h1>
+<p class="lead">Production-optimized dependency injection, connection pooling, startup pre-warming, virtual-thread / worker isolation, health probes, and JVM tuning for <code>zettuce-java</code> (Java 22+ FFM).</p>
+
+<h2 id="prod-tuning">Production performance checklist</h2>
+<p>Unlike Lettuce (which multiplexes onto Netty event loops), each <code>ValkeyRdmaConnection</code> is a dedicated, single-owner native handle backed by an RDMA Queue Pair + pinned Memory Region (or a Linux <code>io_uring</code> ring). Follow five rules for peak throughput and minimal p99 tail latency:</p>
+<ul>
+<li><strong>Always inject a singleton <code>ValkeyRdmaPool</code>:</strong> Never share one <code>ValkeyRdmaConnection</code> across threads and never connect per request. Use <code>pool.execute(conn -&gt; ...)</code> so connections return on the lock-free <code>ConcurrentLinkedDeque</code> in <code>finally</code>.</li>
+<li><strong>Keep <code>maxTotal == maxIdle</code> and pre-warm at startup:</strong> Sizing <code>maxTotal = maxIdle = 2 × vCPU</code> (typically <code>16–64</code>) and pre-warming connections during application boot eliminates cold QP/MR registration, <code>AUTH</code>/<code>HELLO 3</code> handshake, and FFM JIT latency spikes on the first production requests.</li>
+<li><strong>Use hybrid spin by default:</strong> Set <code>busyPoll(false).spinMicros(50)</code> for multi-tenant microservices (~8–10 µs hot RTT with ~0% idle CPU). Reserve <code>busyPoll(true)</code> for CPU-pinned ultra-low-latency pods where <code>maxTotal</code> ≤ dedicated cores.</li>
+<li><strong>Never block Netty/Vert.x HTTP event loops:</strong> In Spring Boot enable virtual threads (<code>spring.threads.virtual.enabled=true</code>); in Micronaut annotate blocking routes with <code>@ExecuteOn(TaskExecutors.BLOCKING)</code>; in Quarkus use <code>@RunOnVirtualThread</code> or <code>@Blocking</code>.</li>
+<li><strong>Pipeline multi-key lookups with <code>conn.batch()</code>:</strong> Group related reads/writes inside one <code>pool.execute(...)</code> call so they flush in a single RDMA doorbell or a single <code>io_uring_enter()</code> syscall.</li>
+</ul>
+
+<div class="note">
+<p><strong>Required JVM flag:</strong> Always start the JVM with <code>--enable-native-access=ALL-UNNAMED</code> (Java 22+ FFM). On RDMA hosts, also ensure locked memory is unlimited (<code>LimitMEMLOCK=infinity</code> or <code>ulimit -l unlimited</code>).</p>
+</div>
+
+<h2 id="spring-boot">Spring Boot (3.x / 4.x)</h2>
+<p>Bind configuration via a Java record, expose a singleton <code>ValkeyRdmaPool</code> with <code>destroyMethod = "close"</code>, pre-warm the pool on startup, and export pool metrics to Micrometer/Actuator.</p>
+
+<pre><code class="language-yaml"># src/main/resources/application.yml
+spring:
+  threads:
+    virtual:
+      enabled: true   # Java 21+/25 virtual threads: ideal for synchronous FFM I/O
+
+zettuce:
+  host: 10.99.99.41
+  port: 6379
+  tcp-fallback-port: 6380
+  transport: AUTO     # RDMA | TCP | UNIX | AUTO
+  password: ${VALKEY_PASSWORD:}
+  database: 0
+  resp-version: 3
+  client-name: ${spring.application.name:orders-svc}
+  busy-poll: false
+  spin-micros: 50
+  connect-timeout: 3s
+  io-timeout: 2s
+  pool:
+    max-total: 32     # ~2x vCPU; equal to max-idle avoids reconnect churn
+    max-idle: 32
+    pre-warm: 16
+    borrow-timeout: 2s
+    idle-timeout: 5m</code></pre>
+
+<pre><code class="language-java">package com.example.cache;
+
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.binder.MeterBinder;
+import io.zettuce.*;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.boot.actuate.health.Health;
+import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import java.time.Duration;
+import java.util.ArrayList;
+
+@ConfigurationProperties(prefix = "zettuce")
+public record ZettuceProperties(
+        String host,
+        int port,
+        int tcpFallbackPort,
+        RdmaConnectionOptions.Transport transport,
+        String username,
+        String password,
+        int database,
+        int respVersion,
+        String clientName,
+        boolean busyPoll,
+        int spinMicros,
+        Duration connectTimeout,
+        Duration ioTimeout,
+        Pool pool) {
+
+    public record Pool(int maxTotal, int maxIdle, int preWarm, Duration borrowTimeout, Duration idleTimeout) {}
+}
+
+@Configuration(proxyBeanMethods = false)
+@EnableConfigurationProperties(ZettuceProperties.class)
+public class ZettuceConfig {
+
+    @Bean
+    public ValkeyRdmaClient valkeyRdmaClient(ZettuceProperties p) {
+        RdmaConnectionOptions.Builder b = RdmaConnectionOptions.builder()
+                .transport(p.transport() != null ? p.transport() : RdmaConnectionOptions.Transport.AUTO)
+                .tcpFallbackPort(p.tcpFallbackPort())
+                .database(p.database())
+                .respVersion(p.respVersion() == 3 ? 3 : 2)
+                .busyPoll(p.busyPoll())
+                .spinMicros(p.spinMicros())
+                .connectTimeout(p.connectTimeout() != null ? p.connectTimeout() : Duration.ofSeconds(3))
+                .ioTimeout(p.ioTimeout() != null ? p.ioTimeout() : Duration.ofSeconds(2))
+                .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY)
+                .maxRetries(2)
+                .retryBackoff(Duration.ofMillis(5));
+        if (p.password() != null &amp;&amp; !p.password().isEmpty()) {
+            if (p.username() != null &amp;&amp; !p.username().isEmpty()) {
+                b.auth(p.username(), p.password());
+            } else {
+                b.auth(p.password());
+            }
+        }
+        if (p.clientName() != null &amp;&amp; !p.clientName().isEmpty()) {
+            b.clientName(p.clientName());
+        }
+        RdmaConnectionOptions opts = b.build();
+        return opts.getTransport() == RdmaConnectionOptions.Transport.UNIX
+                ? ValkeyRdmaClient.createUnix(p.host(), opts)
+                : ValkeyRdmaClient.create(p.host(), p.port(), opts);
+    }
+
+    @Bean(destroyMethod = "close")
+    public ValkeyRdmaPool valkeyRdmaPool(ValkeyRdmaClient client, ZettuceProperties p) {
+        ZettuceProperties.Pool cfg = p.pool();
+        return new ValkeyRdmaPool(
+                client,
+                cfg.maxTotal(),
+                cfg.maxIdle(),
+                cfg.borrowTimeout(),
+                cfg.idleTimeout());
+    }
+
+    /** Pre-warm RDMA QPs / io_uring sockets and JIT FFM stubs before serving traffic. */
+    @Bean
+    public ApplicationRunner zettucePreWarmer(ValkeyRdmaPool pool, ZettuceProperties p) {
+        return args -&gt; {
+            int n = Math.min(p.pool().preWarm(), p.pool().maxTotal());
+            var held = new ArrayList&lt;ValkeyRdmaConnection&gt;(n);
+            try {
+                for (int i = 0; i &lt; n; i++) {
+                    ValkeyRdmaConnection c = pool.borrow();
+                    c.ping();
+                    held.add(c);
+                }
+            } finally {
+                held.forEach(pool::release);
+            }
+        };
+    }
+
+    @Bean
+    public HealthIndicator zettuceHealthIndicator(ValkeyRdmaPool pool) {
+        return () -&gt; {
+            try {
+                var snap = pool.execute(c -&gt; {
+                    c.ping();
+                    return c.metrics();
+                });
+                var pm = pool.metrics();
+                return Health.up()
+                        .withDetail("transport", snap.activeTransport().name())
+                        .withDetail("poolActive", pm.active())
+                        .withDetail("poolIdle", pm.idle())
+                        .withDetail("reconnects", snap.reconnects())
+                        .build();
+            } catch (Exception ex) {
+                return Health.down(ex).build();
+            }
+        };
+    }
+
+    @Bean
+    public MeterBinder zettuceMetrics(ValkeyRdmaPool pool) {
+        return registry -&gt; {
+            Gauge.builder("zettuce.pool.active", pool, p -&gt; p.metrics().active()).register(registry);
+            Gauge.builder("zettuce.pool.idle", pool, p -&gt; p.metrics().idle()).register(registry);
+            Gauge.builder("zettuce.pool.timeouts", pool, p -&gt; p.metrics().timeoutsTotal()).register(registry);
+        };
+    }
+}</code></pre>
+
+<p>Inject <code>ValkeyRdmaPool</code> into your Spring services and batch multi-key operations on one borrowed connection:</p>
+<pre><code class="language-java">@Service
+public class OrderCacheService {
+    private final ValkeyRdmaPool pool;
+
+    public OrderCacheService(ValkeyRdmaPool pool) {
+        this.pool = pool;
+    }
+
+    public String getStatus(String orderId) {
+        return pool.execute(c -&gt; c.get("order:" + orderId));
+    }
+
+    public java.util.List&lt;Object&gt; loadOrderSnapshot(String orderId, String userId) {
+        return pool.execute(c -&gt; {
+            ValkeyRdmaBatch batch = c.batch();
+            batch.get("order:" + orderId);
+            batch.get("user:" + userId);
+            return batch.execute();   // 1 RDMA doorbell or 1 io_uring syscall
+        });
+    }
+}</code></pre>
+
+<h2 id="micronaut">Micronaut (4.x)</h2>
+<p>Use a <code>@Factory</code> with <code>@Singleton @Bean(preDestroy = "close")</code>, pre-warm on <code>StartupEvent</code>, and offload synchronous Zettuce calls off Netty's HTTP event-loop threads via <code>@ExecuteOn(TaskExecutors.BLOCKING)</code>.</p>
+
+<pre><code class="language-yaml"># src/main/resources/application.yml
+zettuce:
+  host: 10.99.99.41
+  port: 6379
+  tcp-fallback-port: 6380
+  transport: AUTO
+  password: ${VALKEY_PASSWORD:}
+  resp-version: 3
+  client-name: ${micronaut.application.name:orders-mn}
+  spin-micros: 50
+  max-total: 32
+  max-idle: 32
+  pre-warm: 16
+  borrow-timeout: 2s
+  idle-timeout: 5m
+
+micronaut:
+  executors:
+    blocking:
+      type: virtual   # Uses JDK 22+/25 virtual threads for @ExecuteOn(BLOCKING)</code></pre>
+
+<pre><code class="language-java">package com.example.cache;
+
+import io.micronaut.context.annotation.Bean;
+import io.micronaut.context.annotation.ConfigurationProperties;
+import io.micronaut.context.annotation.Factory;
+import io.micronaut.context.event.StartupEvent;
+import io.micronaut.http.annotation.Controller;
+import io.micronaut.http.annotation.Get;
+import io.micronaut.runtime.event.annotation.EventListener;
+import io.micronaut.scheduling.TaskExecutors;
+import io.micronaut.scheduling.annotation.ExecuteOn;
+import io.zettuce.*;
+import jakarta.inject.Singleton;
+
+import java.time.Duration;
+import java.util.ArrayList;
+
+@ConfigurationProperties("zettuce")
+public class ZettuceConfig {
+    private String host = "127.0.0.1";
+    private int port = 6379;
+    private int tcpFallbackPort = 6380;
+    private RdmaConnectionOptions.Transport transport = RdmaConnectionOptions.Transport.AUTO;
+    private String password = "";
+    private int respVersion = 3;
+    private String clientName = "micronaut-svc";
+    private boolean busyPoll = false;
+    private int spinMicros = 50;
+    private int maxTotal = 32;
+    private int maxIdle = 32;
+    private int preWarm = 16;
+    private Duration borrowTimeout = Duration.ofSeconds(2);
+    private Duration idleTimeout = Duration.ofMinutes(5);
+    // standard getters &amp; setters omitted for brevity
+}
+
+@Factory
+public class ZettuceFactory {
+
+    @Singleton
+    public ValkeyRdmaClient valkeyRdmaClient(ZettuceConfig cfg) {
+        RdmaConnectionOptions.Builder b = RdmaConnectionOptions.builder()
+                .transport(cfg.getTransport())
+                .tcpFallbackPort(cfg.getTcpFallbackPort())
+                .respVersion(cfg.getRespVersion())
+                .clientName(cfg.getClientName())
+                .busyPoll(cfg.isBusyPoll())
+                .spinMicros(cfg.getSpinMicros())
+                .connectTimeout(Duration.ofSeconds(3))
+                .ioTimeout(Duration.ofSeconds(2))
+                .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY);
+        if (cfg.getPassword() != null &amp;&amp; !cfg.getPassword().isEmpty()) {
+            b.auth(cfg.getPassword());
+        }
+        RdmaConnectionOptions opts = b.build();
+        return opts.getTransport() == RdmaConnectionOptions.Transport.UNIX
+                ? ValkeyRdmaClient.createUnix(cfg.getHost(), opts)
+                : ValkeyRdmaClient.create(cfg.getHost(), cfg.getPort(), opts);
+    }
+
+    @Singleton
+    @Bean(preDestroy = "close")
+    public ValkeyRdmaPool valkeyRdmaPool(ValkeyRdmaClient client, ZettuceConfig cfg) {
+        return new ValkeyRdmaPool(
+                client, cfg.getMaxTotal(), cfg.getMaxIdle(),
+                cfg.getBorrowTimeout(), cfg.getIdleTimeout());
+    }
+}
+
+@Singleton
+public class ZettuceWarmer {
+    private final ValkeyRdmaPool pool;
+    private final ZettuceConfig cfg;
+
+    public ZettuceWarmer(ValkeyRdmaPool pool, ZettuceConfig cfg) {
+        this.pool = pool;
+        this.cfg = cfg;
+    }
+
+    @EventListener
+    void onStartup(StartupEvent event) {
+        int n = Math.min(cfg.getPreWarm(), cfg.getMaxTotal());
+        var held = new ArrayList&lt;ValkeyRdmaConnection&gt;(n);
+        try {
+            for (int i = 0; i &lt; n; i++) {
+                ValkeyRdmaConnection c = pool.borrow();
+                c.ping();
+                held.add(c);
+            }
+        } finally {
+            held.forEach(pool::release);
+        }
+    }
+}
+
+@Controller("/orders")
+public class OrderController {
+    private final ValkeyRdmaPool pool;
+
+    public OrderController(ValkeyRdmaPool pool) {
+        this.pool = pool;
+    }
+
+    @Get("/{id}")
+    @ExecuteOn(TaskExecutors.BLOCKING)   // Keeps Micronaut Netty event-loop threads non-blocking
+    public String getOrder(String id) {
+        return pool.execute(c -&gt; c.get("order:" + id));
+    }
+}</code></pre>
+
+<h2 id="quarkus">Quarkus (3.x)</h2>
+<p>Use SmallRye <code>@ConfigMapping</code>, an <code>@ApplicationScoped</code> CDI producer with <code>@Disposes</code> for deterministic QP/MR cleanup, <code>@Startup</code> pre-warming, SmallRye <code>@Readiness</code> health checks, and <code>@RunOnVirtualThread</code> on REST endpoints so Quarkus's Vert.x event loop is never blocked.</p>
+
+<pre><code class="language-properties"># src/main/resources/application.properties
+zettuce.host=10.99.99.41
+zettuce.port=6379
+zettuce.tcp-fallback-port=6380
+zettuce.transport=AUTO
+zettuce.password=${VALKEY_PASSWORD:}
+zettuce.resp-version=3
+zettuce.client-name=orders-quarkus
+zettuce.busy-poll=false
+zettuce.spin-micros=50
+zettuce.pool.max-total=32
+zettuce.pool.max-idle=32
+zettuce.pool.pre-warm=16
+zettuce.pool.borrow-timeout=PT2S
+zettuce.pool.idle-timeout=PT5M</code></pre>
+
+<pre><code class="language-java">package com.example.cache;
+
+import io.quarkus.runtime.StartupEvent;
+import io.smallrye.common.annotation.RunOnVirtualThread;
+import io.smallrye.config.ConfigMapping;
+import io.smallrye.config.WithDefault;
+import io.zettuce.*;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.event.Observes;
+import jakarta.enterprise.inject.Disposes;
+import jakarta.enterprise.inject.Produces;
+import jakarta.inject.Inject;
+import jakarta.inject.Singleton;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import org.eclipse.microprofile.health.HealthCheck;
+import org.eclipse.microprofile.health.HealthCheckResponse;
+import org.eclipse.microprofile.health.Readiness;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Optional;
+
+@ConfigMapping(prefix = "zettuce")
+public interface ZettuceConfig {
+    @WithDefault("127.0.0.1") String host();
+    @WithDefault("6379") int port();
+    @WithDefault("6380") int tcpFallbackPort();
+    @WithDefault("AUTO") RdmaConnectionOptions.Transport transport();
+    Optional&lt;String&gt; password();
+    @WithDefault("3") int respVersion();
+    @WithDefault("quarkus-svc") String clientName();
+    @WithDefault("false") boolean busyPoll();
+    @WithDefault("50") int spinMicros();
+    Pool pool();
+
+    interface Pool {
+        @WithDefault("32") int maxTotal();
+        @WithDefault("32") int maxIdle();
+        @WithDefault("16") int preWarm();
+        @WithDefault("PT2S") Duration borrowTimeout();
+        @WithDefault("PT5M") Duration idleTimeout();
+    }
+}
+
+@ApplicationScoped
+public class ZettuceProducer {
+
+    @Inject
+    ZettuceConfig cfg;
+
+    @Produces
+    @Singleton
+    public ValkeyRdmaPool createPool() {
+        RdmaConnectionOptions.Builder b = RdmaConnectionOptions.builder()
+                .transport(cfg.transport())
+                .tcpFallbackPort(cfg.tcpFallbackPort())
+                .respVersion(cfg.respVersion())
+                .clientName(cfg.clientName())
+                .busyPoll(cfg.busyPoll())
+                .spinMicros(cfg.spinMicros())
+                .connectTimeout(Duration.ofSeconds(3))
+                .ioTimeout(Duration.ofSeconds(2))
+                .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY);
+        cfg.password().filter(s -&gt; !s.isEmpty()).ifPresent(b::auth);
+
+        RdmaConnectionOptions opts = b.build();
+        ValkeyRdmaClient client = opts.getTransport() == RdmaConnectionOptions.Transport.UNIX
+                ? ValkeyRdmaClient.createUnix(cfg.host(), opts)
+                : ValkeyRdmaClient.create(cfg.host(), cfg.port(), opts);
+
+        return new ValkeyRdmaPool(
+                client,
+                cfg.pool().maxTotal(),
+                cfg.pool().maxIdle(),
+                cfg.pool().borrowTimeout(),
+                cfg.pool().idleTimeout());
+    }
+
+    void closePool(@Disposes ValkeyRdmaPool pool) {
+        pool.close();
+    }
+
+    void onStart(@Observes StartupEvent ev, ValkeyRdmaPool pool) {
+        int n = Math.min(cfg.pool().preWarm(), cfg.pool().maxTotal());
+        var held = new ArrayList&lt;ValkeyRdmaConnection&gt;(n);
+        try {
+            for (int i = 0; i &lt; n; i++) {
+                ValkeyRdmaConnection c = pool.borrow();
+                c.ping();
+                held.add(c);
+            }
+        } finally {
+            held.forEach(pool::release);
+        }
+    }
+}
+
+@Readiness
+@ApplicationScoped
+public class ZettuceReadinessCheck implements HealthCheck {
+    @Inject
+    ValkeyRdmaPool pool;
+
+    @Override
+    public HealthCheckResponse call() {
+        try {
+            var m = pool.execute(c -&gt; {
+                c.ping();
+                return c.metrics();
+            });
+            return HealthCheckResponse.named("zettuce")
+                    .up()
+                    .withData("transport", m.activeTransport().name())
+                    .withData("reconnects", m.reconnects())
+                    .build();
+        } catch (Exception e) {
+            return HealthCheckResponse.named("zettuce").down().withData("error", e.getMessage()).build();
+        }
+    }
+}
+
+@Path("/orders")
+public class OrderResource {
+    @Inject
+    ValkeyRdmaPool pool;
+
+    @GET
+    @Path("/{id}")
+    @RunOnVirtualThread   // Never blocks Quarkus Vert.x event-loop threads
+    public String getOrder(@PathParam("id") String id) {
+        return pool.execute(c -&gt; c.get("order:" + id));
+    }
+}</code></pre>
+
+<div class="note">
+<p><strong>Quarkus note:</strong> Zettuce relies on Java 22+ Panama FFM (<code>java.lang.foreign</code>) and bundled <code>libvalkey_rdma_ffm.so</code> on Linux, so run Quarkus in <strong>JVM mode</strong> (<code>fast-jar</code> on JDK 22+/25 with <code>--enable-native-access=ALL-UNNAMED</code>) rather than GraalVM native-image.</p>
+</div>
+
+<h2 id="cluster-and-jvm">Cluster bean &amp; production JVM flags</h2>
+<p>For Valkey/Redis Cluster deployments, register a singleton <code>ValkeyRdmaClusterClient</code> (which is already thread-safe internally and handles <code>MOVED</code>/<code>ASK</code>/<code>TRYAGAIN</code> slot routing) with <code>destroyMethod = "close"</code> / <code>@Disposes</code>:</p>
+<pre><code class="language-java">// Works identically as a @Bean (Spring), @Singleton @Bean(preDestroy="close") (Micronaut), or @Produces @Singleton (Quarkus)
+RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+        .transport(RdmaConnectionOptions.Transport.AUTO)
+        .rdmaPortOffset(100)       // e.g. cluster announces TCP 7001, RDMA listens on 7101
+        .respVersion(3)
+        .spinMicros(50)
+        .build();
+
+ValkeyRdmaClusterClient cluster = ValkeyRdmaClusterClient.connect("10.99.99.41", 7001, opts);</code></pre>
+
+<p>Recommended production JVM flags for Spring Boot, Micronaut, and Quarkus containers on Linux (JDK 25):</p>
+<pre><code class="language-sh">java \
+  --enable-native-access=ALL-UNNAMED \
+  -XX:+UseZGC \
+  -XX:+AlwaysPreTouch \
+  -Xms2g -Xmx2g \
+  -jar app.jar</code></pre>
+<ul>
+<li><code>--enable-native-access=ALL-UNNAMED</code>: Required for Java 22+ FFM native calls into <code>libvalkey_rdma_ffm.so</code> without warnings.</li>
+<li><code>-XX:+UseZGC</code> + <code>-XX:+AlwaysPreTouch</code>: Keeps JVM GC pauses sub-millisecond so they never mask Zettuce's ~8 µs RDMA / ~24 µs <code>io_uring</code> TCP tail latency.</li>
+<li><strong>Container limits:</strong> Keep <code>maxTotal</code> bounded so pinned RDMA memory (<code>~2.2 MiB × maxTotal</code>) stays comfortably inside <code>RLIMIT_MEMLOCK</code>.</li>
+</ul>
+
+<nav class="pager" aria-label="Previous and next page">
+<a href="clients.html"><span>Previous</span>Clients (Java, Rust, Python, C)</a>
+<a class="next" href="benchmarks.html"><span>Next</span>Benchmarks vs Lettuce</a>
+</nav>
+</main>
+</div>
+
+<footer class="site">
+<div class="footer-in">
+<p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> Zettuce</p>
+<p>Open source under the <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>. Source code, issues, and releases on <a href="https://github.com/IntelliStream-DataHub/zettuce">GitHub</a>.</p>
+</div>
+</footer>
+</body>
+</html>

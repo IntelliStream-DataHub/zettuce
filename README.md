@@ -1,6 +1,6 @@
 # Zettuce (Zero-Copy Lettuce)
 
-**[Website & Documentation](https://intellistream-datahub.github.io/zettuce/)** · **[Client Guides](https://intellistream-datahub.github.io/zettuce/docs/clients.html)** · **[Benchmarks](https://intellistream-datahub.github.io/zettuce/docs/benchmarks.html)** · **[Production Guide](https://intellistream-datahub.github.io/zettuce/docs/production.html)**
+**[Website & Documentation](https://intellistream-datahub.github.io/zettuce/)** · **[Client Guides](https://intellistream-datahub.github.io/zettuce/docs/clients.html)** · **[Spring Boot / Micronaut / Quarkus](https://intellistream-datahub.github.io/zettuce/docs/java-frameworks.html)** · **[Benchmarks](https://intellistream-datahub.github.io/zettuce/docs/benchmarks.html)** · **[Production Guide](https://intellistream-datahub.github.io/zettuce/docs/production.html)**
 
 **Zettuce** is a high-performance, modern alternative to the Java **Lettuce** library for **Valkey** and **Redis**.
 
