@@ -42,6 +42,14 @@ public final class ValkeyRdmaClient {
         return new ValkeyRdmaClient(socketPath, 0, options);
     }
 
+    public static boolean isNativeAvailable() {
+        return RdmaNative.isNativeAvailable();
+    }
+
+    public static boolean isRdmaAvailable() {
+        return RdmaNative.isRdmaAvailable();
+    }
+
     public static boolean isAvailable() {
         return RdmaNative.isAvailable();
     }

@@ -21,7 +21,7 @@ public final class ValkeyRdmaBatch {
     }
 
     public ValkeyRdmaBatch ping() {
-        RdmaEngineNative.batchAddPing(connection.nativeHandle());
+        connection.batchAddPing();
         count++;
         return this;
     }

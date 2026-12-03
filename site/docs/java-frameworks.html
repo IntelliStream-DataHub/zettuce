@@ -65,6 +65,30 @@
 <p><strong>Required JVM flag:</strong> Always start the JVM with <code>--enable-native-access=ALL-UNNAMED</code> (Java 22+ FFM). On RDMA hosts, also ensure locked memory is unlimited (<code>LimitMEMLOCK=infinity</code> or <code>ulimit -l unlimited</code>).</p>
 </div>
 
+<h2 id="sync-vs-async">Sync pool vs. async <code>CompletableFuture</code> overhead</h2>
+<p>To get the lowest possible latency in Spring Boot, Micronaut, and Quarkus, understand exactly what each threading layer costs. Measured across two physical AlmaLinux 10.3 servers (OpenJDK 25, <code>GET 64B</code>, 50k ops per case against the lightweight C11 RDMA/<code>epoll</code> mock server to isolate client + fabric overhead):</p>
+
+<table>
+<thead>
+<tr><th>Execution pattern</th><th>56G InfiniBand RDMA</th><th>Native <code>io_uring</code> TCP</th><th>When to use</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Direct <code>conn.get()</code></strong> (sync)</td><td><strong>2.76 µs</strong> p50 / 3.91 µs p99</td><td><strong>34.11 µs</strong> p50</td><td>Dedicated single-threaded worker / benchmark</td></tr>
+<tr><td><strong><code>pool.execute(...)</code></strong> (sync, caller thread)</td><td><strong>2.84 µs</strong> p50 / 3.88 µs p99</td><td><strong>32.73 µs</strong> p50</td><td><strong>Default &amp; fastest</strong> — Spring MVC, Micronaut <code>@ExecuteOn(BLOCKING)</code>, Quarkus <code>@RunOnVirtualThread</code></td></tr>
+<tr><td><strong><code>pool.async()</code></strong> (Virtual Threads, c=1)</td><td><strong>6.82 µs</strong> p50 / 8.55 µs p99</td><td><strong>39.20 µs</strong> p50</td><td><strong>Async event-loop callers</strong> (Micronaut Netty filters/stores, Spring WebFlux, reactive Quarkus)</td></tr>
+<tr><td><strong><code>pool.async(FixedThreadPool)</code></strong> (c=1)</td><td>11.82 µs p50 / 64.38 µs p99</td><td>116.0 µs p50</td><td>Avoid for bursty/low-concurrency latency (idle OS thread futex/C-state wake penalty)</td></tr>
+<tr><td><strong>16-thread sync <code>pool.execute(...)</code></strong></td><td><strong>925,876 ops/s</strong></td><td><strong>195,662 ops/s</strong></td><td>Maximum sustained throughput with zero per-op future handoff</td></tr>
+<tr><td><strong>32 in-flight <code>pool.async()</code></strong></td><td><strong>391,318 ops/s</strong> (VT)</td><td><strong>146,573 ops/s</strong> (VT)</td><td>High-fanout non-blocking <code>CompletableFuture</code> callers</td></tr>
+</tbody>
+</table>
+
+<ul>
+<li><strong>Zero-overhead rule for blocking/virtual endpoints:</strong> <code>ValkeyRdmaPool.execute(...)</code> adds essentially zero overhead (~0.08 µs over a raw connection). In <strong>Spring Boot MVC</strong> (with <code>spring.threads.virtual.enabled=true</code>), <strong>Micronaut</strong> controllers annotated with <code>@ExecuteOn(TaskExecutors.BLOCKING)</code>, and <strong>Quarkus</strong> <code>@RunOnVirtualThread</code> / <code>@Blocking</code> routes, always call <code>pool.execute(...)</code> synchronously. Never bounce to <code>ValkeyRdmaAsyncCommands</code> from an already-offloaded thread—that pays a redundant thread handoff.</li>
+<li><strong>Event-loop-safe rule for reactive / Netty / Vert.x callers:</strong> If a service (such as an async session store, Netty HTTP filter, WebSocket handler, or Spring WebFlux chain) is invoked directly on an event-loop thread and must return a <code>CompletableFuture</code>, use <code>ValkeyRdmaAsyncCommands</code> backed by <strong>virtual threads</strong> (<code>pool.async()</code> or Micronaut <code>executors.blocking.type: virtual</code>). You never risk stalling the Netty/Vert.x event loop on slow responses or failovers, and virtual-thread dispatch adds only ~4–5 µs p50 (vs. 10–80 µs on idle fixed OS thread pools).</li>
+<li><strong>Amortize multi-command flows into one handoff:</strong> Instead of chaining <code>async.get(k).thenCompose(v -&gt; async.expire(k, ttl))</code> (2 thread hops + 2 pool borrows), use <code>async.withConnection(c -&gt; { ... })</code> or <code>async.executeBatch(b -&gt; { ... })</code> so you pay only one dispatch and one borrow per logical operation.</li>
+<li><strong>No <code>librdmacm1</code>/<code>libibverbs1</code> required for TCP/Unix, plus automatic dev fallback:</strong> Linux containers without RDMA packages run natively on C11 <code>io_uring</code>/<code>epoll</code> (<code>Zettuce.isNativeAvailable() == true</code>, <code>Zettuce.isRdmaAvailable() == false</code>). On macOS/Windows developer workstations or older-glibc hosts, <code>zettuce-java</code> automatically falls back to a zero-dependency pure-Java TCP/Unix RESP2/RESP3 backend for <code>TCP</code>, <code>AUTO</code>, and <code>UNIX</code> transports.</li>
+</ul>
+
 <h2 id="spring-boot">Spring Boot (3.x / 4.x)</h2>
 <p>Bind configuration via a Java record, expose a singleton <code>ValkeyRdmaPool</code> with <code>destroyMethod = "close"</code>, pre-warm the pool on startup, and export pool metrics to Micrometer/Actuator.</p>
 
@@ -283,10 +307,13 @@ import io.micronaut.runtime.event.annotation.EventListener;
 import io.micronaut.scheduling.TaskExecutors;
 import io.micronaut.scheduling.annotation.ExecuteOn;
 import ai.intellistream.zettuce.*;
+import jakarta.inject.Named;
 import jakarta.inject.Singleton;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 
 @ConfigurationProperties("zettuce")
 public class ZettuceConfig {
@@ -338,6 +365,15 @@ public class ZettuceFactory {
                 client, cfg.getMaxTotal(), cfg.getMaxIdle(),
                 cfg.getBorrowTimeout(), cfg.getIdleTimeout());
     }
+
+    @Singleton
+    public ValkeyRdmaAsyncCommands valkeyAsyncCommands(
+            ValkeyRdmaPool pool,
+            @Named(TaskExecutors.BLOCKING) ExecutorService blockingExecutor) {
+        // Shared thread-safe CompletableFuture facade; borrows/runs on Micronaut's blocking executor
+        // so Netty event-loop threads are never blocked.
+        return pool.async(blockingExecutor);
+    }
 }
 
 @Singleton
@@ -369,15 +405,30 @@ public class ZettuceWarmer {
 @Controller("/orders")
 public class OrderController {
     private final ValkeyRdmaPool pool;
+    private final ValkeyRdmaAsyncCommands async;
 
-    public OrderController(ValkeyRdmaPool pool) {
+    public OrderController(ValkeyRdmaPool pool, ValkeyRdmaAsyncCommands async) {
         this.pool = pool;
+        this.async = async;
     }
 
     @Get("/{id}")
-    @ExecuteOn(TaskExecutors.BLOCKING)   // Keeps Micronaut Netty event-loop threads non-blocking
+    @ExecuteOn(TaskExecutors.BLOCKING)   // Fastest path: single dispatch onto virtual blocking executor (~2.8 us RDMA p50)
     public String getOrder(String id) {
         return pool.execute(c -&gt; c.get("order:" + id));
+    }
+
+    @Get("/{id}/async")
+    public CompletableFuture&lt;String&gt; getOrderAsync(String id) {
+        // Use when called directly from Netty event-loop threads (e.g., async filters or CompletableFuture stores).
+        // Group multi-command flows inside async.withConnection(...) or async.executeBatch(...) to pay the ~4 us handoff once.
+        return async.withConnection(c -&gt; {
+            String val = c.get("order:" + id);
+            if (val != null) {
+                c.expire("order:" + id, 300);
+            }
+            return val;
+        });
     }
 }</code></pre>
 

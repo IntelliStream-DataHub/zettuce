@@ -9,17 +9,22 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Zero-dependency accuracy, boundary, fragmentation, binary-safety, and chaos test suite for zettuce-java.
@@ -29,6 +34,12 @@ public class ZettuceAccuracyTests {
     public static void main(String[] args) throws Exception {
         System.out.println("=== Zettuce-Java Accuracy & Chaos Test Suite ===");
         testCrc16Exhaustive();
+
+        try (EmbeddedMockValkeyTcpServer tcpServer = new EmbeddedMockValkeyTcpServer()) {
+            testTcpAndAutoMode(tcpServer.port());
+            testPureJavaTcpFallback(tcpServer.port());
+            testPoolAsyncCommandsOnBlockingExecutor(tcpServer.port());
+        }
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -65,14 +76,176 @@ public class ZettuceAccuracyTests {
         boolean[] seen = new boolean[16384];
         int unique = 0;
         for (int i = 0; i < 200_000 && unique < 16384; i++) {
-            int s = Zettuce.keySlot("java-slot-" + i);
+            String k = "java-slot-" + i;
+            int s = Zettuce.keySlot(k);
+            int javaSlot = ValkeyRdmaClusterClient.keySlotJava(k.getBytes(StandardCharsets.UTF_8));
+            check("native/java CRC16 parity", s == javaSlot);
             if (!seen[s]) {
                 seen[s] = true;
                 unique++;
             }
         }
         check("all 16384 slots reachable", unique == 16384);
-        System.out.println("  [PASS] testCrc16Exhaustive (all 16,384 slots covered)");
+        check("java hash-tag parity",
+                ValkeyRdmaClusterClient.keySlotJava("u:{42}:a".getBytes(StandardCharsets.UTF_8))
+                        == ValkeyRdmaClusterClient.keySlotJava("u:{42}:b".getBytes(StandardCharsets.UTF_8)));
+        System.out.println("  [PASS] testCrc16Exhaustive (all 16,384 slots + pure-Java parity covered)");
+    }
+
+    private static void testTcpAndAutoMode(int port) {
+        if (Boolean.getBoolean("zettuce.disable.rdma")) {
+            check("native engine available even without RDMA verbs", Zettuce.isNativeAvailable());
+            check("RDMA verbs reported unavailable when disabled", !Zettuce.isRdmaAvailable() && !Zettuce.isAvailable());
+            boolean rdmaThrew = false;
+            try (ValkeyRdmaConnection ignored = Zettuce.connect("127.0.0.1", port, RdmaConnectionOptions.defaults())) {
+                // should fail because RDMA verbs are disabled
+            } catch (RdmaException expected) {
+                rdmaThrew = true;
+            }
+            check("explicit Transport.RDMA throws RdmaException when RDMA unavailable", rdmaThrew);
+        }
+
+        try (ValkeyRdmaConnection tcp = Zettuce.connectTcp("127.0.0.1", port)) {
+            check("TCP activeTransport", tcp.activeTransport() == RdmaConnectionOptions.Transport.TCP);
+            check("TCP PING", "PONG".equals(tcp.ping()));
+            check("TCP SET", "OK".equals(tcp.set("tcp:k1", "v1")));
+            check("TCP GET", "v1".equals(tcp.get("tcp:k1")));
+            check("TCP pingBurst", tcp.pingBurst(8) == 8);
+        }
+
+        try (ValkeyRdmaConnection auto = Zettuce.connectAuto("127.0.0.1", 1, port)) {
+            check("AUTO falls back to TCP", auto.activeTransport() == RdmaConnectionOptions.Transport.TCP);
+            check("AUTO PING", "PONG".equals(auto.ping()));
+            check("AUTO GET", "v1".equals(auto.get("tcp:k1")));
+        }
+        System.out.println("  [PASS] testTcpAndAutoMode (rdmaAvailable=" + Zettuce.isRdmaAvailable()
+                + ", nativeAvailable=" + Zettuce.isNativeAvailable() + ")");
+    }
+
+    private static void testPureJavaTcpFallback(int port) {
+        String prev = System.getProperty("zettuce.force.java.fallback");
+        System.setProperty("zettuce.force.java.fallback", "true");
+        try {
+            boolean rdmaRejected = false;
+            try (ValkeyRdmaConnection ignored = Zettuce.connect("127.0.0.1", port, RdmaConnectionOptions.defaults())) {
+                // explicit RDMA must fail in pure-Java fallback mode
+            } catch (RdmaException expected) {
+                rdmaRejected = true;
+            }
+            check("fallback rejects explicit RDMA", rdmaRejected);
+
+            RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.AUTO)
+                    .tcpFallbackPort(port)
+                    .respVersion(3)
+                    .clientName("java-fallback-test")
+                    .build();
+            try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", 1, opts)) {
+                check("fallback activeTransport == TCP", c.activeTransport() == RdmaConnectionOptions.Transport.TCP);
+                check("fallback PING", "PONG".equals(c.ping()));
+                check("fallback SET", "OK".equals(c.set("fb:k", "hello")));
+                check("fallback GET", "hello".equals(c.get("fb:k")));
+                check("fallback GET missing", c.get("fb:missing") == null);
+                check("fallback SETEX", "OK".equals(c.setEx("fb:ttl", 30, "v")));
+                check("fallback SETNX existing", !c.setNx("fb:k", "other"));
+                check("fallback SETNX fresh", c.setNx("fb:nx", "first"));
+                check("fallback INCRBY", c.incrBy("fb:cnt", 5) == 5L);
+                check("fallback INCR", c.incr("fb:cnt") == 6L);
+                check("fallback HSET", c.hset("fb:h", "f1", "v1") == 1L);
+                check("fallback HGET", "v1".equals(c.hget("fb:h", "f1")));
+                check("fallback HGETALL", "v1".equals(c.hgetAll("fb:h").get("f1")));
+                check("fallback MSET", "OK".equals(c.mset(Map.of("fb:m1", "a", "fb:m2", "b"))));
+                check("fallback MGET", List.of("a", "b").equals(c.mget("fb:m1", "fb:m2")));
+
+                byte[] binKey = new byte[] { 'b', 0, '\r', '\n', '$', (byte) 0xFF };
+                byte[] binVal = new byte[] { 0, 1, 2, '\r', '\n', '-', 'E', 'R', 'R', (byte) 0xFE };
+                check("fallback setBytes", "OK".equals(c.setBytes(binKey, binVal)));
+                check("fallback getBytes exact", Arrays.equals(binVal, c.getBytes(binKey)));
+
+                check("fallback MULTI", "OK".equals(c.multi()));
+                check("fallback inTransaction", c.inTransaction());
+                c.execute("SET", "fb:tx", "txval");
+                c.execute("GET", "fb:tx");
+                List<Object> txRes = c.exec();
+                check("fallback !inTransaction", !c.inTransaction());
+                check("fallback EXEC result", txRes.size() == 2 && "txval".equals(txRes.get(1)));
+
+                ValkeyRdmaBatch batch = c.batch();
+                batch.ping().set("fb:b1", "bv1").get("fb:b1");
+                List<Object> batchRes = batch.execute();
+                check("fallback batch size", batchRes.size() == 3);
+                check("fallback batch values", "PONG".equals(batchRes.get(0)) && "bv1".equals(batchRes.get(2)));
+                check("fallback pingBurst", c.pingBurst(12) == 12);
+
+                c.reconnect();
+                check("fallback post-reconnect GET", "bv1".equals(c.get("fb:b1")));
+                check("fallback DEL", c.del("fb:b1") == 1L);
+                ValkeyRdmaConnection.Metrics m = c.metrics();
+                check("fallback metrics tracked", m.commandsTotal() > 15 && m.reconnects() == 1 && m.txBytes() > 0);
+            }
+            System.out.println("  [PASS] testPureJavaTcpFallback (RESP2/3, binary, MULTI/EXEC, batch, reconnect, metrics)");
+        } finally {
+            if (prev == null) {
+                System.clearProperty("zettuce.force.java.fallback");
+            } else {
+                System.setProperty("zettuce.force.java.fallback", prev);
+            }
+        }
+    }
+
+    private static void testPoolAsyncCommandsOnBlockingExecutor(int port) throws Exception {
+        AtomicInteger threadIds = new AtomicInteger();
+        ExecutorService blockingExec = Executors.newFixedThreadPool(4, r -> {
+            Thread t = new Thread(r, "zettuce-blocking-" + threadIds.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+        String callerThread = Thread.currentThread().getName();
+        Set<String> workerThreads = ConcurrentHashMap.newKeySet();
+
+        try (ValkeyRdmaPool pool = Zettuce.pool("127.0.0.1", port, 4, RdmaConnectionOptions.tcp())) {
+            ValkeyRdmaAsyncCommands async = pool.async(blockingExec);
+            check("async PING", "PONG".equals(async.ping().get(5, TimeUnit.SECONDS)));
+            check("async SET", "OK".equals(async.set("async:k", "val").get(5, TimeUnit.SECONDS)));
+            check("async GET", "val".equals(async.get("async:k").get(5, TimeUnit.SECONDS)));
+
+            int n = 64;
+            List<CompletableFuture<Long>> futs = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                futs.add(async.withConnection(conn -> {
+                    workerThreads.add(Thread.currentThread().getName());
+                    return conn.incr("async:counter");
+                }));
+            }
+            Set<Long> vals = new HashSet<>();
+            for (CompletableFuture<Long> f : futs) {
+                vals.add(f.get(10, TimeUnit.SECONDS));
+            }
+            check("64 unique concurrent async INCRs", vals.size() == n);
+            check("never executed on caller thread", !workerThreads.contains(callerThread));
+            for (String tn : workerThreads) {
+                check("executed on blocking executor thread: " + tn, tn.startsWith("zettuce-blocking-"));
+            }
+
+            List<Object> batchRes = async.executeBatch(b -> b.set("async:b", "ok").get("async:b")).get(5, TimeUnit.SECONDS);
+            check("async executeBatch", batchRes.size() == 2 && "ok".equals(batchRes.get(1)));
+
+            ValkeyRdmaPool.PoolMetrics pm = async.poolMetrics();
+            check("zero active permits leaked", pm.active() == 0);
+            check("pool borrowed total >= 64", pm.borrowedTotal() >= n);
+
+            pool.close();
+            boolean failedAfterClose = false;
+            try {
+                async.ping().join();
+            } catch (Exception expected) {
+                failedAfterClose = true;
+            }
+            check("async on closed pool fails cleanly", failedAfterClose);
+        } finally {
+            blockingExec.shutdownNow();
+        }
+        System.out.println("  [PASS] testPoolAsyncCommandsOnBlockingExecutor (64 concurrent futures off caller thread)");
     }
 
     private static void testBinaryEmptyVsNullAndUtf8(String host, int port) {

@@ -73,11 +73,15 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     }
 
     /**
-     * Compute the Valkey Cluster hash slot (0..16383) via C CRC16-CCITT (respecting {@code {hash-tag}}).
+     * Compute the Valkey Cluster hash slot (0..16383) via C CRC16-CCITT (or pure-Java fallback when native library is
+     * unavailable), respecting {@code {hash-tag}}.
      */
     public static int keySlot(String key) {
         Preconditions.notNull(key, "Key must not be null");
         byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+        if (!RdmaNative.isNativeAvailable()) {
+            return keySlotJava(bytes);
+        }
         try (Arena a = Arena.ofConfined()) {
             MemorySegment seg = a.allocate(Math.max(1, bytes.length));
             if (bytes.length > 0) {
@@ -85,6 +89,37 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             }
             return RdmaEngineNative.keySlot(seg, bytes.length);
         }
+    }
+
+    static int keySlotJava(byte[] key) {
+        int start = 0;
+        int end = key.length;
+        for (int i = 0; i < key.length; i++) {
+            if (key[i] == '{') {
+                for (int j = i + 1; j < key.length; j++) {
+                    if (key[j] == '}') {
+                        if (j > i + 1) {
+                            start = i + 1;
+                            end = j;
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        int crc = 0;
+        for (int i = start; i < end; i++) {
+            crc ^= (key[i] & 0xFF) << 8;
+            for (int bit = 0; bit < 8; bit++) {
+                if ((crc & 0x8000) != 0) {
+                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
+                } else {
+                    crc = (crc << 1) & 0xFFFF;
+                }
+            }
+        }
+        return crc & 0x3FFF;
     }
 
     public int nodeCount() {

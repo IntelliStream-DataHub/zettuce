@@ -9,6 +9,7 @@ package ai.intellistream.zettuce;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.Executor;
 
 /**
  * Ergonomic static factory for Zettuce-Java zero-copy Valkey-over-RDMA clients.
@@ -16,6 +17,28 @@ import java.util.List;
 public final class Zettuce {
 
     private Zettuce() {
+    }
+
+    /**
+     * Returns {@code true} if the native {@code libvalkey_rdma_ffm.so} engine is loaded (native Linux TCP/UNIX/AUTO ready).
+     */
+    public static boolean isNativeAvailable() {
+        return RdmaNative.isNativeAvailable();
+    }
+
+    public static Throwable nativeUnavailabilityCause() {
+        return RdmaNative.nativeUnavailabilityCause();
+    }
+
+    /**
+     * Returns {@code true} if RDMA verbs ({@code librdmacm.so.1} / {@code libibverbs.so.1}) are available on this host.
+     */
+    public static boolean isRdmaAvailable() {
+        return RdmaNative.isRdmaAvailable();
+    }
+
+    public static Throwable rdmaUnavailabilityCause() {
+        return RdmaNative.unavailabilityCause();
     }
 
     public static boolean isAvailable() {
@@ -65,6 +88,14 @@ public final class Zettuce {
     public static ValkeyRdmaPool boundedPool(String host, int port, int maxTotal, int maxIdle, Duration borrowTimeout,
             Duration idleTimeout, RdmaConnectionOptions options) {
         return new ValkeyRdmaPool(ValkeyRdmaClient.create(host, port, options), maxTotal, maxIdle, borrowTimeout, idleTimeout);
+    }
+
+    public static ValkeyRdmaAsyncCommands async(ValkeyRdmaPool pool, Executor blockingExecutor) {
+        return pool.async(blockingExecutor);
+    }
+
+    public static ValkeyRdmaAsyncCommands async(ValkeyRdmaPool pool) {
+        return pool.async();
     }
 
     public static ValkeyRdmaClusterClient cluster(String seedHost, int seedPort) {

@@ -26,7 +26,7 @@ from .client import (
 )
 from .aio import AsyncValkeyRdmaConnection, AsyncValkeyRdmaPool
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 
 RdmaError = _ext.RdmaError
 ValkeyCommandError = _ext.ValkeyCommandError

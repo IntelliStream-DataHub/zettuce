@@ -364,17 +364,29 @@ public final class RdmaEngineNative {
     }
 
     public static MemorySegment engineConnect(String host, int port, RdmaConnectionOptions opts) {
+        RdmaConnectionOptions.Transport effectiveTransport = opts.getTransport();
+        int effectivePort = port;
+        if (!RdmaNative.isRdmaAvailable()) {
+            if (effectiveTransport == RdmaConnectionOptions.Transport.RDMA) {
+                throw new RdmaException("Zettuce RDMA connect failed (" + host + ":" + port
+                        + "): RDMA runtime libraries are not available", RdmaNative.unavailabilityCause());
+            }
+            if (effectiveTransport == RdmaConnectionOptions.Transport.AUTO) {
+                effectiveTransport = RdmaConnectionOptions.Transport.TCP;
+                effectivePort = opts.getTcpFallbackPort() > 0 ? opts.getTcpFallbackPort() : port;
+            }
+        }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment h = arena.allocateFrom(host);
             MemorySegment src = opts.getSourceAddress() != null ? arena.allocateFrom(opts.getSourceAddress())
                     : MemorySegment.NULL;
             MemorySegment err = arena.allocate(256);
-            MemorySegment eng = (MemorySegment) MH_ENG_CONNECT_EX.invokeExact(h, port, src, opts.getRxBufferSize(),
+            MemorySegment eng = (MemorySegment) MH_ENG_CONNECT_EX.invokeExact(h, effectivePort, src, opts.getRxBufferSize(),
                     Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
-                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), opts.getTransport().code(), opts.getTcpFallbackPort(),
+                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), effectiveTransport.code(), opts.getTcpFallbackPort(),
                     err, 256);
             if (eng.equals(MemorySegment.NULL)) {
-                throw new RdmaException("Zettuce engine connect failed (" + host + ":" + port + "): " + err.getString(0));
+                throw new RdmaException("Zettuce engine connect failed (" + host + ":" + effectivePort + "): " + err.getString(0));
             }
             try {
                 int ignored = (int) MH_ENG_SET_RETRY.invokeExact(eng, opts.getRetryPolicy().code(), opts.getMaxRetries(),

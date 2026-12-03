@@ -87,6 +87,10 @@ public final class RdmaNative {
 
     private static final String LIB_PROPERTY = "lettuce.rdma.library.path";
 
+    private static final Throwable NATIVE_UNAVAILABILITY_CAUSE;
+
+    private static final boolean NATIVE_AVAILABLE;
+
     private static final Throwable UNAVAILABILITY_CAUSE;
 
     private static final boolean AVAILABLE;
@@ -156,6 +160,8 @@ public final class RdmaNative {
     private static final MethodHandle MH_SELECTOR_POLL;
 
     static {
+        Throwable nativeCause = null;
+        boolean nativeAvail = false;
         Throwable cause = null;
         SymbolLookup loadedLookup = null;
         MethodHandle init = null;
@@ -265,15 +271,23 @@ public final class RdmaNative {
             selPoll = downcall(linker, lookup, "valkey_rdma_selector_poll", FunctionDescriptor.of(ValueLayout.JAVA_INT,
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 
-            int rc = (int) init.invokeExact();
-            if (rc == OK) {
-                avail = ((int) isAvail.invokeExact()) == 1;
+            nativeAvail = true;
+
+            if (Boolean.getBoolean("zettuce.disable.rdma")) {
+                cause = new RdmaException("RDMA transport disabled via -Dzettuce.disable.rdma=true");
             } else {
-                cause = new RdmaException(
-                        "RDMA runtime libraries (librdmacm.so.1 / libibverbs.so.1) are not available on this host");
+                int rc = (int) init.invokeExact();
+                if (rc == OK) {
+                    avail = ((int) isAvail.invokeExact()) == 1;
+                } else {
+                    cause = new RdmaException(
+                            "RDMA runtime libraries (librdmacm.so.1 / libibverbs.so.1) are not available on this host");
+                }
             }
         } catch (Throwable t) {
+            nativeCause = t;
             cause = t;
+            nativeAvail = false;
             avail = false;
         }
 
@@ -308,13 +322,15 @@ public final class RdmaNative {
         MH_SELECTOR_REMOVE = selRemove;
         MH_SELECTOR_WAKEUP = selWakeup;
         MH_SELECTOR_POLL = selPoll;
+        NATIVE_UNAVAILABILITY_CAUSE = nativeCause;
+        NATIVE_AVAILABLE = nativeAvail;
         UNAVAILABILITY_CAUSE = cause;
         AVAILABLE = avail;
         LIBRARY_LOOKUP = loadedLookup;
     }
 
     public static SymbolLookup symbolLookup() {
-        ensureAvailable();
+        ensureNativeAvailable();
         return LIBRARY_LOOKUP;
     }
 
@@ -378,7 +394,33 @@ public final class RdmaNative {
         return arch;
     }
 
+    /**
+     * Returns {@code true} if the native {@code libvalkey_rdma_ffm.so} engine loaded on this host. When {@code true},
+     * native Linux {@code TCP} ({@code io_uring}/{@code epoll}), {@code UNIX}, and {@code AUTO} transports are available even
+     * if {@code librdmacm.so.1} / {@code libibverbs.so.1} are not installed.
+     */
+    public static boolean isNativeAvailable() {
+        return NATIVE_AVAILABLE;
+    }
+
+    public static Throwable nativeUnavailabilityCause() {
+        return NATIVE_UNAVAILABILITY_CAUSE;
+    }
+
+    public static void ensureNativeAvailable() {
+        if (!NATIVE_AVAILABLE) {
+            throw new RdmaException("Zettuce native library (" + LIB_NAME + ") is not available", NATIVE_UNAVAILABILITY_CAUSE);
+        }
+    }
+
+    /**
+     * Returns {@code true} if RDMA verbs runtime libraries ({@code librdmacm.so.1} and {@code libibverbs.so.1}) are available.
+     */
     public static boolean isAvailable() {
+        return AVAILABLE;
+    }
+
+    public static boolean isRdmaAvailable() {
         return AVAILABLE;
     }
 
@@ -605,7 +647,7 @@ public final class RdmaNative {
     }
 
     public static MemorySegment selectorCreate() {
-        ensureAvailable();
+        ensureNativeAvailable();
         try {
             MemorySegment sel = (MemorySegment) MH_SELECTOR_CREATE.invokeExact();
             if (sel.equals(MemorySegment.NULL)) {
