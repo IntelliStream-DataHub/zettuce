@@ -85,7 +85,7 @@ print("PYTHON_CI_LIVE_OK")
 PY
 
 echo "=== 2/3 Java 22+ FFM live TCP (RESP2/3 + AUTO) & AF_UNIX ==="
-JAR="$(ls "$ROOT"/zettuce-java/target/zettuce-java-*.jar | head -n 1)"
+JAR="$(ls "$ROOT"/zettuce-java/target/zettuce-java-*.jar | grep -vE -- '-(sources|javadoc)\.jar$' | head -n 1)"
 cat > "$TMPDIR_TEST/CiLiveTest.java" <<'JAVA'
 import ai.intellistream.zettuce.*;
 public class CiLiveTest {

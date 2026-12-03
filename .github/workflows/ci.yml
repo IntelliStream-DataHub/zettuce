@@ -14,10 +14,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  ubuntu-26-04:
-    name: Ubuntu 26.04 (native io_uring + ASan + all clients)
-    runs-on: ubuntu-26.04
+  ubuntu:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 26.04 x86_64 (native io_uring + ASan + all clients)
+            runner: ubuntu-26.04
+          - name: Ubuntu 24.04 ARM64 (aarch64 + io_uring + ASan + all clients)
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository (SHA-1 / SHA-256 compatible)
         env:

@@ -28,7 +28,9 @@ It works over **RDMA** (RoCE / InfiniBand with Valkey) for single-digit microsec
   - Linearizable retry safety (`SAFE_ONLY` default: never blindly retries non-idempotent writes mid-flight or commands inside `MULTI`/`EXEC`), unsolicited RESP3 push handling (`CLIENT TRACKING`), and blocking-command timeout desync protection.
   - Bounded connection pools with borrow & idle timeouts, thread-safe Cluster failover (`MOVED`/`ASK`/`TRYAGAIN`/`CLUSTERDOWN`), Sharded Pub/Sub (`SSUBSCRIBE`/`SPUBLISH`), built-in metrics, ASan/UBSan/100k-iteration parser fuzzing, and a 5-scenario **Jepsen linearizability & chaos suite**.
 
-> **Platform Support (Linux-Only vs. Lettuce):** Zettuce is **Linux-only** because its native C11 engine targets Linux RDMA verbs (`libibverbs`/`librdmacm`), Linux `io_uring`, `epoll`, and Linux `AF_UNIX` sockets. If your application needs to run on **Windows, macOS, or FreeBSD**, use **Lettuce** (which is cross-platform via pure JVM/Netty). If your servers run on **Linux**, Zettuce gives you 1.7×–5.4× better performance with zero JVM dependencies.
+> **Platform Support (Linux-Only vs. Lettuce):** Zettuce is **Linux-only** (`x86_64` and `aarch64` / ARM64) because its native C11 engine targets Linux RDMA verbs (`libibverbs`/`librdmacm`), Linux `io_uring`, `epoll`, and Linux `AF_UNIX` sockets. If your application needs to run on **Windows, macOS, or FreeBSD**, use **Lettuce** (which is cross-platform via pure JVM/Netty). If your servers run on **Linux**, Zettuce gives you 1.7×–5.4× better performance with zero JVM dependencies.
+>
+> **Prebuilt Maven Central Binaries & Older Distros (RHEL 9, Debian 12):** Prebuilt native libraries bundled in `ai.intellistream.zettuce:zettuce-java` target **Linux `x86_64` and `aarch64` (ARM64)** on **glibc 2.38+** (such as **Ubuntu 24.04+**, **RHEL 10+**, **Debian 13+**, and **Fedora 44+**). **RHEL 9** (glibc 2.34) and **Debian 12** (glibc 2.36) are omitted from the prebuilt binaries—if you want to run Zettuce on RHEL 9, Debian 12, or other older glibc distributions, build `zettuce-c` from source on that platform (`make -C zettuce-c`) and either run `make java` locally or pass `-Dlettuce.rdma.library.path=/path/to/libvalkey_rdma_ffm.so` to the JVM.
 
 See [PRODUCTION.md](PRODUCTION.md) for deployment tuning, security/TLS notes, observability, and operational guidelines.
 
@@ -154,7 +156,7 @@ println!("{:?}", conn.get("user:42")?);
 
 ### Prerequisites
 
-- **Linux** (`gcc`/C11 & `make`). RDMA libraries (`libibverbs.so.1`, `librdmacm.so.1`) are loaded at runtime via `dlopen`—TCP mode works even on machines without RDMA hardware.
+- **Linux (`x86_64` or `aarch64` / ARM64)** with `gcc`/C11 & `make`. RDMA libraries (`libibverbs.so.1`, `librdmacm.so.1`) are loaded at runtime via `dlopen`—TCP mode works even on machines without RDMA hardware.
 - **JDK 22+ & Maven** for `zettuce-java`
 - **Rust (`rustc`/`cargo`)** for `zettuce-rs`
 - **Python 3.10+ dev headers** (`python3-devel` / `python3-dev`) for `py-zettuce`
@@ -164,6 +166,14 @@ println!("{:?}", conn.get("user:42")?);
 ```bash
 # Build all 4 modules (C, Java, Rust, Python)
 make
+
+# Build only the C engine (e.g. for RHEL 9 / Debian 12 or custom glibc targets)
+make -C zettuce-c
+# Then either package the Java JAR locally with `make java`, or point the JVM to it:
+#   java -Dlettuce.rdma.library.path=$PWD/zettuce-c/build/libvalkey_rdma_ffm.so ...
+
+# Cross-compile ARM64 alongside x86_64 for a multi-arch Java JAR (requires gcc-aarch64-linux-gnu)
+make -C zettuce-c all-arches && mvn -f zettuce-java/pom.xml package
 
 # Run all language suites + 100k RESP fuzzer + 5-scenario Jepsen suite
 make test
