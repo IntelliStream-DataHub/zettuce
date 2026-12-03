@@ -106,7 +106,15 @@ Available on [Maven Central](https://central.sonatype.com/artifact/ai.intellistr
 implementation("ai.intellistream.zettuce:zettuce-java:0.9.2")
 ```
 
-Run your JVM with `--enable-native-access=ALL-UNNAMED` to allow Panama FFM without warnings.
+To restrict Panama FFM native access exclusively to Zettuce (instead of `ALL-UNNAMED`), place `zettuce-java` on the module path (`-p`):
+
+```bash
+java -p /path/to/zettuce-java-0.9.2.jar --add-modules ai.intellistream.zettuce \
+  --enable-native-access=ai.intellistream.zettuce \
+  -cp your-app.jar com.example.Main
+```
+
+*(For classpath or fat-JAR launches where all classes are in the unnamed module, pass `--enable-native-access=ALL-UNNAMED`.)*
 
 ```java
 import ai.intellistream.zettuce.*;
