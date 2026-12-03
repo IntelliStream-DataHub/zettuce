@@ -1,4 +1,4 @@
-package io.zettuce;
+package ai.intellistream.zettuce;
 
 import java.time.Duration;
 import java.util.concurrent.ConcurrentLinkedDeque;

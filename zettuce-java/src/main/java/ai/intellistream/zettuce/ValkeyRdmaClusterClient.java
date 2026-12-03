@@ -11,7 +11,7 @@
  *
  *-------------------------------------------------------------------------
  */
-package io.zettuce;
+package ai.intellistream.zettuce;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;

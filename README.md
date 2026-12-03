@@ -88,7 +88,7 @@ Measured back-to-back on the same dual-port ConnectX-3 HCA (`mlx4_0` port 1 nati
 ### Java 22+ (Zero-Dependency FFM)
 
 ```java
-import io.zettuce.*;
+import ai.intellistream.zettuce.*;
 
 // Connect over RDMA, plain TCP (io_uring/epoll), or AUTO (RDMA -> TCP fallback)
 RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
@@ -143,7 +143,7 @@ println!("{:?}", conn.get("user:42")?);
 | Module | Language / Binding | Key Capabilities |
 |---|---|---|
 | [`zettuce-c/`](zettuce-c/) | C11 (`libzettuce.so` / `libvalkey_rdma_ffm.so`) | Valkey-over-RDMA RC QP (`IBV_WR_RDMA_WRITE_WITH_IMM`, `IBV_SEND_INLINE`, 64-WR batched RQ), zero-dep Linux `io_uring` + `epoll` TCP engine, `AUTO` fallback, pointer-stable slab RESP2/3 parser, session replay, thread-safe Cluster (`MOVED`/`ASK`/`TRYAGAIN`), Pub/Sub & Sharded Pub/Sub, Sentinel (`AUTO`), observability metrics, 100k-iteration parser fuzzer, ASan/UBSan target |
-| [`zettuce-java/`](zettuce-java/) | Java 22+ FFM (`io.zettuce:zettuce-java`) | Zero-dependency Panama FFM client (`Zettuce`, `ValkeyRdmaConnection`, `ValkeyRdmaBatch`, bounded `ValkeyRdmaPool`, `ValkeyRdmaClusterClient`, `ValkeyRdmaPubSub`, `ValkeyRdmaSentinel`) |
+| [`zettuce-java/`](zettuce-java/) | Java 22+ FFM (`ai.intellistream.zettuce:zettuce-java`) | Zero-dependency Panama FFM client (`Zettuce`, `ValkeyRdmaConnection`, `ValkeyRdmaBatch`, bounded `ValkeyRdmaPool`, `ValkeyRdmaClusterClient`, `ValkeyRdmaPubSub`, `ValkeyRdmaSentinel`) |
 | [`zettuce-rs/`](zettuce-rs/) | Rust (`zettuce-rs` / `use zettuce::*`) | Zero-dependency safe FFI crate (`Client`, `Connection`, `Batch`, bounded `Send + Sync` `Pool`, `ClusterClient`, `PubSub`, `Sentinel`, `Metrics`) |
 | [`py-zettuce/`](py-zettuce/) | Python 3.10+ (`py-zettuce` / `import zettuce`) | Native CPython `METH_FASTCALL` extension releasing the GIL on every RTT + `asyncio` support (`AsyncValkeyRdmaConnection`, `AsyncValkeyRdmaPool`) |
 | [`tests-jepsen/`](tests-jepsen/) | Jepsen Chaos & Linearizability | Exact Wing & Gong linearizability checker (`Register`, `AtomicCounter`, `MutexLock`), Nemesis fault injection (`DROP_ALL`, RX fragmentation, `SIGKILL`/restart, live `MOVED`/`ASK` flips), and cross-language consistency verification |

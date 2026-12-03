@@ -87,7 +87,7 @@ PY
 echo "=== 2/3 Java 22+ FFM live TCP (RESP2/3 + AUTO) & AF_UNIX ==="
 JAR="$(ls "$ROOT"/zettuce-java/target/zettuce-java-*.jar | head -n 1)"
 cat > "$TMPDIR_TEST/CiLiveTest.java" <<'JAVA'
-import io.zettuce.*;
+import ai.intellistream.zettuce.*;
 public class CiLiveTest {
     public static void main(String[] args) throws Exception {
         int port = Integer.parseInt(args[0]);

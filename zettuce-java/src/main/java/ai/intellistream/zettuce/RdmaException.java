@@ -1,4 +1,4 @@
-package io.zettuce;
+package ai.intellistream.zettuce;
 
 /**
  * Runtime exception thrown when an RDMA transport or client operation fails.

@@ -23,7 +23,7 @@
  *
  *-------------------------------------------------------------------------
  */
-package io.zettuce;
+package ai.intellistream.zettuce;
 
 import java.io.IOException;
 import java.io.InputStream;

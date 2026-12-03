@@ -4,7 +4,7 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>io.zettuce</groupId>
+    <groupId>ai.intellistream.zettuce</groupId>
     <artifactId>zettuce-java</artifactId>
     <version>0.9.0</version>
     <packaging>jar</packaging>
@@ -56,7 +56,7 @@
                 <configuration>
                     <archive>
                         <manifestEntries>
-                            <Automatic-Module-Name>io.zettuce</Automatic-Module-Name>
+                            <Automatic-Module-Name>ai.intellistream.zettuce</Automatic-Module-Name>
                             <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
                         </manifestEntries>
                     </archive>

@@ -1,4 +1,4 @@
-package io.zettuce;
+package ai.intellistream.zettuce;
 
 /**
  * Minimal zero-dependency precondition checks for the standalone Valkey RDMA FFM client.

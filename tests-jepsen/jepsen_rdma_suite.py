@@ -446,7 +446,7 @@ def scenario_cross_language_shared_state(host: str, port: int) -> None:
         java_src = Path("/tmp/ZettuceXlangWorker.java")
         java_src.write_text(
             """
-import io.zettuce.*;
+import ai.intellistream.zettuce.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 public class ZettuceXlangWorker {

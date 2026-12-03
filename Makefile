@@ -29,7 +29,7 @@ test-c:
 test-java: java
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
 		-cp zettuce-java/target/zettuce-java-0.9.0.jar:zettuce-java/target/test-classes \
-		io.zettuce.ZettuceAccuracyTests
+		ai.intellistream.zettuce.ZettuceAccuracyTests
 
 test-rust: c
 	$(CARGO) test --manifest-path zettuce-rs/Cargo.toml
