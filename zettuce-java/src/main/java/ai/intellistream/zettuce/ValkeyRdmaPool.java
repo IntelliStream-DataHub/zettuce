@@ -5,8 +5,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -24,17 +26,19 @@ import java.util.function.Function;
  * <h2>Sync vs. Async Overhead Guidance (Spring Boot / Micronaut / Quarkus)</h2>
  * <ul>
  *   <li><strong>Fastest path — use synchronous {@link #execute(Function)} (~0.02–0.08 &mu;s pool overhead):</strong>
- *       Whenever your handler is already running on a worker or virtual thread (Spring Boot MVC, Micronaut
- *       {@code @ExecuteOn(TaskExecutors.BLOCKING)}, Quarkus {@code @RunOnVirtualThread} / {@code @Blocking}), call
- *       {@link #execute(Function)} directly. Do <em>not</em> bounce to {@link #executeAsync(Function, Executor)} from an
- *       already-offloaded thread, as that pays a redundant thread handoff.</li>
- *   <li><strong>Event-loop-safe path — use {@link #async()} / {@link #async(Executor)} (~4–5 &mu;s virtual-thread dispatch):</strong>
- *       Only use {@link ValkeyRdmaAsyncCommands} or {@link #executeAsync(Function, Executor)} when called from a
- *       non-blocking event loop (Netty in Micronaut/WebFlux, Vert.x in Quarkus) that must return a {@link CompletableFuture}
- *       without blocking the event-loop thread.</li>
- *   <li><strong>Prefer virtual threads for async dispatch:</strong> On Linux native transports, JDK 22+ virtual threads
- *       ({@link #async()} or Micronaut {@code executors.blocking.type: virtual}) add ~4–5 &mu;s p50 vs. ~10–80 &mu;s for
- *       idle fixed OS thread pools (futex/C-state wake latency).</li>
+ *       Whenever your handler is already running on a worker/blocking platform thread (Spring Boot MVC worker pool,
+ *       Micronaut {@code @ExecuteOn(TaskExecutors.BLOCKING)}, Quarkus {@code @Blocking}), call {@link #execute(Function)}
+ *       directly. Do <em>not</em> bounce to {@link #executeAsync(Function, Executor)} from an already-offloaded thread, as
+ *       that pays a redundant thread handoff.</li>
+ *   <li><strong>Event-loop-safe path — use {@link #async()} / {@link #async(Executor)}:</strong>
+ *       Use {@link ValkeyRdmaAsyncCommands} or {@link #executeAsync(Function, Executor)} when called from a non-blocking
+ *       event loop (Netty in Micronaut/WebFlux, Vert.x in Quarkus) that must return a {@link CompletableFuture} without
+ *       blocking the event-loop thread.</li>
+ *   <li><strong>Platform threads for native FFM I/O (PF-5):</strong> Blocking native FFM calls ({@code epoll_wait},
+ *       {@code io_uring_enter}, RDMA CQ waits) pin JVM virtual-thread carrier threads, which can starve unrelated virtual
+ *       threads under slow responses. {@link #async()} and {@link #executeAsync(Function)} therefore use a bounded pool of
+ *       daemon platform threads (sized to {@code maxTotal}) by default; supply a custom {@link Executor} via
+ *       {@link #async(Executor)} if you manage your own blocking thread pool.</li>
  *   <li><strong>Amortize multi-command flows:</strong> Group related commands (e.g., {@code GET} + {@code EXPIRE},
  *       {@code MULTI}/{@code EXEC}, or pipelined batches) inside a single {@link #execute(Function)},
  *       {@link ValkeyRdmaAsyncCommands#withConnection(Function)}, or
@@ -75,9 +79,11 @@ public final class ValkeyRdmaPool implements AutoCloseable {
 
     private final AtomicLong timeoutsTotal = new AtomicLong();
 
+    private static final AtomicInteger ASYNC_POOL_SEQ = new AtomicInteger();
+
     private volatile boolean closed;
 
-    private volatile ExecutorService ownedVirtualExecutor;
+    private volatile ExecutorService ownedAsyncExecutor;
 
     ValkeyRdmaPool(ValkeyRdmaClient client, int maxSize) {
         this(client, maxSize, maxSize, Duration.ofSeconds(5), Duration.ofSeconds(60));
@@ -96,15 +102,27 @@ public final class ValkeyRdmaPool implements AutoCloseable {
     }
 
     public ValkeyRdmaConnection borrow() {
+        return borrowWithDeadline(System.nanoTime() + borrowTimeoutNanos, false);
+    }
+
+    private ValkeyRdmaConnection borrowWithDeadline(long deadlineNanos, boolean queued) {
         if (closed) {
             throw new RdmaException("ValkeyRdmaPool is closed");
         }
+        long remainingNanos = deadlineNanos - System.nanoTime();
         boolean acquired;
-        try {
-            acquired = permits.tryAcquire(borrowTimeoutNanos, TimeUnit.NANOSECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RdmaException("Interrupted waiting for pooled connection", e);
+        if (queued && borrowTimeoutNanos > 0L && remainingNanos <= 0L) {
+            // Deadline already elapsed while waiting in the async executor queue.
+            acquired = false;
+        } else if (remainingNanos <= 0L) {
+            acquired = permits.tryAcquire();
+        } else {
+            try {
+                acquired = permits.tryAcquire(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RdmaException("Interrupted waiting for pooled connection", e);
+            }
         }
         if (!acquired) {
             timeoutsTotal.incrementAndGet();
@@ -207,10 +225,29 @@ public final class ValkeyRdmaPool implements AutoCloseable {
         }
     }
 
+    private <R> R executeWithDeadline(Function<ValkeyRdmaConnection, R> action, long deadlineNanos) {
+        ValkeyRdmaConnection conn = borrowWithDeadline(deadlineNanos, true);
+        try {
+            return action.apply(conn);
+        } finally {
+            release(conn);
+        }
+    }
+
+    private void executeVoidWithDeadline(Consumer<ValkeyRdmaConnection> action, long deadlineNanos) {
+        ValkeyRdmaConnection conn = borrowWithDeadline(deadlineNanos, true);
+        try {
+            action.accept(conn);
+        } finally {
+            release(conn);
+        }
+    }
+
     /**
      * Execute a pooled operation asynchronously on the supplied blocking {@link Executor} (such as Micronaut's
-     * {@code TaskExecutors.BLOCKING} or a Spring/Quarkus virtual-thread executor) so non-blocking event-loop threads (e.g.
-     * Netty) are never blocked.
+     * {@code TaskExecutors.BLOCKING} or an application-managed platform-thread pool) so non-blocking event-loop threads
+     * (e.g. Netty) are never blocked. Enforces {@code borrowTimeout} from submission time so queue wait counts toward
+     * backpressure.
      */
     public <R> CompletableFuture<R> executeAsync(Function<ValkeyRdmaConnection, R> action, Executor executor) {
         Preconditions.notNull(action, "Action must not be null");
@@ -218,11 +255,25 @@ public final class ValkeyRdmaPool implements AutoCloseable {
         if (closed) {
             return CompletableFuture.failedFuture(new RdmaException("ValkeyRdmaPool is closed"));
         }
-        return CompletableFuture.supplyAsync(() -> execute(action), executor);
+        long deadlineNanos = System.nanoTime() + borrowTimeoutNanos;
+        try {
+            return CompletableFuture.supplyAsync(() -> executeWithDeadline(action, deadlineNanos), executor);
+        } catch (RejectedExecutionException e) {
+            if (closed) {
+                return CompletableFuture.failedFuture(new RdmaException("ValkeyRdmaPool is closed", e));
+            }
+            if (executor == ownedAsyncExecutor) {
+                timeoutsTotal.incrementAndGet();
+                return CompletableFuture.failedFuture(
+                        new RdmaException("ValkeyRdmaPool async executor queue saturated (maxTotal=" + maxTotal + ")", e));
+            }
+            return CompletableFuture.failedFuture(new RdmaException("ValkeyRdmaPool async executor rejected task", e));
+        }
     }
 
     /**
-     * Execute a pooled void operation asynchronously on the supplied blocking {@link Executor}.
+     * Execute a pooled void operation asynchronously on the supplied blocking {@link Executor}. Enforces
+     * {@code borrowTimeout} from submission time.
      */
     public CompletableFuture<Void> executeVoidAsync(Consumer<ValkeyRdmaConnection> action, Executor executor) {
         Preconditions.notNull(action, "Action must not be null");
@@ -230,21 +281,42 @@ public final class ValkeyRdmaPool implements AutoCloseable {
         if (closed) {
             return CompletableFuture.failedFuture(new RdmaException("ValkeyRdmaPool is closed"));
         }
-        return CompletableFuture.runAsync(() -> executeVoid(action), executor);
+        long deadlineNanos = System.nanoTime() + borrowTimeoutNanos;
+        try {
+            return CompletableFuture.runAsync(() -> executeVoidWithDeadline(action, deadlineNanos), executor);
+        } catch (RejectedExecutionException e) {
+            if (closed) {
+                return CompletableFuture.failedFuture(new RdmaException("ValkeyRdmaPool is closed", e));
+            }
+            if (executor == ownedAsyncExecutor) {
+                timeoutsTotal.incrementAndGet();
+                return CompletableFuture.failedFuture(
+                        new RdmaException("ValkeyRdmaPool async executor queue saturated (maxTotal=" + maxTotal + ")", e));
+            }
+            return CompletableFuture.failedFuture(new RdmaException("ValkeyRdmaPool async executor rejected task", e));
+        }
     }
 
     /**
-     * Execute a pooled operation asynchronously using this pool's built-in JDK 22+ virtual-thread executor.
+     * Execute a pooled operation asynchronously using this pool's built-in bounded daemon platform-thread executor.
      */
     public <R> CompletableFuture<R> executeAsync(Function<ValkeyRdmaConnection, R> action) {
-        return executeAsync(action, defaultAsyncExecutor());
+        Executor exec = defaultAsyncExecutorOrNull();
+        if (exec == null) {
+            return CompletableFuture.failedFuture(new RdmaException("ValkeyRdmaPool is closed"));
+        }
+        return executeAsync(action, exec);
     }
 
     /**
-     * Execute a pooled void operation asynchronously using this pool's built-in JDK 22+ virtual-thread executor.
+     * Execute a pooled void operation asynchronously using this pool's built-in bounded daemon platform-thread executor.
      */
     public CompletableFuture<Void> executeVoidAsync(Consumer<ValkeyRdmaConnection> action) {
-        return executeVoidAsync(action, defaultAsyncExecutor());
+        Executor exec = defaultAsyncExecutorOrNull();
+        if (exec == null) {
+            return CompletableFuture.failedFuture(new RdmaException("ValkeyRdmaPool is closed"));
+        }
+        return executeVoidAsync(action, exec);
     }
 
     /**
@@ -256,25 +328,52 @@ public final class ValkeyRdmaPool implements AutoCloseable {
     }
 
     /**
-     * Create a shared, thread-safe {@link ValkeyRdmaAsyncCommands} facade backed by this pool and its built-in virtual-thread
-     * executor.
+     * Create a shared, thread-safe {@link ValkeyRdmaAsyncCommands} facade backed by this pool and its built-in bounded
+     * daemon platform-thread executor (sized to {@code maxTotal} so native FFM I/O never pins virtual-thread carriers).
      */
     public ValkeyRdmaAsyncCommands async() {
         return new ValkeyRdmaAsyncCommands(this, defaultAsyncExecutor());
     }
 
     private Executor defaultAsyncExecutor() {
-        ExecutorService exec = ownedVirtualExecutor;
+        Executor exec = defaultAsyncExecutorOrNull();
+        if (exec == null) {
+            throw new RdmaException("ValkeyRdmaPool is closed");
+        }
+        return exec;
+    }
+
+    private Executor defaultAsyncExecutorOrNull() {
+        ExecutorService exec = ownedAsyncExecutor;
         if (exec == null) {
             synchronized (this) {
-                exec = ownedVirtualExecutor;
+                if (closed) {
+                    return null;
+                }
+                exec = ownedAsyncExecutor;
                 if (exec == null) {
-                    exec = Executors.newVirtualThreadPerTaskExecutor();
-                    ownedVirtualExecutor = exec;
+                    int poolId = ASYNC_POOL_SEQ.incrementAndGet();
+                    AtomicInteger threadSeq = new AtomicInteger();
+                    int queueCap = Math.max(maxTotal * 64, 1024);
+                    ThreadPoolExecutor tpe = new ThreadPoolExecutor(
+                            maxTotal,
+                            maxTotal,
+                            60L,
+                            TimeUnit.SECONDS,
+                            new LinkedBlockingQueue<>(queueCap),
+                            r -> {
+                                Thread t = new Thread(r, "zettuce-pool-async-" + poolId + "-" + threadSeq.incrementAndGet());
+                                t.setDaemon(true);
+                                return t;
+                            },
+                            new ThreadPoolExecutor.AbortPolicy());
+                    tpe.allowCoreThreadTimeOut(true);
+                    ownedAsyncExecutor = tpe;
+                    exec = tpe;
                 }
             }
         }
-        return exec;
+        return closed ? null : exec;
     }
 
     public PoolMetrics metrics() {
@@ -284,9 +383,12 @@ public final class ValkeyRdmaPool implements AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
+        ExecutorService exec;
+        synchronized (this) {
+            closed = true;
+            exec = ownedAsyncExecutor;
+        }
         drainIdle();
-        ExecutorService exec = ownedVirtualExecutor;
         if (exec != null) {
             exec.shutdown();
         }

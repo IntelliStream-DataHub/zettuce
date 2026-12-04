@@ -144,6 +144,7 @@ struct valkey_rdma_engine {
 
     /* Boundary buffer when a single RESP reply straddles recv_buf[recv_length]. */
     uint8_t *rx_boundary;
+    size_t rx_boundary_pos;
     size_t rx_boundary_len;
     size_t rx_boundary_cap;
 
@@ -1077,6 +1078,239 @@ static int64_t wait_rx_bytes(valkey_rdma_engine_t *eng, uint32_t previous_avail,
 }
 
 /*
+ * Incremental zero-allocation RESP2/RESP3 frame scanner (PF-2).
+ *
+ * Activated only after a reply does not fit in the first buffer read so small
+ * replies stay on the single-pass fast path. All offsets (`pos`, `bulk_end`,
+ * `line_scanned`) are relative to the start of the current frame, so moving
+ * partial bytes from `recv_buf` to `rx_boundary` or compacting `rx_boundary`
+ * preserves scan progress with zero re-scanning (O(N) total across all chunks).
+ */
+typedef struct resp_scanner {
+    int active;
+    int in_bulk;
+    int depth;
+    size_t pos;
+    size_t bulk_end;
+    size_t line_scanned;
+    uint64_t remaining[MAX_RESP_DEPTH + 1];
+} resp_scanner_t;
+
+static void resp_scanner_init(resp_scanner_t *sc) {
+    sc->active = 1;
+    sc->in_bulk = 0;
+    sc->depth = 0;
+    sc->pos = 0;
+    sc->bulk_end = 0;
+    sc->line_scanned = 0;
+    sc->remaining[0] = 1ULL;
+}
+
+/*
+ * resp_scan_advance
+ *      Incrementally advance `sc` over `buf[frame_start..limit)`.
+ *      Returns:
+ *        > 0 : complete frame end offset relative to `buf` (`frame_start + sc->pos`)
+ *          0 : frame still incomplete (progress saved in `sc`)
+ *        < 0 : protocol error (engine last_error populated)
+ */
+static ssize_t resp_scan_advance(valkey_rdma_engine_t *eng,
+                                 resp_scanner_t *sc,
+                                 const uint8_t *buf,
+                                 size_t frame_start,
+                                 size_t limit) {
+    const uint8_t *base = buf + frame_start;
+    size_t avail_len = limit - frame_start;
+
+    while (sc->depth >= 0) {
+        if (sc->remaining[sc->depth] == 0ULL) {
+            sc->depth--;
+            continue;
+        }
+        if (sc->in_bulk) {
+            if (avail_len < sc->bulk_end) {
+                return 0;
+            }
+            if (UNLIKELY(base[sc->bulk_end - 2U] != '\r' || base[sc->bulk_end - 1U] != '\n')) {
+                eng_set_error(eng, "RESP: bulk payload missing trailing CRLF");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            sc->pos = sc->bulk_end;
+            sc->in_bulk = 0;
+            sc->line_scanned = 0;
+            sc->remaining[sc->depth]--;
+            continue;
+        }
+        if (sc->pos >= avail_len) {
+            return 0;
+        }
+
+        uint8_t type = base[sc->pos];
+        switch (type) {
+        case '+': case '-': case '(': case '_': case '#': case ',':
+        case ':': case '$': case '!': case '=': case '|':
+        case '*': case '~': case '>': case '%':
+            break;
+        default:
+            eng_set_error(eng, "RESP: unexpected type byte 0x%02x", type);
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        size_t line_start = sc->pos + 1U;
+        size_t search_from = (sc->line_scanned > line_start) ? sc->line_scanned : line_start;
+        const uint8_t *crlf = find_crlf(base, search_from, avail_len);
+        if (!crlf) {
+            if (avail_len > line_start) {
+                sc->line_scanned = avail_len - 1U;
+            }
+            return 0;
+        }
+        size_t after_line = (size_t)(crlf - base) + 2U;
+
+        switch (type) {
+        case '+':
+        case '-':
+        case '(':
+        case '_':
+        case '#':
+        case ',':
+            sc->pos = after_line;
+            sc->line_scanned = 0;
+            sc->remaining[sc->depth]--;
+            break;
+        case ':': {
+            int64_t ival = 0;
+            if (UNLIKELY(!parse_i64_strict(base + line_start, crlf, 1, &ival))) {
+                eng_set_error(eng, "RESP: invalid integer frame");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            sc->pos = after_line;
+            sc->line_scanned = 0;
+            sc->remaining[sc->depth]--;
+            break;
+        }
+        case '$':
+        case '!':
+        case '=': {
+            int64_t blen = 0;
+            if (UNLIKELY(!parse_i64_strict(base + line_start, crlf, 0, &blen))) {
+                eng_set_error(eng, "RESP: invalid bulk length header");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            if (blen == -1) {
+                sc->pos = after_line;
+                sc->line_scanned = 0;
+                sc->remaining[sc->depth]--;
+                break;
+            }
+            if (UNLIKELY(blen < -1 || (uint64_t)blen > MAX_BULK_LEN)) {
+                eng_set_error(eng, "RESP: bulk length %lld out of range", (long long)blen);
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            size_t need = (size_t)blen + 2U;
+            if (UNLIKELY(need > SIZE_MAX - after_line)) {
+                eng_set_error(eng, "RESP: bulk length overflow");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            sc->pos = after_line;
+            sc->line_scanned = 0;
+            sc->bulk_end = after_line + need;
+            sc->in_bulk = 1;
+            break;
+        }
+        case '|': {
+            int64_t count = 0;
+            if (UNLIKELY(!parse_i64_strict(base + line_start, crlf, 0, &count))) {
+                eng_set_error(eng, "RESP: invalid attribute count header");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            if (UNLIKELY(count < 0 || (uint64_t)count > MAX_CONTAINER_ELEMS / 2U)) {
+                eng_set_error(eng, "RESP: invalid attribute count %lld", (long long)count);
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            if (UNLIKELY(sc->depth + 1 > MAX_RESP_DEPTH)) {
+                eng_set_error(eng, "RESP: max nesting depth (%d) exceeded", MAX_RESP_DEPTH);
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            sc->pos = after_line;
+            sc->line_scanned = 0;
+            sc->remaining[sc->depth]--;
+            sc->depth++;
+            sc->remaining[sc->depth] = (uint64_t)count * 2ULL + 1ULL;
+            break;
+        }
+        case '*':
+        case '~':
+        case '>':
+        case '%': {
+            int64_t count = 0;
+            if (UNLIKELY(!parse_i64_strict(base + line_start, crlf, 0, &count))) {
+                eng_set_error(eng, "RESP: invalid container count header");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            if (count == -1) {
+                sc->pos = after_line;
+                sc->line_scanned = 0;
+                sc->remaining[sc->depth]--;
+                break;
+            }
+            int is_map = (type == '%');
+            if (UNLIKELY(count < -1 || (uint64_t)count > (is_map ? MAX_CONTAINER_ELEMS / 2U : MAX_CONTAINER_ELEMS))) {
+                eng_set_error(eng, "RESP: container count %lld out of range", (long long)count);
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            sc->pos = after_line;
+            sc->line_scanned = 0;
+            sc->remaining[sc->depth]--;
+            if (count > 0) {
+                if (UNLIKELY(sc->depth + 1 > MAX_RESP_DEPTH)) {
+                    eng_set_error(eng, "RESP: max nesting depth (%d) exceeded", MAX_RESP_DEPTH);
+                    return VALKEY_RDMA_FFM_ERR;
+                }
+                sc->depth++;
+                sc->remaining[sc->depth] = is_map ? ((uint64_t)count * 2ULL) : (uint64_t)count;
+            }
+            break;
+        }
+        default:
+            eng_set_error(eng, "RESP: unexpected type byte 0x%02x", type);
+            return VALKEY_RDMA_FFM_ERR;
+        }
+    }
+
+    return (ssize_t)(frame_start + sc->pos);
+}
+
+/*
+ * rx_boundary_append
+ *      Append `len` bytes from `src` into `eng->rx_boundary`, compacting the
+ *      read offset (`rx_boundary_pos`) only when space runs out (PF-1).
+ */
+static int rx_boundary_append(valkey_rdma_engine_t *eng, const uint8_t *src, size_t len) {
+    if (len == 0) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    if (eng->rx_boundary_pos > 0 &&
+        (len > SIZE_MAX - eng->rx_boundary_len || eng->rx_boundary_len + len > eng->rx_boundary_cap)) {
+        size_t rem = eng->rx_boundary_len - eng->rx_boundary_pos;
+        if (rem > 0) {
+            memmove(eng->rx_boundary, eng->rx_boundary + eng->rx_boundary_pos, rem);
+        }
+        eng->rx_boundary_pos = 0;
+        eng->rx_boundary_len = rem;
+    }
+    if (UNLIKELY(len > SIZE_MAX - eng->rx_boundary_len)) {
+        eng_set_error(eng, "rx_boundary length overflow");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (ensure_rx_boundary(eng, eng->rx_boundary_len + len) != VALKEY_RDMA_FFM_OK) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    memcpy(eng->rx_boundary + eng->rx_boundary_len, src, len);
+    eng->rx_boundary_len += len;
+    return VALKEY_RDMA_FFM_OK;
+}
+
+/*
  * valkey_rdma_engine_read_one_reply
  *      Read and parse one complete RESP2/RESP3 reply from the RDMA/TCP RX
  *      stream, transparently handling replies that straddle the end of recv_buf.
@@ -1097,24 +1331,40 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
 
     int32_t eff_tmo = timeout_ms < 0 ? eng->io_timeout_ms : timeout_ms;
     int64_t deadline = 0; /* Computed lazily on first wait so buffered pipelines avoid clock_gettime(). */
+    resp_scanner_t sc;
+    sc.active = 0;
 
     for (;;) {
-        if (UNLIKELY(eng->rx_boundary_len > 0)) {
-            arena_mark_t saved_arena = arena_save(eng);
-            ssize_t next = parse_resp_frame(eng, eng->rx_boundary, 0, eng->rx_boundary_len, 1, out_reply);
-            if (next > 0) {
-                size_t rem = eng->rx_boundary_len - (size_t)next;
-                if (rem > 0) {
-                    memmove(eng->rx_boundary, eng->rx_boundary + next, rem);
+        if (UNLIKELY(eng->rx_boundary_pos < eng->rx_boundary_len)) {
+            ssize_t next;
+            if (UNLIKELY(sc.active)) {
+                next = resp_scan_advance(eng, &sc, eng->rx_boundary, eng->rx_boundary_pos, eng->rx_boundary_len);
+                if (next > 0) {
+                    next = parse_resp_frame(eng, eng->rx_boundary, eng->rx_boundary_pos,
+                                            (size_t)next, 1, out_reply);
                 }
-                eng->rx_boundary_len = rem;
+            } else {
+                arena_mark_t saved_arena = arena_save(eng);
+                next = parse_resp_frame(eng, eng->rx_boundary, eng->rx_boundary_pos,
+                                        eng->rx_boundary_len, 1, out_reply);
+                if (next == 0) {
+                    arena_restore(eng, saved_arena);
+                    resp_scanner_init(&sc);
+                    next = resp_scan_advance(eng, &sc, eng->rx_boundary, eng->rx_boundary_pos, eng->rx_boundary_len);
+                }
+            }
+            if (next > 0) {
+                eng->rx_boundary_pos = (size_t)next;
+                if (eng->rx_boundary_pos >= eng->rx_boundary_len) {
+                    eng->rx_boundary_pos = 0;
+                    eng->rx_boundary_len = 0;
+                }
                 return VALKEY_RDMA_FFM_OK;
             }
             if (next < 0) {
                 valkey_rdma_mark_disconnected(c);
                 return (int32_t)next;
             }
-            arena_restore(eng, saved_arena);
 
             int32_t rem_tmo = 0;
             if (eff_tmo > 0) {
@@ -1131,12 +1381,10 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
                 return avail == 0 ? VALKEY_RDMA_FFM_TIMEOUT : (int32_t)avail;
             }
             uint32_t rx_pos = st->recv_offset;
-            if (ensure_rx_boundary(eng, eng->rx_boundary_len + (size_t)avail) != VALKEY_RDMA_FFM_OK) {
+            if (rx_boundary_append(eng, rx_base + rx_pos, (size_t)avail) != VALKEY_RDMA_FFM_OK) {
                 valkey_rdma_mark_disconnected(c);
                 return VALKEY_RDMA_FFM_ERR;
             }
-            memcpy(eng->rx_boundary + eng->rx_boundary_len, rx_base + rx_pos, (size_t)avail);
-            eng->rx_boundary_len += (size_t)avail;
             if (valkey_rdma_rx_consume(c, (uint32_t)avail) != VALKEY_RDMA_FFM_OK) {
                 valkey_rdma_mark_disconnected(c);
                 return VALKEY_RDMA_FFM_ERR;
@@ -1165,10 +1413,23 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
             rx_end = st->rx_offset;
         }
 
-        arena_mark_t saved_arena = arena_save(eng);
         /* Copy strings only when out_reply is requested and we are in a multi-reply batch. */
         int copy_strs = (eng->batch_count > 1 && out_reply != NULL) ? 1 : 0;
-        ssize_t next = parse_resp_frame(eng, rx_base, rx_pos, rx_end, copy_strs, out_reply);
+        ssize_t next;
+        if (UNLIKELY(sc.active)) {
+            next = resp_scan_advance(eng, &sc, rx_base, rx_pos, rx_end);
+            if (next > 0) {
+                next = parse_resp_frame(eng, rx_base, rx_pos, (size_t)next, copy_strs, out_reply);
+            }
+        } else {
+            arena_mark_t saved_arena = arena_save(eng);
+            next = parse_resp_frame(eng, rx_base, rx_pos, rx_end, copy_strs, out_reply);
+            if (next == 0) {
+                arena_restore(eng, saved_arena);
+                resp_scanner_init(&sc);
+                next = resp_scan_advance(eng, &sc, rx_base, rx_pos, rx_end);
+            }
+        }
         if (LIKELY(next > 0)) {
             uint32_t consumed = (uint32_t)next - rx_pos;
             if (LIKELY(rx_pos + consumed < rx_cap)) {
@@ -1197,16 +1458,15 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
             valkey_rdma_mark_disconnected(c);
             return (int32_t)next;
         }
-        arena_restore(eng, saved_arena);
 
         if (rx_end == rx_cap) {
             uint32_t partial = rx_end - rx_pos;
-            if (ensure_rx_boundary(eng, partial) != VALKEY_RDMA_FFM_OK) {
+            eng->rx_boundary_pos = 0;
+            eng->rx_boundary_len = 0;
+            if (rx_boundary_append(eng, rx_base + rx_pos, partial) != VALKEY_RDMA_FFM_OK) {
                 valkey_rdma_mark_disconnected(c);
                 return VALKEY_RDMA_FFM_ERR;
             }
-            memcpy(eng->rx_boundary, rx_base + rx_pos, partial);
-            eng->rx_boundary_len = partial;
             if (valkey_rdma_rx_consume(c, partial) != VALKEY_RDMA_FFM_OK) {
                 valkey_rdma_mark_disconnected(c);
                 return VALKEY_RDMA_FFM_ERR;
@@ -1669,6 +1929,7 @@ int32_t valkey_rdma_engine_reconnect(valkey_rdma_engine_t *eng) {
     if (old_conn) {
         valkey_rdma_close(old_conn);
     }
+    eng->rx_boundary_pos = 0;
     eng->rx_boundary_len = 0;
     eng->batch_count = 0;
     eng->batch_tx_bytes = 0;

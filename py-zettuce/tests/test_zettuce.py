@@ -718,6 +718,44 @@ class Phase2RetriesAndTransactionsTests(unittest.TestCase):
                 cl.incrby("pcb3:list", 1)
             self.assertIn("WRONGTYPE", str(ctx.exception))
 
+    def test_phase8_pf6_batch_add_releases_gil(self) -> None:
+        import threading
+
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=3000)
+        with zt.ValkeyRdmaClient("127.0.0.1", self.port, opts).connect() as conn:
+            # Stall server reads for 350ms and push >6MB in batch.set() so C auto-flush blocks on send().
+            conn.execute("FAKE", "STALL_READ", "350")
+            big_val = b"Z" * 131072
+            stop = threading.Event()
+            max_gap = [0.0]
+            ticks = [0]
+
+            def _monitor() -> None:
+                prev = time.monotonic()
+                while not stop.is_set():
+                    time.sleep(0.01)
+                    now = time.monotonic()
+                    gap = now - prev
+                    if gap > max_gap[0]:
+                        max_gap[0] = gap
+                    prev = now
+                    ticks[0] += 1
+
+            th = threading.Thread(target=_monitor)
+            th.start()
+            try:
+                batch = conn.batch()
+                for i in range(64):
+                    batch.set(f"pf6:k:{i}", big_val)
+                res = batch.execute()
+                self.assertEqual(len(res), 64)
+            finally:
+                stop.set()
+                th.join(timeout=2.0)
+
+            self.assertGreater(ticks[0], 5, "PF-6 monitor thread did not run during batch_add")
+            self.assertLess(max_gap[0], 0.25, f"PF-6 GIL appears held during batch_add (max_gap={max_gap[0]:.3f}s)")
+
 
 class LiveRdmaIntegrationTests(unittest.TestCase):
     host: str | None = None

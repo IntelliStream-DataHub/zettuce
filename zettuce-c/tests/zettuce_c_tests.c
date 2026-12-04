@@ -1988,6 +1988,205 @@ static void test_phase7_client_bugs_cb1_cb2_cb3(int port) {
     printf("  [PASS] test_phase7_client_bugs_cb1_cb2_cb3\n");
 }
 
+typedef struct {
+    valkey_rdma_cluster_t *cl;
+    const char *key;
+    int ok;
+    int64_t elapsed_ms;
+} pf4_slow_arg_t;
+
+static void *pf4_slow_node_worker(void *arg) {
+    pf4_slow_arg_t *a = (pf4_slow_arg_t *)arg;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const void *vp = NULL;
+    uint32_t vl = 0;
+    int32_t rc = valkey_rdma_cluster_get(a->cl, a->key, (uint32_t)strlen(a->key), &vp, &vl);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    a->elapsed_ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
+    a->ok = (rc == 1 && vl == 5 && memcmp(vp, "val-A", 5) == 0);
+    valkey_rdma_buffer_free((void *)vp);
+    return NULL;
+}
+
+static void test_pf4_cluster_per_node_concurrency(void) {
+    /*
+     * PF-4 regression: a stalled command on Node A must NOT block concurrent
+     * commands on Node B or cluster_node_count() (per-node io_lock).
+     */
+    int port_a = 0, port_b = 0;
+    pid_t srv_a = spawn_fake_resp_server(&port_a);
+    pid_t srv_b = spawn_fake_resp_server(&port_b);
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *ctl_a = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port_a, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *ctl_b = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port_b, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl_a != NULL && ctl_b != NULL, "PF-4 control connects");
+
+    char pa_s[16], pb_s[16];
+    snprintf(pa_s, sizeof(pa_s), "%d", port_a);
+    snprintf(pb_s, sizeof(pb_s), "%d", port_b);
+    const char *set_slots[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "127.0.0.1", pa_s, "8192", "16383", "127.0.0.1", pb_s};
+    fake_cmd(ctl_a, 10, set_slots);
+    fake_cmd(ctl_b, 10, set_slots);
+
+    /* Pick one key in Node A's slot range [0..8191] and one in Node B's [8192..16383]. */
+    char key_a[32] = {0}, key_b[32] = {0};
+    for (int i = 0; i < 1000 && (!key_a[0] || !key_b[0]); i++) {
+        char cand[32];
+        int n = snprintf(cand, sizeof(cand), "pf4:k:%d", i);
+        uint16_t slot = valkey_rdma_key_slot(cand, (uint32_t)n);
+        if (!key_a[0] && slot < 8192) memcpy(key_a, cand, (size_t)n + 1U);
+        if (!key_b[0] && slot >= 8192) memcpy(key_b, cand, (size_t)n + 1U);
+    }
+    CHECK(key_a[0] && key_b[0], "PF-4 found keys on both shards");
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port_a);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 2000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_node_count(cl) == 2, "PF-4 discovered 2 nodes");
+
+    CHECK(valkey_rdma_cluster_set(cl, key_a, (uint32_t)strlen(key_a), "val-A", 5, 0, VK_SET_FLAG_NONE) == 1, "PF-4 set A");
+    CHECK(valkey_rdma_cluster_set(cl, key_b, (uint32_t)strlen(key_b), "val-B", 5, 0, VK_SET_FLAG_NONE) == 1, "PF-4 set B");
+
+    /* Delay GET on Node A by 450 ms, then hit Node B concurrently from main thread. */
+    const char *delay_a[] = {"FAKE", "DELAY_REPLY", "450", "GET", "1"};
+    fake_cmd(ctl_a, 5, delay_a);
+
+    pf4_slow_arg_t slow = {cl, key_a, 0, 0};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, pf4_slow_node_worker, &slow) == 0, "PF-4 pthread_create");
+
+    struct timespec sleep_ts = {0, 40 * 1000 * 1000L};
+    nanosleep(&sleep_ts, NULL);
+
+    struct timespec fb0, fb1;
+    clock_gettime(CLOCK_MONOTONIC, &fb0);
+    for (int i = 0; i < 5; i++) {
+        const void *vp = NULL;
+        uint32_t vl = 0;
+        int32_t rc = valkey_rdma_cluster_get(cl, key_b, (uint32_t)strlen(key_b), &vp, &vl);
+        CHECK(rc == 1 && vl == 5 && memcmp(vp, "val-B", 5) == 0, "PF-4 fast shard B succeeded");
+        valkey_rdma_buffer_free((void *)vp);
+    }
+    CHECK(valkey_rdma_cluster_node_count(cl) == 2, "PF-4 node_count non-blocking");
+    clock_gettime(CLOCK_MONOTONIC, &fb1);
+    int64_t fast_ms = (int64_t)(fb1.tv_sec - fb0.tv_sec) * 1000LL + (fb1.tv_nsec - fb0.tv_nsec) / 1000000LL;
+
+    pthread_join(th, NULL);
+    CHECK(slow.ok, "PF-4 slow shard A completed accurately");
+    CHECK(slow.elapsed_ms >= 350, "PF-4 slow shard A actually experienced delay");
+    CHECK(fast_ms < 200, "PF-4 fast shard B was NOT blocked by stalled shard A");
+
+    valkey_rdma_cluster_close(cl);
+
+    /*
+     * PF-4 MUST-FIX #1 regression: interrupting a cluster MUST still wake a
+     * thread blocked in cmd_exec on a node that was pruned from cl->nodes[]
+     * while that call was in flight (retired_head tracking).
+     */
+    {
+        fake_cmd(ctl_a, 10, set_slots);
+        fake_cmd(ctl_b, 10, set_slots);
+        valkey_rdma_cluster_t *cl_ret = valkey_rdma_cluster_connect_ex(
+            seed, 65536, 2000, 4000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+        CHECK(cl_ret != NULL, err);
+        CHECK(valkey_rdma_cluster_node_count(cl_ret) == 2, "PF-4 retired test starts with 2 nodes");
+        /* Ensure both Node A and Node B engines are live before stalling A. */
+        const void *vp = NULL;
+        uint32_t vl = 0;
+        CHECK(valkey_rdma_cluster_get(cl_ret, key_a, (uint32_t)strlen(key_a), &vp, &vl) == 1, "prime A");
+        valkey_rdma_buffer_free((void *)vp);
+        CHECK(valkey_rdma_cluster_get(cl_ret, key_b, (uint32_t)strlen(key_b), &vp, &vl) == 1, "prime B");
+        valkey_rdma_buffer_free((void *)vp);
+
+        const char *long_delay_a[] = {"FAKE", "DELAY_REPLY", "3000", "GET", "1"};
+        fake_cmd(ctl_a, 5, long_delay_a);
+
+        pf4_slow_arg_t stalled = {cl_ret, key_a, 0, 0};
+        pthread_t th_ret;
+        CHECK(pthread_create(&th_ret, NULL, pf4_slow_node_worker, &stalled) == 0, "PF-4 retired pthread_create");
+        struct timespec wait_ts = {0, 60 * 1000 * 1000L};
+        nanosleep(&wait_ts, NULL);
+
+        /* Prune Node A from topology via Node B (trylock skips stalled A!). */
+        const char *only_b_slots[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pb_s};
+        fake_cmd(ctl_b, 6, only_b_slots);
+        struct timespec r0, r1;
+        clock_gettime(CLOCK_MONOTONIC, &r0);
+        CHECK(valkey_rdma_cluster_refresh_slots(cl_ret) == VALKEY_RDMA_FFM_OK,
+              "PF-4 refresh via idle Node B succeeds while Node A is stalled");
+        clock_gettime(CLOCK_MONOTONIC, &r1);
+        int64_t ref_ms = (int64_t)(r1.tv_sec - r0.tv_sec) * 1000LL + (r1.tv_nsec - r0.tv_nsec) / 1000000LL;
+        CHECK(ref_ms < 300, "PF-4 refresh did not block on stalled Node A");
+        CHECK(valkey_rdma_cluster_node_count(cl_ret) == 1, "PF-4 Node A pruned while in-flight");
+
+        /* Interrupt cluster: MUST wake thread blocked on retired Node A immediately. */
+        valkey_rdma_cluster_interrupt(cl_ret);
+        pthread_join(th_ret, NULL);
+        CHECK(!stalled.ok, "PF-4 interrupted retired-node GET failed with EOF");
+        CHECK(stalled.elapsed_ms < 800, "PF-4 retired-node GET woke promptly on interrupt (<800ms)");
+        valkey_rdma_cluster_close(cl_ret);
+    }
+
+    /*
+     * PF-4 MUST-FIX #2 regression: concurrent GETs hitting connection drops on a
+     * single-node cluster must not spuriously fail refresh when a sibling thread
+     * reconnects between Pass 0 and Pass 1.
+     */
+    {
+        const char *only_b_slots[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pb_s};
+        fake_cmd(ctl_b, 6, only_b_slots);
+        char seed_b[64];
+        snprintf(seed_b, sizeof(seed_b), "127.0.0.1:%d", port_b);
+        valkey_rdma_cluster_t *cl_drop = valkey_rdma_cluster_connect_ex(
+            seed_b, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+        CHECK(cl_drop != NULL, err);
+        CHECK(valkey_rdma_cluster_set(cl_drop, key_b, (uint32_t)strlen(key_b), "val-A", 5, 0, VK_SET_FLAG_NONE) == 1,
+              "PF-4 drop test seed");
+        const char *drop_gets[] = {"FAKE", "DROP_NEXT", "GET", "4"};
+        fake_cmd(ctl_b, 4, drop_gets);
+
+        pf4_slow_arg_t workers[4];
+        pthread_t ths[4];
+        for (int i = 0; i < 4; i++) {
+            workers[i].cl = cl_drop;
+            workers[i].key = key_b;
+            workers[i].ok = 0;
+            workers[i].elapsed_ms = 0;
+            CHECK(pthread_create(&ths[i], NULL, pf4_slow_node_worker, &workers[i]) == 0, "PF-4 drop thread");
+        }
+        for (int i = 0; i < 4; i++) {
+            pthread_join(ths[i], NULL);
+            CHECK(workers[i].ok, "PF-4 concurrent drop-race GET must succeed without spurious refresh error");
+        }
+
+        /*
+         * PF-4 stale-socket refresh regression: if the server closed a cached
+         * idle connection (so Pass 0 sees connected==1 until CLUSTER SLOTS hits
+         * EOF), Pass 1 must still reconnect that node instead of skipping it.
+         */
+        const char *drop_cluster_slots[] = {"FAKE", "DROP_NEXT", "CLUSTER", "1"};
+        fake_cmd(ctl_b, 4, drop_cluster_slots);
+        CHECK(valkey_rdma_cluster_refresh_slots(cl_drop) == VALKEY_RDMA_FFM_OK,
+              "PF-4 refresh_slots must reconnect stale cached socket in Pass 1");
+        valkey_rdma_cluster_close(cl_drop);
+    }
+
+    valkey_rdma_engine_close(ctl_a);
+    valkey_rdma_engine_close(ctl_b);
+    kill(srv_a, SIGTERM);
+    kill(srv_b, SIGTERM);
+    waitpid(srv_a, NULL, 0);
+    waitpid(srv_b, NULL, 0);
+    printf("  [PASS] test_pf4_cluster_per_node_concurrency (shardA=%lldms, 5x shardB=%lldms, retired-interrupt & drop-race OK)\n",
+           (long long)slow.elapsed_ms, (long long)fast_ms);
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -2016,6 +2215,7 @@ int main(void) {
 
     test_cl2_empty_and_null_hosts();
     test_cl3_topology_refresh_pruning_and_ask_tryagain();
+    test_pf4_cluster_per_node_concurrency();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

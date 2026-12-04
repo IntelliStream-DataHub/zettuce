@@ -18,5 +18,5 @@ Zettuce (Zero-Copy Lettuce) is a multi-language Valkey-over-RDMA client suite ba
 - **Valkey-over-RDMA wire invariants**:
   - `RegisterXferMemory` (opcode 3) must only be sent on establishment and when `recv_offset == recv_length`.
   - When consuming the final bytes of `recv_buf`, copy any returned scalar string into the C arena *before* calling `valkey_rdma_rx_consume()`.
-  - Keep non-blocking hot-path functions (`rx_poll`, `tx_commit`, `tx_commit_and_poll`, `rx_consume`, `key_slot`, accessors) zero-syscall so Java FFM `Linker.Option.critical(false)` remains safe.
+  - Keep pure userspace metadata accessors and `valkey_rdma_key_slot` zero-syscall and lock-free so Java FFM `Linker.Option.critical(false)` remains safe; never mark I/O, locking, or verbs downcalls as `critical`.
 - **Testing**: Run `make test` (all four language suites + Jepsen chaos & linearizability suite) on RDMA hardware before finalizing changes.

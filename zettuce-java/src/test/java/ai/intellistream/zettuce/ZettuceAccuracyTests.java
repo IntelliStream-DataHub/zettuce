@@ -50,6 +50,7 @@ public class ZettuceAccuracyTests {
         testPhase5Security();
         testPhase6Pools();
         testPhase7ClientBugs();
+        testPhase8Performance();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -1218,6 +1219,97 @@ public class ZettuceAccuracyTests {
             stopServer(fakeSrv);
         }
         System.out.println("  [PASS] testPhase7ClientBugs (CB-1, CB-2, CB-3, CB-4, CB-6 native + Java fallback)");
+    }
+
+    private static void testPhase8Performance() throws Exception {
+        int[] portBox = new int[1];
+        Process fakeSrv = startFakeRespServer(portBox);
+        int port = portBox[0];
+        try {
+            RdmaConnectionOptions tcpOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(3))
+                    .build();
+
+            // PF-5: pool.async() uses bounded platform threads by default, so saturating slow native FFM
+            // calls never pins virtual-thread carriers or starves unrelated virtual threads.
+            int concurrency = Math.max(Runtime.getRuntime().availableProcessors() * 2, 16);
+            try (ValkeyRdmaPool pool = Zettuce.pool("127.0.0.1", port, concurrency, tcpOpts)) {
+                ValkeyRdmaAsyncCommands async = pool.async();
+                async.set("pf5:k", "pf5-val").get(5, TimeUnit.SECONDS);
+
+                // Verify worker thread is a platform daemon thread (never virtual).
+                Boolean isVirtualWorker = async.withConnection(c -> Thread.currentThread().isVirtual())
+                        .get(5, TimeUnit.SECONDS);
+                String workerName = async.withConnection(c -> Thread.currentThread().getName())
+                        .get(5, TimeUnit.SECONDS);
+                check("PF-5 default async worker is NOT a virtual thread", Boolean.FALSE.equals(isVirtualWorker));
+                check("PF-5 default async worker name prefix", workerName.startsWith("zettuce-pool-async-"));
+
+                try (ValkeyRdmaConnection ctl = Zettuce.connect("127.0.0.1", port, tcpOpts)) {
+                    ctl.execute("FAKE", "DELAY_REPLY", "350", "GET", Integer.toString(concurrency));
+                }
+                List<CompletableFuture<String>> slowFuts = new ArrayList<>(concurrency);
+                for (int i = 0; i < concurrency; i++) {
+                    slowFuts.add(async.get("pf5:k"));
+                }
+                Thread.sleep(40);
+
+                // Schedule an unrelated virtual thread while all native pool calls are blocked in C.
+                long vtStart = System.nanoTime();
+                CompletableFuture<Long> vtDone = new CompletableFuture<>();
+                Thread.startVirtualThread(() -> vtDone.complete((System.nanoTime() - vtStart) / 1_000_000L));
+                long vtLatencyMs = vtDone.get(2, TimeUnit.SECONDS);
+                check("PF-5 unrelated virtual thread not starved (" + vtLatencyMs + "ms)", vtLatencyMs < 150);
+
+                for (CompletableFuture<String> f : slowFuts) {
+                    check("PF-5 slow async GET value", "pf5-val".equals(f.get(5, TimeUnit.SECONDS)));
+                }
+            }
+
+            // PF-5 backpressure: queued async tasks count queue wait against borrowTimeout and increment timeoutsTotal.
+            ValkeyRdmaClient bpClient = ValkeyRdmaClient.create("127.0.0.1", port, tcpOpts);
+            try (ValkeyRdmaPool bpPool = new ValkeyRdmaPool(bpClient, 1, 1, Duration.ofMillis(120), Duration.ofSeconds(60))) {
+                ValkeyRdmaAsyncCommands bpAsync = bpPool.async();
+                bpAsync.set("pf5:bp", "ok").get(5, TimeUnit.SECONDS);
+                try (ValkeyRdmaConnection ctl = Zettuce.connect("127.0.0.1", port, tcpOpts)) {
+                    ctl.execute("FAKE", "DELAY_REPLY", "400", "GET", "1");
+                }
+                CompletableFuture<String> f1 = bpAsync.get("pf5:bp");
+                Thread.sleep(20);
+                CompletableFuture<String> f2 = bpAsync.get("pf5:bp");
+                check("PF-5 first slow GET succeeded", "ok".equals(f1.get(5, TimeUnit.SECONDS)));
+                boolean timedOut = false;
+                try {
+                    f2.get(5, TimeUnit.SECONDS);
+                } catch (java.util.concurrent.ExecutionException expected) {
+                    timedOut = expected.getCause() instanceof RdmaException
+                            && expected.getCause().getMessage().contains("borrow timeout");
+                }
+                check("PF-5 queued async GET honored borrowTimeout", timedOut);
+                check("PF-5 timeoutsTotal incremented", bpPool.metrics().timeoutsTotal() >= 1);
+            }
+
+            // PF-7: Short ASCII (<=64B), large ASCII (>64B bulk copy), and mixed UTF-8 (<=64B and >64B) fidelity.
+            try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", port, tcpOpts)) {
+                int[] sizes = new int[] { 0, 1, 16, 63, 64, 65, 256, 4096, 131072 };
+                for (int sz : sizes) {
+                    String val = "A".repeat(sz);
+                    String key = "pf7:ascii:" + sz;
+                    check("PF-7 set ascii len=" + sz, "OK".equals(c.set(key, val)));
+                    check("PF-7 get ascii len=" + sz, val.equals(c.get(key)));
+                }
+                String shortUtf8 = "hi-é-🚀";
+                String longUtf8 = "prefix-".repeat(20) + "日本語-🚀-end";
+                check("PF-7 set short UTF-8", "OK".equals(c.set("pf7:u8s", shortUtf8)));
+                check("PF-7 get short UTF-8", shortUtf8.equals(c.get("pf7:u8s")));
+                check("PF-7 set long UTF-8", "OK".equals(c.set("pf7:u8l", longUtf8)));
+                check("PF-7 get long UTF-8", longUtf8.equals(c.get("pf7:u8l")));
+            }
+        } finally {
+            stopServer(fakeSrv);
+        }
+        System.out.println("  [PASS] testPhase8Performance (PF-3, PF-5 platform-thread async, PF-7 ASCII bulk copy)");
     }
 
     private static void runPhase7BackendContractTest(int port, boolean forceJavaFallback) throws Exception {

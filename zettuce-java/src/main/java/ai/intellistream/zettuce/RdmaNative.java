@@ -10,16 +10,15 @@
  * transitions, JNIEnv marshaling, and heap pinning overhead on every call), we
  * bind every C symbol once at class-load time via Linker.nativeLinker().
  *
- * Critical vs. regular downcall classification:
- *   - CRITICAL (Linker.Option.critical(false)): Pure userspace C calls that
- *     never block on syscalls and never upcall into Java (rxPoll, txCommit,
- *     rxConsume, isConnected, and the TX/RX buffer metadata accessors). The
- *     JIT compiles these down to direct native call instructions with minimal
- *     stub overhead (~5-15 ns), making tight RDMA polling loops competitive
- *     with native C.
- *   - REGULAR: Blocking or kernel-entering operations (connect, close,
- *     txAcquire, write, rxWait, processEvents, selectorPoll) that must allow
- *     JVM safepoints/GC to proceed while waiting in epoll_wait().
+ * Critical vs. regular downcall classification (PF-3):
+ *   - CRITICAL (Linker.Option.critical(false)): Strictly pure userspace C
+ *     field accessors that never block, never lock, never make syscalls on any
+ *     transport (RDMA, TCP, or Unix), and never upcall into Java (isConnected,
+ *     epollFd, and the TX/RX buffer metadata accessors).
+ *   - REGULAR: Every function that can invoke a syscall, acquire a lock, post
+ *     verbs WRs, or wait/poll on I/O (connect, close, txAcquire, txCommit,
+ *     txCommitAndPoll, write, rxPoll, rxPollSpin, rxWait, rxConsume, armCq,
+ *     processEvents, selectorPoll) so JVM safepoints and GC are never blocked.
  *
  *-------------------------------------------------------------------------
  */
@@ -41,9 +40,9 @@ import java.nio.file.StandardCopyOption;
 /**
  * Java Foreign Function &amp; Memory (FFM) API bindings to {@code libvalkey_rdma_ffm.so}.
  * <p>
- * Non-blocking userspace hot-path calls ({@link #rxPoll}, {@link #txCommit}, {@link #rxConsume}, and buffer accessors) are
- * bound with {@link Linker.Option#critical(boolean) critical(false)} to eliminate JNI/safepoint transition overhead and achieve
- * C-like microsecond RDMA latency.
+ * Pure userspace metadata accessors ({@link #isConnected}, {@link #rxBase}, {@link #txBase}, etc.) are bound with
+ * {@link Linker.Option#critical(boolean) critical(false)}, while all I/O and verbs calls use regular downcalls so JVM
+ * safepoints and GC are never blocked on any transport (RDMA, TCP, or Unix).
  *
  * @since 8.0
  */
@@ -221,20 +220,20 @@ public final class RdmaNative {
             txAcquire = downcall(linker, lookup, "valkey_rdma_tx_acquire", FunctionDescriptor.of(ValueLayout.JAVA_LONG,
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
             txCommit = downcall(linker, lookup, "valkey_rdma_tx_commit",
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT), critical);
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
             txCommitAndPoll = downcall(linker, lookup, "valkey_rdma_tx_commit_and_poll", FunctionDescriptor
-                    .of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), critical);
+                    .of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             write = downcall(linker, lookup, "valkey_rdma_write", FunctionDescriptor.of(ValueLayout.JAVA_LONG,
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 
             rxPoll = downcall(linker, lookup, "valkey_rdma_rx_poll",
-                    FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS), critical);
+                    FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
             rxPollSpin = downcall(linker, lookup, "valkey_rdma_rx_poll_spin",
-                    FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT), critical);
+                    FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
             rxWait = downcall(linker, lookup, "valkey_rdma_rx_wait", FunctionDescriptor.of(ValueLayout.JAVA_LONG,
                     ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             rxConsume = downcall(linker, lookup, "valkey_rdma_rx_consume",
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT), critical);
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
             processEvents = downcall(linker, lookup, "valkey_rdma_process_events",
                     FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
 
@@ -259,7 +258,7 @@ public final class RdmaNative {
             epollFd = downcall(linker, lookup, "valkey_rdma_epoll_fd",
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
             armCq = downcall(linker, lookup, "valkey_rdma_arm_cq",
-                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
 
             selCreate = downcall(linker, lookup, "valkey_rdma_selector_create", FunctionDescriptor.of(ValueLayout.ADDRESS));
             selDestroy = downcall(linker, lookup, "valkey_rdma_selector_destroy",

@@ -399,19 +399,6 @@ static int extract_arg_bytes(PyObject *obj, const void **out_ptr, uint32_t *out_
         *out_len = (uint32_t)len;
         return 0;
     }
-    if (PyObject_CheckBuffer(obj)) {
-        if (PyObject_GetBuffer(obj, &pin->view, PyBUF_SIMPLE) != 0) {
-            return -1;
-        }
-        if (check_arg_u32_len(pin->view.len) != 0) {
-            PyBuffer_Release(&pin->view);
-            return -1;
-        }
-        pin->has_view = 1;
-        *out_ptr = pin->view.buf;
-        *out_len = (uint32_t)pin->view.len;
-        return 0;
-    }
     if ((PyLong_Check(obj) && !PyBool_Check(obj)) || PyFloat_Check(obj)) {
         PyObject *s_obj = PyObject_Str(obj);
         if (!s_obj) {
@@ -426,6 +413,19 @@ static int extract_arg_bytes(PyObject *obj, const void **out_ptr, uint32_t *out_
         *out_ptr = s;
         *out_len = (uint32_t)len;
         pin->owner = s_obj;
+        return 0;
+    }
+    if (PyObject_CheckBuffer(obj)) {
+        if (PyObject_GetBuffer(obj, &pin->view, PyBUF_SIMPLE) != 0) {
+            return -1;
+        }
+        if (check_arg_u32_len(pin->view.len) != 0) {
+            PyBuffer_Release(&pin->view);
+            return -1;
+        }
+        pin->has_view = 1;
+        *out_ptr = pin->view.buf;
+        *out_len = (uint32_t)pin->view.len;
         return 0;
     }
     PyErr_Format(PyExc_TypeError, "unsupported Valkey argument type: %s", Py_TYPE(obj)->tp_name);
@@ -1262,9 +1262,12 @@ static PyObject *py_batch_add_ping(PyObject *self, PyObject *cap) {
     py_engine_guard_t *g = NULL;
     valkey_rdma_engine_t *eng = engine_acquire(cap, &g);
     if (!eng) return NULL;
-    int32_t rc = valkey_rdma_batch_add_ping(eng);
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_batch_add_ping(eng);
+    Py_END_ALLOW_THREADS
     if (rc != VALKEY_RDMA_FFM_OK) {
-        PyErr_Format(RdmaError, "batch_add_ping failed: %s", valkey_rdma_engine_last_error(eng));
+        set_engine_rc_err(rc, "batch_add_ping", eng);
         engine_release(g);
         return NULL;
     }
@@ -1289,10 +1292,13 @@ static PyObject *py_batch_add_get(PyObject *self, PyObject *const *args, Py_ssiz
         py_arg_pin_release(&kpin);
         return NULL;
     }
-    int32_t rc = valkey_rdma_batch_add_get(eng, kptr, klen);
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_batch_add_get(eng, kptr, klen);
+    Py_END_ALLOW_THREADS
     py_arg_pin_release(&kpin);
     if (rc != VALKEY_RDMA_FFM_OK) {
-        PyErr_Format(RdmaError, "batch_add_get failed: %s", valkey_rdma_engine_last_error(eng));
+        set_engine_rc_err(rc, "batch_add_get", eng);
         engine_release(g);
         return NULL;
     }
@@ -1322,11 +1328,14 @@ static PyObject *py_batch_add_set(PyObject *self, PyObject *const *args, Py_ssiz
         py_arg_pin_release(&vpin);
         return NULL;
     }
-    int32_t rc = valkey_rdma_batch_add_set(eng, kptr, klen, vptr, vlen);
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_batch_add_set(eng, kptr, klen, vptr, vlen);
+    Py_END_ALLOW_THREADS
     py_arg_pin_release(&kpin);
     py_arg_pin_release(&vpin);
     if (rc != VALKEY_RDMA_FFM_OK) {
-        PyErr_Format(RdmaError, "batch_add_set failed: %s", valkey_rdma_engine_last_error(eng));
+        set_engine_rc_err(rc, "batch_add_set", eng);
         engine_release(g);
         return NULL;
     }
@@ -1358,10 +1367,13 @@ static PyObject *py_batch_add(PyObject *self, PyObject *const *args, Py_ssize_t 
         release_argv_seq(argc, s_ptrs, ptrs, lens, pins);
         return NULL;
     }
-    int32_t rc = valkey_rdma_batch_add(eng, argc, ptrs, lens);
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_batch_add(eng, argc, ptrs, lens);
+    Py_END_ALLOW_THREADS
     release_argv_seq(argc, s_ptrs, ptrs, lens, pins);
     if (rc != VALKEY_RDMA_FFM_OK) {
-        PyErr_Format(RdmaError, "batch_add failed: %s", valkey_rdma_engine_last_error(eng));
+        set_engine_rc_err(rc, "batch_add", eng);
         engine_release(g);
         return NULL;
     }

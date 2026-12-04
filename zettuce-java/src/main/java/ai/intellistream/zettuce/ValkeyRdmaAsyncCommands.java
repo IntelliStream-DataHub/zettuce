@@ -19,15 +19,16 @@ import java.util.function.Function;
  *
  * <h2>Minimizing Overhead</h2>
  * <ul>
- *   <li><strong>Already on a worker/blocking/virtual thread? Use {@link ValkeyRdmaPool#execute} directly:</strong>
+ *   <li><strong>Already on a worker/blocking thread? Use {@link ValkeyRdmaPool#execute} directly:</strong>
  *       Synchronous {@code pool.execute(...)} adds virtually zero overhead (~0.02–0.08 &mu;s) over a raw connection and
- *       avoids per-command {@link CompletableFuture} dispatch (~4–5 &mu;s on virtual threads, ~9–80 &mu;s on idle fixed
- *       OS thread pools). In Micronaut controllers annotated with {@code @ExecuteOn(TaskExecutors.BLOCKING)}, Spring MVC,
- *       or Quarkus {@code @RunOnVirtualThread}, prefer synchronous {@code pool.execute(...)}.</li>
- *   <li><strong>Calling from a Netty/Vert.x event loop? Use this facade with virtual threads:</strong>
- *       Use {@link ValkeyRdmaPool#async()} (or Micronaut's {@code @Named(TaskExecutors.BLOCKING)} configured with
- *       {@code type: virtual}) so event-loop threads never stall during network I/O or failover while keeping dispatch
- *       overhead around ~4–5 &mu;s.</li>
+ *       avoids per-command {@link CompletableFuture} dispatch. In Micronaut controllers annotated with
+ *       {@code @ExecuteOn(TaskExecutors.BLOCKING)} or Spring MVC worker threads, prefer synchronous
+ *       {@code pool.execute(...)}.</li>
+ *   <li><strong>Calling from a Netty/Vert.x event loop? Use {@link ValkeyRdmaPool#async()} (platform threads):</strong>
+ *       Blocking native FFM calls ({@code epoll_wait}, {@code io_uring_enter}, RDMA CQ waits) pin JVM virtual-thread
+ *       carriers; {@link ValkeyRdmaPool#async()} therefore uses a bounded pool of daemon platform threads (sized to
+ *       {@code maxTotal}) by default, enforcing {@code borrowTimeout} from submission time. Supply a custom platform-thread
+ *       {@link Executor} via {@link ValkeyRdmaPool#async(Executor)} if your framework manages its own blocking pool.</li>
  *   <li><strong>Batch multi-command operations:</strong> Prefer {@link #withConnection(Function)} or
  *       {@link #executeBatch(Consumer)} over chaining separate {@code async.get(...).thenCompose(v -> async.expire(...))}
  *       calls so you pay only one executor handoff and one pool borrow per logical operation.</li>

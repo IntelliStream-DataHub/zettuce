@@ -324,12 +324,11 @@ public final class RdmaEngineNative {
         MH_CMD_EXEC = bind(linker, lookup, "valkey_rdma_cmd_exec", FunctionDescriptor.of(ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
 
-        MH_BATCH_RESET = bind(linker, lookup, "valkey_rdma_batch_reset", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS),
-                critical);
+        MH_BATCH_RESET = bind(linker, lookup, "valkey_rdma_batch_reset", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_BATCH_ADD = bind(linker, lookup, "valkey_rdma_batch_add", FunctionDescriptor.of(ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         MH_BATCH_ADD_PING = bind(linker, lookup, "valkey_rdma_batch_add_ping",
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_BATCH_ADD_GET = bind(linker, lookup, "valkey_rdma_batch_add_get",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_BATCH_ADD_SET = bind(linker, lookup, "valkey_rdma_batch_add_set", FunctionDescriptor.of(ValueLayout.JAVA_INT,
@@ -354,7 +353,7 @@ public final class RdmaEngineNative {
         MH_CLUSTER_SET_RETRY = bind(linker, lookup, "valkey_rdma_cluster_set_retry_policy",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CLUSTER_NODE_COUNT = bind(linker, lookup, "valkey_rdma_cluster_node_count",
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_CLUSTER_LAST_ERROR = bind(linker, lookup, "valkey_rdma_cluster_last_error",
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         MH_CLUSTER_EXEC = bind(linker, lookup, "valkey_rdma_cluster_exec",

@@ -1385,22 +1385,40 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         }
     }
 
+    private static final int ASCII_BULK_COPY_THRESHOLD = 64;
+
     private int writeArgString(long offset, String s) {
-        if (RdmaRespCodec.isAscii(s)) {
-            int len = s.length();
+        int len = s.length();
+        if (len == 0) {
+            return 0;
+        }
+        if (len <= ASCII_BULK_COPY_THRESHOLD) {
+            // PF-7: Single-pass zero-allocation fast path for short ASCII keys/args.
             ensureArgBufCapacity(offset + len);
             for (int i = 0; i < len; i++) {
-                argBuf.set(ValueLayout.JAVA_BYTE, offset + i, (byte) s.charAt(i));
+                char ch = s.charAt(i);
+                if (ch >= 0x80) {
+                    byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+                    ensureArgBufCapacity(offset + bytes.length);
+                    MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
+                    return bytes.length;
+                }
+                argBuf.set(ValueLayout.JAVA_BYTE, offset + i, (byte) ch);
             }
             return len;
+        }
+        if (RdmaRespCodec.isAscii(s)) {
+            // PF-7: Bulk-copy larger ASCII payloads via ISO_8859_1 (intrinsic arraycopy on compact strings) + memcpy.
+            byte[] bytes = s.getBytes(StandardCharsets.ISO_8859_1);
+            ensureArgBufCapacity(offset + bytes.length);
+            MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
+            return bytes.length;
         }
         // SE-1: always copy and return the exact UTF-8 byte length produced by getBytes()
         // so unpaired surrogates ('?') never cause stale off-heap bytes to be sent.
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         ensureArgBufCapacity(offset + bytes.length);
-        if (bytes.length > 0) {
-            MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
-        }
+        MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
         return bytes.length;
     }
 

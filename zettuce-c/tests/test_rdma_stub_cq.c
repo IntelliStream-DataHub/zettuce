@@ -279,6 +279,90 @@ static void test_stub_cq_poll_zero_timeout_cb2(void) {
     printf("  [PASS] test_stub_cq_poll_zero_timeout_cb2 (%lld ms)\n", (long long)elapsed);
 }
 
+static void test_stub_cq_pf1_pf2_linear_boundary_and_large_array(void) {
+    /*
+     * PF-1 regression: draining tens of thousands of pipelined replies buffered
+     * in rx_boundary must advance rx_boundary_pos in O(1) without O(N^2) memmove.
+     */
+    {
+        const uint32_t rx_cap = 512 * 1024;
+        rdma_stub_ctx_t ctx;
+        CHECK(rdma_stub_init(&ctx, rx_cap, 5000) == 0, "rdma_stub_init PF-1");
+        const int N = 40000;
+        /* First reply straddles 512 KiB recv_buf so it spills into rx_boundary,
+         * and the second 512 KiB chunk appends all 40k +PONG\r\n replies into rx_boundary. */
+        size_t bulk_len = rx_cap + 16U;
+        size_t total_sz = 32 + bulk_len + 2 + (size_t)N * 7U;
+        uint8_t *stream = (uint8_t *)malloc(total_sz);
+        CHECK(stream != NULL, "malloc PF-1 stream");
+        size_t off = (size_t)snprintf((char *)stream, 32, "$%zu\r\n", bulk_len);
+        memset(stream + off, 'P', bulk_len);
+        off += bulk_len;
+        stream[off++] = '\r';
+        stream[off++] = '\n';
+        for (int i = 0; i < N; i++) {
+            memcpy(stream + off, "+PONG\r\n", 7);
+            off += 7;
+        }
+        rdma_stub_set_stream(&ctx, stream, off, rx_cap);
+
+        int64_t t0 = monotonic_ms();
+        valkey_rdma_reply_t rep;
+        valkey_rdma_engine_reset_arena(ctx.eng);
+        CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 5000, &rep) == VALKEY_RDMA_FFM_OK,
+              "PF-1 first straddling bulk reply");
+        CHECK(rep.type == VK_REPLY_STRING && rep.str_len == bulk_len, "PF-1 first reply len");
+        CHECK(ctx.eng->rx_boundary_pos < ctx.eng->rx_boundary_len, "PF-1 pipelined replies buffered in rx_boundary");
+        for (int i = 0; i < N; i++) {
+            valkey_rdma_engine_reset_arena(ctx.eng);
+            CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 5000, &rep) == VALKEY_RDMA_FFM_OK,
+                  "PF-1 pipelined PONG");
+            CHECK(rep.type == VK_REPLY_STRING && rep.str_len == 4 && memcmp(rep.ptr, "PONG", 4) == 0,
+                  "PF-1 PONG match");
+        }
+        CHECK(ctx.eng->rx_boundary_pos == 0 && ctx.eng->rx_boundary_len == 0, "PF-1 rx_boundary reset when empty");
+        int64_t dt = monotonic_ms() - t0;
+        CHECK(dt < 2000, "PF-1 40k pipelined replies must complete linearly (<2000ms)");
+        rdma_stub_destroy(&ctx);
+        free(stream);
+        printf("  [PASS] test_stub_cq_pf1_linear_rx_boundary (40k replies in %lld ms)\n", (long long)dt);
+    }
+
+    /*
+     * PF-2 regression: a large multi-chunk array (100k elements across 4 KiB
+     * chunks) must scan incrementally in O(N) rather than re-parsing from byte 0
+     * on every chunk.
+     */
+    {
+        rdma_stub_ctx_t ctx;
+        CHECK(rdma_stub_init(&ctx, 4096, 5000) == 0, "rdma_stub_init PF-2");
+        const int N = 100000;
+        size_t cap = 32 + (size_t)N * 10U;
+        uint8_t *wire = (uint8_t *)malloc(cap);
+        CHECK(wire != NULL, "malloc PF-2 wire");
+        size_t off = (size_t)snprintf((char *)wire, cap, "*%d\r\n", N);
+        for (int i = 0; i < N; i++) {
+            off += (size_t)snprintf((char *)wire + off, cap - off, ":%d\r\n", i);
+        }
+        rdma_stub_set_stream(&ctx, wire, off, 4096);
+
+        int64_t t0 = monotonic_ms();
+        valkey_rdma_reply_t rep;
+        valkey_rdma_engine_reset_arena(ctx.eng);
+        CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 5000, &rep) == VALKEY_RDMA_FFM_OK,
+              "PF-2 read 100k-element array");
+        int64_t dt = monotonic_ms() - t0;
+        CHECK(rep.type == VK_REPLY_ARRAY && rep.str_len == (uint32_t)N, "PF-2 array count == 100k");
+        const valkey_rdma_reply_t *elems = (const valkey_rdma_reply_t *)rep.ptr;
+        CHECK(elems[0].type == VK_REPLY_INTEGER && elems[0].integer == 0, "PF-2 elem[0]");
+        CHECK(elems[N - 1].type == VK_REPLY_INTEGER && elems[N - 1].integer == N - 1, "PF-2 elem[last]");
+        CHECK(dt < 2000, "PF-2 100k multi-chunk array must parse linearly (<2000ms)");
+        rdma_stub_destroy(&ctx);
+        free(wire);
+        printf("  [PASS] test_stub_cq_pf2_incremental_large_array (100k elems in %lld ms)\n", (long long)dt);
+    }
+}
+
 int main(void) {
     printf("=== Zettuce RDMA Stub CQ Read-Path Test Suite (TH-2) ===\n");
     test_stub_cq_tiny_chunks_and_wraps();
@@ -290,6 +374,7 @@ int main(void) {
     test_stub_cq_reject_oversized_remote_tx_ce10();
     test_stub_cq_interrupt_wakes_rx_wait_lc1();
     test_stub_cq_poll_zero_timeout_cb2();
+    test_stub_cq_pf1_pf2_linear_boundary_and_large_array();
     printf("=== RDMA STUB CQ SUITE PASSED ===\n");
     return 0;
 }
