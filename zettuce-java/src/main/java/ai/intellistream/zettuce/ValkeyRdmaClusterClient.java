@@ -274,7 +274,7 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             Preconditions.notNull(args[i], "Command argument must not be null");
             argBytes[i] = args[i].getBytes(StandardCharsets.UTF_8);
             totalBytes += argBytes[i].length;
-            if (totalBytes > 512L * 1024L * 1024L) {
+            if (totalBytes > ValkeyRdmaConnection.MAX_ARG_BUF_BYTES) {
                 throw new IllegalArgumentException("Cluster command arguments exceed maximum allowed size");
             }
         }

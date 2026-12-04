@@ -43,9 +43,11 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
 
     private final RdmaConnectionOptions options;
 
-    private final Arena scratchArena;
+    private Arena scratchArena;
 
-    private final JavaTcpRespBackend javaBackend;
+    private JavaTcpRespBackend javaBackend;
+
+    private final ValkeyRdmaPool owningPool;
 
     private MemorySegment engHandle;
 
@@ -56,13 +58,13 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
 
     private MemorySegment argvLens;
 
-    private final MemorySegment outPtr;
+    private MemorySegment outPtr;
 
-    private final MemorySegment outLen;
+    private MemorySegment outLen;
 
-    private final MemorySegment outLong;
+    private MemorySegment outLong;
 
-    private final MemorySegment replySlot;
+    private MemorySegment replySlot;
 
     private MemorySegment batchReplyBuf;
 
@@ -88,6 +90,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         this.host = host;
         this.port = port;
         this.options = options;
+        this.owningPool = null;
 
         boolean useJavaFallback = !RdmaNative.isNativeAvailable() || Boolean.getBoolean("zettuce.force.java.fallback");
         if (useJavaFallback) {
@@ -105,17 +108,24 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             this.javaBackend = new JavaTcpRespBackend(host, port, options);
         } else {
             this.javaBackend = null;
-            this.scratchArena = Arena.ofShared();
-            this.argBuf = scratchArena.allocate(64 * 1024);
-            this.argvPtrs = scratchArena.allocate(ValueLayout.ADDRESS, 64);
-            this.argvLens = scratchArena.allocate(ValueLayout.JAVA_INT, 64);
-            this.outPtr = scratchArena.allocate(ValueLayout.ADDRESS);
-            this.outLen = scratchArena.allocate(ValueLayout.JAVA_INT);
-            this.outLong = scratchArena.allocate(ValueLayout.JAVA_LONG);
-            this.replySlot = scratchArena.allocate(RdmaEngineNative.REPLY_SIZE);
-            this.batchReplyCap = 256;
-            this.batchReplyBuf = scratchArena.allocate(RdmaEngineNative.REPLY_SIZE * batchReplyCap);
-            this.engHandle = RdmaEngineNative.engineConnect(host, port, options);
+            // PL-4: Free scratchArena immediately if engineConnect() throws.
+            Arena arena = Arena.ofShared();
+            try {
+                this.argBuf = arena.allocate(64 * 1024);
+                this.argvPtrs = arena.allocate(ValueLayout.ADDRESS, 64);
+                this.argvLens = arena.allocate(ValueLayout.JAVA_INT, 64);
+                this.outPtr = arena.allocate(ValueLayout.ADDRESS);
+                this.outLen = arena.allocate(ValueLayout.JAVA_INT);
+                this.outLong = arena.allocate(ValueLayout.JAVA_LONG);
+                this.replySlot = arena.allocate(RdmaEngineNative.REPLY_SIZE);
+                this.batchReplyCap = 256;
+                this.batchReplyBuf = arena.allocate(RdmaEngineNative.REPLY_SIZE * batchReplyCap);
+                this.engHandle = RdmaEngineNative.engineConnect(host, port, options);
+            } catch (Throwable t) {
+                arena.close();
+                throw t;
+            }
+            this.scratchArena = arena;
         }
         /* Replay configured initial session state (AUTH -> HELLO 3 -> SELECT -> CLIENT SETNAME). */
         try {
@@ -135,9 +145,90 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             if (options.getClientName() != null && !options.getClientName().isEmpty()) {
                 execute("CLIENT", "SETNAME", options.getClientName());
             }
+            // PL-1: Mark configured initial session state as the clean pool baseline.
+            clearSessionChanged();
         } catch (RuntimeException e) {
             close();
             throw e;
+        }
+    }
+
+    /**
+     * Move-construct a fresh single-use lease (when {@code owningPool != null}) or an unowned pool-idle holder
+     * (when {@code owningPool == null}) by transferring native handles and off-heap segments from {@code donor}
+     * and permanently disarming {@code donor} (PL-2).
+     */
+    private ValkeyRdmaConnection(ValkeyRdmaPool owningPool, ValkeyRdmaConnection donor) {
+        this.host = donor.host;
+        this.port = donor.port;
+        this.options = donor.options;
+        this.owningPool = owningPool;
+        this.scratchArena = donor.scratchArena;
+        this.javaBackend = donor.javaBackend;
+        this.engHandle = donor.engHandle;
+        this.argBuf = donor.argBuf;
+        this.argvPtrs = donor.argvPtrs;
+        this.argvLens = donor.argvLens;
+        this.outPtr = donor.outPtr;
+        this.outLen = donor.outLen;
+        this.outLong = donor.outLong;
+        this.replySlot = donor.replySlot;
+        this.batchReplyBuf = donor.batchReplyBuf;
+        this.batchReplyCap = donor.batchReplyCap;
+        this.batchGeneration = donor.batchGeneration;
+        // Restore default autoReconnect when moving into or out of a pool so borrower changes don't leak.
+        this.autoReconnect = true;
+
+        donor.scratchArena = null;
+        donor.javaBackend = null;
+        donor.engHandle = null;
+        donor.argBuf = null;
+        donor.argvPtrs = null;
+        donor.argvLens = null;
+        donor.outPtr = null;
+        donor.outLen = null;
+        donor.outLong = null;
+        donor.replySlot = null;
+        donor.batchReplyBuf = null;
+        donor.closing = true;
+        donor.destroyed = true;
+        donor.closed = true;
+    }
+
+    static ValkeyRdmaConnection leaseFrom(ValkeyRdmaPool pool, ValkeyRdmaConnection backing) {
+        return new ValkeyRdmaConnection(pool, backing);
+    }
+
+    /**
+     * Result of {@link #detachForPool(ValkeyRdmaPool)}:
+     * - {@code alreadyReleased == true}: this lease was already returned (idempotent no-op).
+     * - {@code evictedInFlight == true}: released while another thread was still in-flight (interrupted & deferred destroy).
+     * - otherwise: {@code backing} is the detached unowned connection ready to return to the idle list or destroy.
+     */
+    record DetachResult(boolean alreadyReleased, boolean evictedInFlight, ValkeyRdmaConnection backing) {
+    }
+
+    DetachResult detachForPool(ValkeyRdmaPool pool) {
+        synchronized (lifecycleLock) {
+            if (this.owningPool != pool) {
+                throw new IllegalArgumentException("Connection does not belong to this ValkeyRdmaPool");
+            }
+            if (this.closing || this.destroyed) {
+                return new DetachResult(true, false, null);
+            }
+            this.closing = true;
+            this.closed = true;
+            if (this.inFlight > 0) {
+                if (this.engHandle != null) {
+                    RdmaEngineNative.engineInterrupt(this.engHandle);
+                }
+                if (this.javaBackend != null) {
+                    this.javaBackend.interrupt();
+                }
+                return new DetachResult(false, true, null);
+            }
+            ValkeyRdmaConnection moved = new ValkeyRdmaConnection(null, this);
+            return new DetachResult(false, false, moved);
         }
     }
 
@@ -194,6 +285,49 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 return javaBackend.hasWatch();
             }
             return engHandle != null && RdmaEngineNative.engineHasWatch(engHandle);
+        } finally {
+            endCall();
+        }
+    }
+
+    public boolean isSubscribed() {
+        if (!tryBeginCall()) {
+            return false;
+        }
+        try {
+            if (javaBackend != null) {
+                return javaBackend.isSubscribed();
+            }
+            return engHandle != null && RdmaEngineNative.engineIsSubscribed(engHandle);
+        } finally {
+            endCall();
+        }
+    }
+
+    boolean sessionChanged() {
+        if (!tryBeginCall()) {
+            return false;
+        }
+        try {
+            if (javaBackend != null) {
+                return javaBackend.sessionChanged();
+            }
+            return engHandle != null && RdmaEngineNative.engineSessionChanged(engHandle);
+        } finally {
+            endCall();
+        }
+    }
+
+    void clearSessionChanged() {
+        if (!tryBeginCall()) {
+            return;
+        }
+        try {
+            if (javaBackend != null) {
+                javaBackend.clearSessionChanged();
+            } else if (engHandle != null) {
+                RdmaEngineNative.engineClearSessionChanged(engHandle);
+            }
         } finally {
             endCall();
         }
@@ -925,6 +1059,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             }
             boolean wasInTx = inTransactionOrWatch();
             boolean isTxEnd = "EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper);
+            checkTotalStringArgBytes(args);
             ensureArgvCapacity(args.length);
 
             long offset = 0L;
@@ -961,6 +1096,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             }
             boolean wasInTx = inTransactionOrWatch();
             boolean isTxEnd = "EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper);
+            checkTotalRawArgBytes(args);
             ensureArgvCapacity(args.length);
 
             long offset = 0L;
@@ -1083,6 +1219,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 javaBackend.batchAdd(args);
                 return;
             }
+            checkTotalStringArgBytes(args);
             ensureArgvCapacity(args.length);
             long offset = 0L;
             for (int i = 0; i < args.length; i++) {
@@ -1206,7 +1343,29 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
      * =====================================================================
      */
 
-    private static final long MAX_ARG_BUF_BYTES = 512L * 1024L * 1024L;
+    static final long MAX_ARG_BUF_BYTES = 512L * 1024L * 1024L;
+
+    private static void checkTotalStringArgBytes(String[] args) {
+        long total = 0L;
+        for (String s : args) {
+            total += RdmaRespCodec.utf8Length(s);
+            if (total > MAX_ARG_BUF_BYTES) {
+                throw new IllegalArgumentException(
+                        "Command arguments exceed maximum allowed buffer size (" + MAX_ARG_BUF_BYTES + " bytes)");
+            }
+        }
+    }
+
+    private static void checkTotalRawArgBytes(byte[][] args) {
+        long total = 0L;
+        for (byte[] b : args) {
+            total += b.length;
+            if (total > MAX_ARG_BUF_BYTES) {
+                throw new IllegalArgumentException(
+                        "Command arguments exceed maximum allowed buffer size (" + MAX_ARG_BUF_BYTES + " bytes)");
+            }
+        }
+    }
 
     private int writeArgString(long offset, String s) {
         if (RdmaRespCodec.isAscii(s)) {
@@ -1306,6 +1465,11 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
 
     @Override
     public void close() {
+        // PL-2: Closing a pooled lease returns it to the pool once instead of destroying it and leaking the permit.
+        if (owningPool != null) {
+            owningPool.release(this);
+            return;
+        }
         boolean shouldDestroy = false;
         synchronized (lifecycleLock) {
             if (closing) {

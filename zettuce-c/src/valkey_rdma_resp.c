@@ -1895,8 +1895,9 @@ static void apply_immediate_session_effect(valkey_rdma_engine_t *eng,
         (void)resp_replace_heap_bytes(&eng->client_name, &eng->client_name_len, argv[2], argv_lens[2], 0);
         eng->session_changed = 1;
     } else if (clen == 5 && strncasecmp(cmd, "WATCH", 5) == 0) {
+        /* has_watch already makes session_changed() return 1 while active;
+         * clearing via UNWATCH or EXEC restores a clean reusable connection. */
         eng->has_watch = 1;
-        eng->session_changed = 1;
     } else if (clen == 7 && strncasecmp(cmd, "UNWATCH", 7) == 0) {
         eng->has_watch = 0;
     } else if (clen == 5 && strncasecmp(cmd, "RESET", 5) == 0) {
@@ -1924,6 +1925,7 @@ static void apply_immediate_session_effect(valkey_rdma_engine_t *eng,
         eng->session_changed = 1;
     } else if ((clen == 11 && strncasecmp(cmd, "UNSUBSCRIBE", 11) == 0) ||
                (clen == 12 && strncasecmp(cmd, "PUNSUBSCRIBE", 12) == 0)) {
+        eng->session_changed = 1;
         if (rep && (rep->type == VK_REPLY_ARRAY || rep->type == VK_REPLY_PUSH) && rep->str_len >= 3) {
             const valkey_rdma_reply_t *e = (const valkey_rdma_reply_t *)rep->ptr;
             if (e && e[2].type == VK_REPLY_INTEGER && e[2].integer == 0) {
@@ -1931,6 +1933,7 @@ static void apply_immediate_session_effect(valkey_rdma_engine_t *eng,
             }
         }
     } else if (clen == 12 && strncasecmp(cmd, "SUNSUBSCRIBE", 12) == 0) {
+        eng->session_changed = 1;
         if (rep && (rep->type == VK_REPLY_ARRAY || rep->type == VK_REPLY_PUSH) && rep->str_len >= 3) {
             const valkey_rdma_reply_t *e = (const valkey_rdma_reply_t *)rep->ptr;
             if (e && e[2].type == VK_REPLY_INTEGER && e[2].integer == 0) {
@@ -1999,7 +2002,9 @@ static void sniff_session_command(valkey_rdma_engine_t *eng,
                 !(clen == 5 && strncasecmp(cmd, "MULTI", 5) == 0) &&
                 !(clen == 5 && strncasecmp(cmd, "WATCH", 5) == 0) &&
                 !(clen == 7 && strncasecmp(cmd, "UNWATCH", 7) == 0)) {
-                (void)tracked_list_append(&eng->tx_tracked, eng->tx_queued_count, argc, argv, argv_lens);
+                if (tracked_list_append(&eng->tx_tracked, eng->tx_queued_count, argc, argv, argv_lens) != 0) {
+                    eng->session_changed = 1;
+                }
             }
             eng->tx_queued_count++;
         }
@@ -2011,8 +2016,9 @@ static void sniff_session_command(valkey_rdma_engine_t *eng,
     }
 
     if (clen == 5 && strncasecmp(cmd, "MULTI", 5) == 0) {
+        /* in_transaction already makes session_changed() return 1 while open;
+         * a cleanly committed MULTI..EXEC without session mutations stays reusable. */
         eng->in_transaction = 1;
-        eng->session_changed = 1;
         eng->tx_queued_count = 0;
         tracked_list_clear(&eng->tx_tracked);
         return;

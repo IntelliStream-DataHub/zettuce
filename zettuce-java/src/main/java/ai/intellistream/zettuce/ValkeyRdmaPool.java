@@ -122,15 +122,19 @@ public final class ValkeyRdmaPool implements AutoCloseable {
                 PooledEntry entry = idle.pollFirst();
                 if (entry == null) {
                     ValkeyRdmaConnection fresh = client.connect();
+                    if (closed) {
+                        fresh.close();
+                        throw new RdmaException("ValkeyRdmaPool is closed");
+                    }
                     activeCount.incrementAndGet();
                     borrowedTotal.incrementAndGet();
-                    return fresh;
+                    return ValkeyRdmaConnection.leaseFrom(this, fresh);
                 }
                 boolean expired = idleTimeoutNanos > 0 && (now - entry.lastUsedNanos()) > idleTimeoutNanos;
-                if (!expired && entry.conn().isOpen() && !entry.conn().inTransaction()) {
+                if (!expired && entry.conn().isOpen() && !entry.conn().sessionChanged()) {
                     activeCount.incrementAndGet();
                     borrowedTotal.incrementAndGet();
-                    return entry.conn();
+                    return ValkeyRdmaConnection.leaseFrom(this, entry.conn());
                 }
                 evictedTotal.incrementAndGet();
                 entry.conn().close();
@@ -145,18 +149,41 @@ public final class ValkeyRdmaPool implements AutoCloseable {
         if (conn == null) {
             return;
         }
+        // PL-2: Detach lease once; double-release or try-with-resources + release is a safe no-op.
+        ValkeyRdmaConnection.DetachResult detached = conn.detachForPool(this);
+        if (detached.alreadyReleased()) {
+            return;
+        }
         activeCount.decrementAndGet();
         try {
-            if (!closed) {
-                conn.batchResetQuietly();
+            if (detached.evictedInFlight()) {
+                evictedTotal.incrementAndGet();
+                return;
             }
-            if (closed || !conn.isOpen() || conn.inTransaction() || idle.size() >= maxIdle) {
-                conn.close();
+            ValkeyRdmaConnection backing = detached.backing();
+            if (!closed) {
+                backing.batchResetQuietly();
+            }
+            // PL-1 (D3): Close any connection whose session state changed (SELECT/AUTH/HELLO/CLIENT SETNAME/WATCH/MULTI/SUBSCRIBE).
+            if (closed || !backing.isOpen() || backing.sessionChanged() || idle.size() >= maxIdle) {
+                evictedTotal.incrementAndGet();
+                backing.close();
             } else {
-                idle.offerFirst(new PooledEntry(conn, System.nanoTime()));
+                idle.offerFirst(new PooledEntry(backing, System.nanoTime()));
+                // PL-2: Re-check closed after offerFirst so concurrent close() cannot miss this entry.
+                if (closed) {
+                    drainIdle();
+                }
             }
         } finally {
             permits.release();
+        }
+    }
+
+    private void drainIdle() {
+        PooledEntry entry;
+        while ((entry = idle.pollFirst()) != null) {
+            entry.conn().close();
         }
     }
 
@@ -258,10 +285,7 @@ public final class ValkeyRdmaPool implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
-        PooledEntry entry;
-        while ((entry = idle.pollFirst()) != null) {
-            entry.conn().close();
-        }
+        drainIdle();
         ExecutorService exec = ownedVirtualExecutor;
         if (exec != null) {
             exec.shutdown();

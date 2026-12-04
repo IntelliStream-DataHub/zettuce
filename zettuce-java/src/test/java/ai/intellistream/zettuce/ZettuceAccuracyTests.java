@@ -48,6 +48,7 @@ public class ZettuceAccuracyTests {
         testPhase3ClusterThreadSafety();
         testPhase4LifecycleAndBatches();
         testPhase5Security();
+        testPhase6Pools();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -953,6 +954,249 @@ public class ZettuceAccuracyTests {
             stopServer(fakeSrv);
         }
         System.out.println("  [PASS] testPhase5Security (SE-1, SE-2, SE-3, SE-4, SE-6)");
+    }
+
+    private static void testPhase6Pools() throws Exception {
+        int[] portHolder = new int[1];
+        Process fakeSrv = startFakeRespServer(portHolder);
+        try {
+            int port = portHolder[0];
+            RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(3))
+                    .build();
+            ValkeyRdmaClient client = ValkeyRdmaClient.create("127.0.0.1", port, opts);
+
+            // PL-1 (D3): Pool closes and replaces any connection whose session state changed
+            // (SELECT, WATCH, MULTI, AUTH, SUBSCRIBE, CLIENT SETNAME), while reusing clean ones.
+            try (ValkeyRdmaPool pool = new ValkeyRdmaPool(client, 1, 1, Duration.ofSeconds(2), Duration.ofSeconds(60))) {
+                // Clean reuse check (same CLIENT ID)
+                long cleanId1;
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    cleanId1 = ((Number) c.execute("CLIENT", "ID")).longValue();
+                }
+                long cleanId2;
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    cleanId2 = ((Number) c.execute("CLIENT", "ID")).longValue();
+                }
+                check("PL-1 clean connection reused by pool", cleanId1 == cleanId2);
+
+                // Cleanly completed MULTI..SET..EXEC without session mutations must ALSO reuse the same connection!
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    c.multi();
+                    c.set("pl1:clean_tx", "v");
+                    c.exec();
+                }
+                long cleanId3;
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    cleanId3 = ((Number) c.execute("CLIENT", "ID")).longValue();
+                }
+                check("PL-1 cleanly completed MULTI..EXEC reused same connection", cleanId2 == cleanId3);
+
+                // 1. SELECT db mutation
+                long beforeId = cleanId3;
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    c.select(2);
+                    c.set("pl1:db2_only", "secret_in_db2");
+                }
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    long afterId = ((Number) c.execute("CLIENT", "ID")).longValue();
+                    check("PL-1 SELECT evicted dirty connection", afterId != beforeId);
+                    check("PL-1 next borrower is back on DB 0", c.get("pl1:db2_only") == null);
+                    beforeId = afterId;
+                }
+
+                // 2. WATCH mutation
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    c.execute("WATCH", "pl1:watched");
+                }
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    long afterId = ((Number) c.execute("CLIENT", "ID")).longValue();
+                    check("PL-1 WATCH evicted dirty connection", afterId != beforeId);
+                    check("PL-1 next borrower hasWatch==false", !c.hasWatch());
+                    beforeId = afterId;
+                }
+
+                // 3. MULTI mutation (including batched MULTI)
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    c.batch().command("MULTI").set("pl1:in_tx", "1").execute();
+                }
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    long afterId = ((Number) c.execute("CLIENT", "ID")).longValue();
+                    check("PL-1 batched MULTI evicted dirty connection", afterId != beforeId);
+                    check("PL-1 next borrower PING==PONG (not QUEUED)", "PONG".equals(c.ping()));
+                    beforeId = afterId;
+                }
+
+                // 4. AUTH mutation
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    c.auth("otherpass");
+                }
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    long afterId = ((Number) c.execute("CLIENT", "ID")).longValue();
+                    check("PL-1 AUTH evicted dirty connection", afterId != beforeId);
+                    beforeId = afterId;
+                }
+
+                // 5. SUBSCRIBE mutation
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    c.execute("SUBSCRIBE", "pl1:chan");
+                }
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    long afterId = ((Number) c.execute("CLIENT", "ID")).longValue();
+                    check("PL-1 SUBSCRIBE evicted dirty connection", afterId != beforeId);
+                    check("PL-1 next borrower PING==PONG after SUBSCRIBE eviction", "PONG".equals(c.ping()));
+                    beforeId = afterId;
+                }
+
+                // 6. CLIENT SETNAME mutation
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    c.execute("CLIENT", "SETNAME", "dirty-borrower");
+                }
+                try (ValkeyRdmaConnection c = pool.borrow()) {
+                    long afterId = ((Number) c.execute("CLIENT", "ID")).longValue();
+                    check("PL-1 CLIENT SETNAME evicted dirty connection", afterId != beforeId);
+                    check("PL-1 next borrower has clean client name", c.execute("CLIENT", "GETNAME") == null);
+                }
+            }
+
+            // PL-1 baseline check: a pool configured with database=1 & clientName reuses clean connections!
+            RdmaConnectionOptions db1Opts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .database(1)
+                    .clientName("pool-base")
+                    .ioTimeout(Duration.ofSeconds(3))
+                    .build();
+            try (ValkeyRdmaPool db1Pool = new ValkeyRdmaPool(
+                    ValkeyRdmaClient.create("127.0.0.1", port, db1Opts), 1, 1, Duration.ofSeconds(2), Duration.ofSeconds(60))) {
+                long id1;
+                try (ValkeyRdmaConnection c = db1Pool.borrow()) {
+                    id1 = ((Number) c.execute("CLIENT", "ID")).longValue();
+                    check("PL-1 configured clientName active", "pool-base".equals(c.execute("CLIENT", "GETNAME")));
+                }
+                try (ValkeyRdmaConnection c = db1Pool.borrow()) {
+                    long id2 = ((Number) c.execute("CLIENT", "ID")).longValue();
+                    check("PL-1 configured baseline connection reused without false eviction", id1 == id2);
+                }
+            }
+
+            // PL-2: try-with-resources borrow, double-release safety, use-after-release, and release/close race.
+            try (ValkeyRdmaPool pool = new ValkeyRdmaPool(client, 1, 1, Duration.ofMillis(150), Duration.ofSeconds(60))) {
+                // 10 consecutive try (var c = pool.borrow()) never leak permits on maxTotal=1 pool.
+                for (int i = 0; i < 10; i++) {
+                    try (ValkeyRdmaConnection c = pool.borrow()) {
+                        check("PL-2 try-with-resources PING #" + i, "PONG".equals(c.ping()));
+                    }
+                }
+                // Double release + try-with-resources release must NOT inflate permits or return same connection twice.
+                ValkeyRdmaConnection lease1 = pool.borrow();
+                pool.release(lease1);
+                pool.release(lease1); // second release must be a no-op
+                lease1.close();       // close after release must be a no-op
+                boolean useAfterReleaseThrew = false;
+                try {
+                    lease1.ping();
+                } catch (RdmaException expected) {
+                    useAfterReleaseThrew = true;
+                }
+                check("PL-2 use-after-release threw RdmaException", useAfterReleaseThrew);
+
+                // Borrow once -> a second concurrent borrow must time out (proving permits stayed at 1!).
+                try (ValkeyRdmaConnection held = pool.borrow()) {
+                    boolean secondTimedOut = false;
+                    try (ValkeyRdmaConnection second = pool.borrow()) {
+                        second.ping();
+                    } catch (RdmaException expected) {
+                        secondTimedOut = true;
+                    }
+                    check("PL-2 double release did not inflate permits above maxTotal=1", secondTimedOut);
+                    // Also check try-with-resources + explicit release inside try does not hurt subsequent borrowers
+                    pool.release(held);
+                }
+                try (ValkeyRdmaConnection after = pool.borrow()) {
+                    check("PL-2 pool healthy after explicit release inside try-with-resources", "PONG".equals(after.ping()));
+                }
+
+                // Releasing a foreign (unpooled) connection must throw IllegalArgumentException.
+                try (ValkeyRdmaConnection foreign = client.connect()) {
+                    boolean foreignThrew = false;
+                    try {
+                        pool.release(foreign);
+                    } catch (IllegalArgumentException expected) {
+                        foreignThrew = true;
+                    }
+                    check("PL-2 releasing foreign connection threw IllegalArgumentException", foreignThrew);
+                }
+            }
+
+            // PL-2: release() racing close() must never leave connections stranded in idle.
+            for (int iter = 0; iter < 30; iter++) {
+                ValkeyRdmaPool racePool = new ValkeyRdmaPool(client, 2, 2, Duration.ofSeconds(2), Duration.ofSeconds(60));
+                ValkeyRdmaConnection c1 = racePool.borrow();
+                ValkeyRdmaConnection c2 = racePool.borrow();
+                Thread tRel = new Thread(() -> {
+                    racePool.release(c1);
+                    racePool.release(c2);
+                });
+                Thread tClose = new Thread(racePool::close);
+                tRel.start();
+                tClose.start();
+                tRel.join();
+                tClose.join();
+                check("PL-2 release/close race left 0 idle connections (iter=" + iter + ")",
+                        racePool.metrics().idle() == 0);
+            }
+
+            // PL-4: Failed connect frees off-heap Arena (verify VmRSS does not grow by ~75 KiB/failure).
+            int deadPort;
+            try (java.net.ServerSocket ss = new java.net.ServerSocket(0)) {
+                deadPort = ss.getLocalPort();
+            }
+            RdmaConnectionOptions fastFailOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .connectTimeout(Duration.ofMillis(200))
+                    .ioTimeout(Duration.ofMillis(200))
+                    .build();
+            ValkeyRdmaClient deadClient = ValkeyRdmaClient.create("127.0.0.1", deadPort, fastFailOpts);
+            long rssBeforeKb = readVmRssKb();
+            int failed = 0;
+            for (int i = 0; i < 600; i++) {
+                try (ValkeyRdmaConnection ignored = deadClient.connect()) {
+                    throw new AssertionError("Expected connect failure on closed port " + deadPort);
+                } catch (RdmaException expected) {
+                    failed++;
+                }
+            }
+            long rssAfterKb = readVmRssKb();
+            check("PL-4 600 failed connects threw cleanly", failed == 600);
+            if (rssBeforeKb > 0 && rssAfterKb > 0) {
+                // 600 * 75 KiB = ~45 MiB if scratchArena leaked; with arena.close() growth stays well under 25 MiB.
+                check("PL-4 VmRSS growth bounded (before=" + rssBeforeKb + "kB, after=" + rssAfterKb + "kB)",
+                        (rssAfterKb - rssBeforeKb) < 25_000L);
+            }
+        } finally {
+            stopServer(fakeSrv);
+        }
+        System.out.println("  [PASS] testPhase6Pools (PL-1, PL-2, PL-4)");
+    }
+
+    private static long readVmRssKb() {
+        try {
+            Path status = Path.of("/proc/self/status");
+            if (!Files.isReadable(status)) {
+                return -1L;
+            }
+            for (String line : Files.readAllLines(status)) {
+                if (line.startsWith("VmRSS:")) {
+                    String[] parts = line.trim().split("\\s+");
+                    if (parts.length >= 2) {
+                        return Long.parseLong(parts[1]);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return -1L;
     }
 
     private static void testBinaryEmptyVsNullAndUtf8(String host, int port) {

@@ -423,9 +423,11 @@ class Phase2RetriesAndTransactionsTests(unittest.TestCase):
             self.assertGreater(pttl, 0)
             self.assertLessEqual(pttl, 1000)
 
-            # SE-3: ping_burst rejects counts outside 32-bit range
+            # SE-3: ping_burst rejects counts outside 32-bit range, and >=4 GiB arg rejected before u32 cast
             with self.assertRaises(OverflowError):
                 conn.ping_burst(1 << 40)
+            with self.assertRaises(OverflowError):
+                conn.get(bytes(1 << 32))
 
             # Sync interrupt() clears _interrupted on exit so subsequent reconnect+command works
             import threading
@@ -481,6 +483,132 @@ class Phase2RetriesAndTransactionsTests(unittest.TestCase):
                 self.assertEqual(mc.ping(), "PONG")
         finally:
             sent_srv.stop()
+
+    def test_phase6_pools_pl1_pl3(self) -> None:
+        import threading
+
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=3000)
+        client = zt.ValkeyRdmaClient("127.0.0.1", self.port, opts)
+
+        # PL-1 (D3): Pool evicts any connection whose session state changed
+        # (SELECT, WATCH, MULTI, AUTH, SUBSCRIBE, CLIENT SETNAME) while reusing clean ones.
+        with zt.ValkeyRdmaPool(client, max_size=1, borrow_timeout_s=2.0) as pool:
+            with pool.connection() as c:
+                clean_id1 = int(c.execute("CLIENT", "ID"))
+            with pool.connection() as c:
+                clean_id2 = int(c.execute("CLIENT", "ID"))
+            self.assertEqual(clean_id1, clean_id2)
+            # Cleanly completed MULTI..SET..EXEC without session mutations reuses the same connection.
+            with pool.connection() as c:
+                c.multi()
+                c.set("pl1:py_clean_tx", "v")
+                c.exec()
+            with pool.connection() as c:
+                clean_id3 = int(c.execute("CLIENT", "ID"))
+            self.assertEqual(clean_id2, clean_id3)
+            prev_id = clean_id3
+
+            # 1. SELECT
+            with pool.connection() as c:
+                c.execute("SELECT", "2")
+                c.set("pl1:py_db2", "secret_db2")
+            with pool.connection() as c:
+                cid = int(c.execute("CLIENT", "ID"))
+                self.assertNotEqual(cid, prev_id)
+                self.assertIsNone(c.get("pl1:py_db2"))
+                prev_id = cid
+
+            # 2. WATCH
+            with pool.connection() as c:
+                c.execute("WATCH", "pl1:py_w")
+            with pool.connection() as c:
+                cid = int(c.execute("CLIENT", "ID"))
+                self.assertNotEqual(cid, prev_id)
+                self.assertFalse(c.has_watch)
+                prev_id = cid
+
+            # 3. MULTI (batched)
+            with pool.connection() as c:
+                c.batch().command("MULTI").set("pl1:py_tx", "1").execute()
+            with pool.connection() as c:
+                cid = int(c.execute("CLIENT", "ID"))
+                self.assertNotEqual(cid, prev_id)
+                self.assertFalse(c.in_transaction)
+                self.assertEqual(c.ping(), "PONG")
+                prev_id = cid
+
+            # 4. AUTH
+            with pool.connection() as c:
+                c.execute("AUTH", "otherpass")
+            with pool.connection() as c:
+                cid = int(c.execute("CLIENT", "ID"))
+                self.assertNotEqual(cid, prev_id)
+                prev_id = cid
+
+            # 5. SUBSCRIBE
+            with pool.connection() as c:
+                c.execute("SUBSCRIBE", "pl1:py_ch")
+            with pool.connection() as c:
+                cid = int(c.execute("CLIENT", "ID"))
+                self.assertNotEqual(cid, prev_id)
+                self.assertFalse(c.is_subscribed)
+                self.assertEqual(c.ping(), "PONG")
+                prev_id = cid
+
+            # 6. CLIENT SETNAME
+            with pool.connection() as c:
+                c.execute("CLIENT", "SETNAME", "dirty-py")
+            with pool.connection() as c:
+                cid = int(c.execute("CLIENT", "ID"))
+                self.assertNotEqual(cid, prev_id)
+                self.assertIsNone(c.execute("CLIENT", "GETNAME"))
+
+        # PL-1 baseline check: configured DB=1 + client_name reuses clean connections!
+        base_opts = zt.RdmaOptions(
+            transport=zt.TRANSPORT_TCP, database=1, client_name="py-base", io_timeout_ms=3000
+        )
+        with zt.ValkeyRdmaPool(zt.ValkeyRdmaClient("127.0.0.1", self.port, base_opts), max_size=1) as bpool:
+            with bpool.connection() as c:
+                self.assertEqual(c.execute("CLIENT", "GETNAME"), "py-base")
+                bid1 = int(c.execute("CLIENT", "ID"))
+            with bpool.connection() as c:
+                bid2 = int(c.execute("CLIENT", "ID"))
+            self.assertEqual(bid1, bid2)
+
+        # PL-3: Releasing a broken OR dirty connection wakes a blocked waiter immediately (no borrow timeout).
+        with zt.ValkeyRdmaPool(client, max_size=1, borrow_timeout_s=3.0) as pool:
+            for mode in ("broken", "dirty"):
+                held = pool.acquire()
+                result: list = []
+                err: list = []
+
+                def _waiter() -> None:
+                    try:
+                        t0 = time.monotonic()
+                        c2 = pool.acquire()
+                        try:
+                            pong = c2.ping()
+                            result.append((pong, time.monotonic() - t0))
+                        finally:
+                            pool.release(c2)
+                    except Exception as exc:
+                        err.append(exc)
+
+                th = threading.Thread(target=_waiter)
+                th.start()
+                time.sleep(0.08)
+                if mode == "broken":
+                    held.close()
+                else:
+                    held.execute("SELECT", "3")
+                pool.release(held)
+                pool.release(held)  # double-release must be a safe no-op
+                th.join(timeout=3.0)
+                self.assertFalse(th.is_alive(), f"PL-3 waiter hung in mode={mode}")
+                self.assertEqual(err, [], f"PL-3 waiter error in mode={mode}: {err}")
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0][0], "PONG")
+                self.assertLess(result[0][1], 1.5, f"PL-3 waiter did not wake promptly ({result[0][1]:.3f}s)")
 
 
 class LiveRdmaIntegrationTests(unittest.TestCase):

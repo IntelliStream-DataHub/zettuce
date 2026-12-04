@@ -195,6 +195,16 @@ impl Connection {
         !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_has_watch(self.eng) != 0 }
     }
 
+    pub fn is_subscribed(&self) -> bool {
+        !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_is_subscribed(self.eng) != 0 }
+    }
+
+    /// Returns `true` if session state (DB, auth, RESP version, client name, WATCH, MULTI, or subscriptions)
+    /// changed since the initial connection handshake (PL-1).
+    pub fn session_changed(&self) -> bool {
+        !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_session_changed(self.eng) != 0 }
+    }
+
     #[inline]
     fn in_tx_or_watch(&self) -> bool {
         self.in_transaction() || self.has_watch()
@@ -1103,15 +1113,23 @@ impl Pool {
             if let Some(entry) = guard.idle.pop() {
                 let expired = !self.inner.idle_timeout.is_zero()
                     && entry.last_used.elapsed() > self.inner.idle_timeout;
-                if expired || entry.conn.in_transaction() {
+                if expired || entry.conn.session_changed() || (!entry.conn.is_connected() && !entry.conn.is_auto_reconnect()) {
                     guard.created = guard.created.saturating_sub(1);
+                    drop(guard);
                     drop(entry);
+                    guard = self.inner.state.lock().unwrap();
                     continue;
                 }
                 let mut conn = entry.conn;
                 drop(guard);
                 if !conn.is_connected() && conn.is_auto_reconnect() {
-                    conn.reconnect()?;
+                    if let Err(e) = conn.reconnect() {
+                        drop(conn);
+                        let mut g = self.inner.state.lock().unwrap();
+                        g.created = g.created.saturating_sub(1);
+                        self.inner.available.notify_one();
+                        return Err(e);
+                    }
                 }
                 return Ok(PooledConnection {
                     pool: self.inner.clone(),
@@ -1186,17 +1204,28 @@ impl DerefMut for PooledConnection {
 
 impl Drop for PooledConnection {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            let mut guard = self.pool.state.lock().unwrap();
-            if conn.is_connected() && !conn.in_transaction() {
-                guard.idle.push(PooledEntry {
-                    conn,
-                    last_used: std::time::Instant::now(),
-                });
-            } else {
-                guard.created = guard.created.saturating_sub(1);
-            }
-            self.pool.available.notify_one();
+        if let Some(mut conn) = self.conn.take() {
+            // Restore configured client-side auto_reconnect before returning to pool.
+            conn.set_auto_reconnect(self.pool.client.options.auto_reconnect);
+            // PL-1 (D3): Close any connection whose session state changed or dropped;
+            // drop evicted connections outside the pool mutex and wake any waiter.
+            let reusable = conn.is_connected() && !conn.session_changed();
+            let to_drop = {
+                let mut guard = self.pool.state.lock().unwrap();
+                if reusable {
+                    guard.idle.push(PooledEntry {
+                        conn,
+                        last_used: std::time::Instant::now(),
+                    });
+                    self.pool.available.notify_one();
+                    None
+                } else {
+                    guard.created = guard.created.saturating_sub(1);
+                    self.pool.available.notify_one();
+                    Some(conn)
+                }
+            };
+            drop(to_drop);
         }
     }
 }
@@ -1330,6 +1359,8 @@ pub(crate) fn open_engine(
             return Err(e);
         }
     }
+    // PL-1: Mark configured initial session state as the clean pool baseline.
+    unsafe { ffi::valkey_rdma_engine_clear_session_changed(eng) };
 
     Ok(eng)
 }

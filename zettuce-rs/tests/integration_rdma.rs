@@ -441,6 +441,139 @@ fn phase5_security_se4_se6() {
 }
 
 #[test]
+fn phase6_pool_session_eviction_pl1() {
+    let (_srv, port) = start_fake_resp_server();
+    let client = Client::with_options("127.0.0.1", port, RdmaOptions::tcp());
+    let pool = client.create_pool(1).unwrap();
+
+    // Clean connection reused (same CLIENT ID)
+    let clean_id1 = {
+        let mut c = pool.get().unwrap();
+        c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap()
+    };
+    let clean_id2 = {
+        let mut c = pool.get().unwrap();
+        c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap()
+    };
+    assert_eq!(clean_id1, clean_id2, "clean connection should be reused");
+
+    // Cleanly completed MULTI..SET..EXEC without session mutations must also reuse the same connection.
+    {
+        let mut c = pool.get().unwrap();
+        c.execute(&["MULTI"]).unwrap();
+        c.set("pl1:rs_clean_tx", "v").unwrap();
+        c.execute(&["EXEC"]).unwrap();
+    }
+    let clean_id3 = {
+        let mut c = pool.get().unwrap();
+        c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap()
+    };
+    assert_eq!(clean_id2, clean_id3, "clean MULTI..EXEC should reuse connection");
+
+    let mut prev_id = clean_id3;
+
+    // 1. SELECT db mutation
+    {
+        let mut c = pool.get().unwrap();
+        c.execute(&["SELECT", "2"]).unwrap();
+        c.set("pl1:rs_db2", "in_db2").unwrap();
+    }
+    {
+        let mut c = pool.get().unwrap();
+        let id = c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap();
+        assert_ne!(id, prev_id, "SELECT must evict dirty connection");
+        assert_eq!(c.get("pl1:rs_db2").unwrap(), None, "next borrower back on DB 0");
+        prev_id = id;
+    }
+
+    // 2. WATCH mutation
+    {
+        let mut c = pool.get().unwrap();
+        c.execute(&["WATCH", "pl1:rs_w"]).unwrap();
+    }
+    {
+        let mut c = pool.get().unwrap();
+        let id = c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap();
+        assert_ne!(id, prev_id, "WATCH must evict dirty connection");
+        assert!(!c.has_watch());
+        prev_id = id;
+    }
+
+    // 3. MULTI mutation (batched)
+    {
+        let mut c = pool.get().unwrap();
+        let mut b = c.batch().unwrap();
+        b.command(&["MULTI"]).unwrap().set("pl1:rs_tx", "1").unwrap();
+        b.execute().unwrap();
+    }
+    {
+        let mut c = pool.get().unwrap();
+        let id = c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap();
+        assert_ne!(id, prev_id, "MULTI must evict dirty connection");
+        assert!(!c.in_transaction());
+        c.ping().unwrap();
+        prev_id = id;
+    }
+
+    // 4. AUTH mutation
+    {
+        let mut c = pool.get().unwrap();
+        c.execute(&["AUTH", "otherpass"]).unwrap();
+    }
+    {
+        let mut c = pool.get().unwrap();
+        let id = c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap();
+        assert_ne!(id, prev_id, "AUTH must evict dirty connection");
+        prev_id = id;
+    }
+
+    // 5. SUBSCRIBE mutation
+    {
+        let mut c = pool.get().unwrap();
+        c.execute(&["SUBSCRIBE", "pl1:rs_ch"]).unwrap();
+    }
+    {
+        let mut c = pool.get().unwrap();
+        let id = c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap();
+        assert_ne!(id, prev_id, "SUBSCRIBE must evict dirty connection");
+        assert!(!c.is_subscribed());
+        c.ping().unwrap();
+        prev_id = id;
+    }
+
+    // 6. CLIENT SETNAME mutation
+    {
+        let mut c = pool.get().unwrap();
+        c.execute(&["CLIENT", "SETNAME", "dirty-rs"]).unwrap();
+    }
+    {
+        let mut c = pool.get().unwrap();
+        let id = c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap();
+        assert_ne!(id, prev_id, "CLIENT SETNAME must evict dirty connection");
+        assert_eq!(c.execute(&["CLIENT", "GETNAME"]).unwrap(), Value::Nil);
+    }
+
+    // Pool configured with database=1 + client_name reuses clean connections without false eviction
+    let db1_opts = RdmaOptions::tcp().database(1).client_name("rs-base");
+    let db1_pool = Client::with_options("127.0.0.1", port, db1_opts)
+        .create_pool(1)
+        .unwrap();
+    let base_id1 = {
+        let mut c = db1_pool.get().unwrap();
+        assert_eq!(
+            c.execute(&["CLIENT", "GETNAME"]).unwrap().into_string().unwrap(),
+            "rs-base"
+        );
+        c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap()
+    };
+    let base_id2 = {
+        let mut c = db1_pool.get().unwrap();
+        c.execute(&["CLIENT", "ID"]).unwrap().as_i64().unwrap()
+    };
+    assert_eq!(base_id1, base_id2, "configured baseline should be reused");
+}
+
+#[test]
 fn end_to_end_rust_rdma_client_pool_reconnect_pubsub_sentinel_and_cluster() {
     if !zettuce::is_available() {
         eprintln!("SKIP: RDMA runtime not available");

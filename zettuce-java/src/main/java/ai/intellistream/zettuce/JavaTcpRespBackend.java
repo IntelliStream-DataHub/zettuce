@@ -64,6 +64,10 @@ final class JavaTcpRespBackend implements AutoCloseable {
 
     private volatile boolean hasWatch;
 
+    private volatile boolean isSubscribed;
+
+    private volatile boolean sessionChanged;
+
     private long txBytes;
 
     private long rxBytes;
@@ -109,6 +113,10 @@ final class JavaTcpRespBackend implements AutoCloseable {
                 SocketChannel ch = SocketChannel.open(UnixDomainSocketAddress.of(Path.of(path)));
                 ch.configureBlocking(true);
                 this.unixChannel = ch;
+                if (closed) {
+                    closeTransportOnly();
+                    throw new RdmaException("ValkeyRdmaConnection is closed");
+                }
                 this.in = new BufferedInputStream(Channels.newInputStream(ch), 65536);
                 this.out = new BufferedOutputStream(Channels.newOutputStream(ch), 65536);
             } else {
@@ -125,6 +133,10 @@ final class JavaTcpRespBackend implements AutoCloseable {
                 int connMs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, options.getConnectTimeout().toMillis()));
                 sock.connect(new InetSocketAddress(host, port), connMs);
                 this.tcpSocket = sock;
+                if (closed) {
+                    closeTransportOnly();
+                    throw new RdmaException("ValkeyRdmaConnection is closed");
+                }
                 this.in = new BufferedInputStream(sock.getInputStream(), 65536);
                 this.out = new BufferedOutputStream(sock.getOutputStream(), 65536);
             }
@@ -153,6 +165,18 @@ final class JavaTcpRespBackend implements AutoCloseable {
         return !closed && hasWatch;
     }
 
+    boolean isSubscribed() {
+        return !closed && isSubscribed;
+    }
+
+    boolean sessionChanged() {
+        return !closed && (sessionChanged || inTransaction || hasWatch || isSubscribed);
+    }
+
+    void clearSessionChanged() {
+        sessionChanged = false;
+    }
+
     void clearTxState() {
         inTransaction = false;
         hasWatch = false;
@@ -169,9 +193,11 @@ final class JavaTcpRespBackend implements AutoCloseable {
         }
         inTransaction = false;
         hasWatch = false;
+        isSubscribed = false;
         openTransport();
         reconnects++;
         replaySession();
+        sessionChanged = false;
     }
 
     private void replaySession() {
@@ -246,6 +272,9 @@ final class JavaTcpRespBackend implements AutoCloseable {
 
     private Object executeInternal(boolean raw, boolean trackStats, byte[]... args) {
         String cmdUpper = args.length > 0 ? new String(args[0], StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT) : "";
+        String subUpper = args.length > 1 && args[1] != null
+                ? new String(args[1], StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT)
+                : "";
         if (trackStats) {
             commandsTotal++;
         }
@@ -254,32 +283,10 @@ final class JavaTcpRespBackend implements AutoCloseable {
             out.flush();
             txOps++;
             Object reply = readReply(raw);
-            if ("MULTI".equals(cmdUpper)) {
-                inTransaction = true;
-            } else if ("EXEC".equals(cmdUpper)) {
-                if (inTransaction) {
-                    hasWatch = false;
-                }
-                inTransaction = false;
-            } else if ("DISCARD".equals(cmdUpper)) {
-                inTransaction = false;
-                hasWatch = false;
-            } else if ("WATCH".equals(cmdUpper)) {
-                hasWatch = true;
-            } else if ("UNWATCH".equals(cmdUpper)) {
-                hasWatch = false;
-            } else if ("RESET".equals(cmdUpper)) {
-                inTransaction = false;
-                hasWatch = false;
-            }
+            applyTxStateTransition(cmdUpper, subUpper, false, reply);
             return reply;
         } catch (ValkeyCommandException e) {
-            if ("EXEC".equals(cmdUpper)) {
-                if (inTransaction) {
-                    hasWatch = false;
-                }
-                inTransaction = false;
-            }
+            applyTxStateTransition(cmdUpper, subUpper, true, null);
             if (trackStats) {
                 commandsFailed++;
             }
@@ -302,7 +309,7 @@ final class JavaTcpRespBackend implements AutoCloseable {
         }
     }
 
-    private void applyTxStateTransition(String cmdUpper, boolean isError) {
+    private void applyTxStateTransition(String cmdUpper, String subUpper, boolean isError, Object reply) {
         if ("EXEC".equals(cmdUpper)) {
             if (inTransaction) {
                 hasWatch = false;
@@ -325,6 +332,20 @@ final class JavaTcpRespBackend implements AutoCloseable {
         } else if ("RESET".equals(cmdUpper)) {
             inTransaction = false;
             hasWatch = false;
+            isSubscribed = false;
+            sessionChanged = true;
+        } else if ("SELECT".equals(cmdUpper) || "AUTH".equals(cmdUpper) || "HELLO".equals(cmdUpper)) {
+            sessionChanged = true;
+        } else if ("CLIENT".equals(cmdUpper) && "SETNAME".equals(subUpper)) {
+            sessionChanged = true;
+        } else if ("SUBSCRIBE".equals(cmdUpper) || "PSUBSCRIBE".equals(cmdUpper) || "SSUBSCRIBE".equals(cmdUpper)) {
+            isSubscribed = true;
+            sessionChanged = true;
+        } else if ("UNSUBSCRIBE".equals(cmdUpper) || "PUNSUBSCRIBE".equals(cmdUpper) || "SUNSUBSCRIBE".equals(cmdUpper)) {
+            sessionChanged = true;
+            if (reply instanceof List<?> list && list.size() >= 3 && list.get(2) instanceof Number n && n.longValue() == 0L) {
+                isSubscribed = false;
+            }
         }
     }
 
@@ -337,7 +358,9 @@ final class JavaTcpRespBackend implements AutoCloseable {
     void batchAdd(String... args) {
         try {
             writeCommandToBuffer(batchBuffer, toUtf8(args));
-            batchCommands.add(args.length > 0 && args[0] != null ? args[0].toUpperCase(Locale.ROOT) : "");
+            String c0 = args.length > 0 && args[0] != null ? args[0].toUpperCase(Locale.ROOT) : "";
+            String c1 = args.length > 1 && args[1] != null ? args[1].toUpperCase(Locale.ROOT) : "";
+            batchCommands.add("CLIENT".equals(c0) ? (c0 + " " + c1) : c0);
             batchCount++;
         } catch (IOException e) {
             throw new RdmaException("Failed to encode batch command", e);
@@ -368,7 +391,11 @@ final class JavaTcpRespBackend implements AutoCloseable {
             for (readIdx = 0; readIdx < n; readIdx++) {
                 Object r = readReplyAllowError();
                 if (readIdx < cmds.size()) {
-                    applyTxStateTransition(cmds.get(readIdx), r instanceof ValkeyCommandException);
+                    String tag = cmds.get(readIdx);
+                    int sp = tag.indexOf(' ');
+                    String c0 = sp >= 0 ? tag.substring(0, sp) : tag;
+                    String c1 = sp >= 0 ? tag.substring(sp + 1) : "";
+                    applyTxStateTransition(c0, c1, r instanceof ValkeyCommandException, r);
                 }
                 if (!discard) {
                     results.add(r);

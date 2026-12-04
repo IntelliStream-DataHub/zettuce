@@ -4,11 +4,11 @@ Synchronous Valkey-over-RDMA client, C-side batching, thread-safe pool, Cluster,
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 import math
-from queue import Empty, LifoQueue
-from threading import Lock
+from threading import Condition
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -233,6 +233,8 @@ class ValkeyRdmaConnection:
                 _ext.cmd_exec(eng, ("SELECT", str(o.database)), True)
             if o.client_name:
                 _ext.cmd_exec(eng, ("CLIENT", "SETNAME", o.client_name), True)
+            # PL-1: Mark configured initial session state as the clean pool baseline.
+            _ext.engine_clear_session_changed(eng)
         except Exception:
             _ext.engine_close(eng)
             raise
@@ -255,6 +257,14 @@ class ValkeyRdmaConnection:
     @property
     def has_watch(self) -> bool:
         return (not self._closed) and (self._eng is not None) and bool(_ext.engine_has_watch(self._eng))
+
+    @property
+    def is_subscribed(self) -> bool:
+        return (not self._closed) and (self._eng is not None) and bool(_ext.engine_is_subscribed(self._eng))
+
+    @property
+    def session_changed(self) -> bool:
+        return (not self._closed) and (self._eng is not None) and bool(_ext.engine_session_changed(self._eng))
 
     def _in_tx_or_watch(self) -> bool:
         return self.in_transaction or self.has_watch
@@ -689,8 +699,9 @@ class ValkeyRdmaPool:
         self._max_size = max_size
         self._borrow_timeout_s = borrow_timeout_s
         self._idle_timeout_s = idle_timeout_s
-        self._idle: LifoQueue[Tuple[ValkeyRdmaConnection, float]] = LifoQueue(maxsize=max_size)
-        self._lock = Lock()
+        self._cond = Condition()
+        self._idle: deque[Tuple[ValkeyRdmaConnection, float]] = deque()
+        self._leased: set[int] = set()
         self._created = 0
         self._borrowed_total = 0
         self._evicted_total = 0
@@ -698,68 +709,112 @@ class ValkeyRdmaPool:
         self._closed = False
 
     def acquire(self) -> ValkeyRdmaConnection:
-        if self._closed:
-            raise RdmaError("Pool is closed")
-        now = time.monotonic()
+        deadline = time.monotonic() + self._borrow_timeout_s
         while True:
-            try:
-                conn, last_used = self._idle.get_nowait()
-            except Empty:
-                break
-            expired = self._idle_timeout_s > 0 and (now - last_used) > self._idle_timeout_s
-            if expired or conn.in_transaction:
-                conn.close()
-                with self._lock:
-                    self._created = max(0, self._created - 1)
-                    self._evicted_total += 1
+            conn_to_close: Optional[ValkeyRdmaConnection] = None
+            reused_conn: Optional[ValkeyRdmaConnection] = None
+            create_new = False
+
+            with self._cond:
+                while True:
+                    if self._closed:
+                        raise RdmaError("Pool is closed")
+                    if self._idle:
+                        cand, last_used = self._idle.pop()
+                        expired = self._idle_timeout_s > 0 and (time.monotonic() - last_used) > self._idle_timeout_s
+                        if expired or cand.session_changed or ((not cand.is_open) and (not cand.auto_reconnect)):
+                            self._created = max(0, self._created - 1)
+                            self._evicted_total += 1
+                            conn_to_close = cand
+                            break
+                        self._leased.add(id(cand))
+                        self._borrowed_total += 1
+                        reused_conn = cand
+                        break
+                    if self._created < self._max_size:
+                        self._created += 1
+                        create_new = True
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self._timeouts_total += 1
+                        raise RdmaError(f"Pool exhausted (max_size={self._max_size}): borrow timeout")
+                    self._cond.wait(timeout=rem)
+
+            if conn_to_close is not None:
+                conn_to_close.close()
                 continue
-            if not conn.is_open and conn.auto_reconnect:
-                conn.reconnect()
-            with self._lock:
-                self._borrowed_total += 1
-            return conn
 
-        create_new = False
-        with self._lock:
-            if self._created < self._max_size:
-                self._created += 1
-                create_new = True
-        if create_new:
-            try:
-                conn = self._client.connect()
-                with self._lock:
-                    self._borrowed_total += 1
+            if reused_conn is not None:
+                if not reused_conn.is_open and reused_conn.auto_reconnect:
+                    try:
+                        reused_conn.reconnect()
+                    except Exception:
+                        reused_conn.close()
+                        with self._cond:
+                            self._leased.discard(id(reused_conn))
+                            self._created = max(0, self._created - 1)
+                            self._evicted_total += 1
+                            self._cond.notify()
+                        raise
+                return reused_conn
+
+            if create_new:
+                try:
+                    conn = self._client.connect()
+                except Exception:
+                    with self._cond:
+                        self._created = max(0, self._created - 1)
+                        self._cond.notify()
+                    raise
+                with self._cond:
+                    if self._closed:
+                        self._created = max(0, self._created - 1)
+                        self._cond.notify()
+                        close_after = True
+                    else:
+                        self._leased.add(id(conn))
+                        self._borrowed_total += 1
+                        close_after = False
+                if close_after:
+                    conn.close()
+                    raise RdmaError("Pool is closed")
                 return conn
-            except Exception:
-                with self._lock:
-                    self._created -= 1
-                raise
-
-        try:
-            conn, _ = self._idle.get(timeout=self._borrow_timeout_s)
-        except Empty as exc:
-            with self._lock:
-                self._timeouts_total += 1
-            raise RdmaError(f"Pool exhausted (max_size={self._max_size}): borrow timeout") from exc
-        if not conn.is_open and conn.auto_reconnect:
-            conn.reconnect()
-        with self._lock:
-            self._borrowed_total += 1
-        return conn
 
     def release(self, conn: ValkeyRdmaConnection) -> None:
-        if not self._closed:
-            conn._reset_batch_quietly()
-        if self._closed or not conn.is_open or conn.in_transaction:
-            conn.close()
-            with self._lock:
-                self._created = max(0, self._created - 1)
+        if conn is None:
             return
-        self._idle.put((conn, time.monotonic()))
+        with self._cond:
+            if id(conn) not in self._leased:
+                return
+            self._leased.discard(id(conn))
+            was_closed = self._closed
+
+        if not was_closed:
+            conn._reset_batch_quietly()
+            # Restore configured client-side toggles so borrower overrides don't leak to the next borrower.
+            conn.auto_reconnect = self._client.options.auto_reconnect
+            conn.decode_responses = self._client.options.decode_responses
+
+        # PL-1 (D3): Close any connection whose session state changed (SELECT/AUTH/HELLO/CLIENT SETNAME/WATCH/MULTI/SUBSCRIBE)
+        # or that is no longer open, freeing its slot and waking a waiter immediately (PL-3).
+        dirty = was_closed or (not conn.is_open) or conn.session_changed
+        should_close = False
+        with self._cond:
+            if dirty or self._closed:
+                self._created = max(0, self._created - 1)
+                self._evicted_total += 1
+                self._cond.notify()
+                should_close = True
+            else:
+                self._idle.append((conn, time.monotonic()))
+                self._cond.notify()
+        if should_close:
+            conn.close()
 
     def metrics(self) -> Dict[str, int]:
-        with self._lock:
-            idle_n = self._idle.qsize()
+        with self._cond:
+            idle_n = len(self._idle)
             return {
                 "active": max(0, self._created - idle_n),
                 "idle": idle_n,
@@ -782,13 +837,13 @@ class ValkeyRdmaPool:
             return fn(conn)
 
     def close(self) -> None:
-        self._closed = True
-        while True:
-            try:
-                c, _ = self._idle.get_nowait()
-                c.close()
-            except Empty:
-                break
+        with self._cond:
+            self._closed = True
+            to_close = [c for c, _ in self._idle]
+            self._idle.clear()
+            self._cond.notify_all()
+        for c in to_close:
+            c.close()
 
     def __enter__(self) -> "ValkeyRdmaPool":
         return self
