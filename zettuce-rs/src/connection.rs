@@ -216,6 +216,35 @@ impl Connection {
         !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_session_changed(self.eng) != 0 }
     }
 
+    /// Wait up to `timeout_ms` for an unsolicited RESP3 Push frame (e.g. `CLIENT TRACKING` invalidation).
+    /// Returns `Ok(None)` on timeout, `Ok(Some(Value))` when a frame arrives, or `Err(Error::Rdma)` on EOF/error.
+    pub fn poll_push(&mut self, timeout_ms: i32) -> Result<Option<Value>> {
+        if self.eng.is_null() {
+            return Err(Error::Rdma("connection is closed".into()));
+        }
+        let mut raw = ffi::ValkeyRdmaReply::default();
+        let rc = unsafe { ffi::valkey_rdma_engine_poll_push(self.eng, timeout_ms, &mut raw) };
+        if rc == 0 {
+            return Ok(None);
+        }
+        if rc < 0 {
+            return Err(Error::Rdma(format!("poll_push failed: {}", self.last_error())));
+        }
+        Ok(Some(unsafe { crate::value::decode_reply_value(&raw)? }))
+    }
+
+    /// Transmit a raw RESP PING without reading the reply (used by push-polling tracking heartbeats).
+    pub fn send_ping(&mut self) -> Result<()> {
+        if self.eng.is_null() {
+            return Err(Error::Rdma("connection is closed".into()));
+        }
+        let rc = unsafe { ffi::valkey_rdma_engine_send_ping(self.eng) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!("send_ping failed: {}", self.last_error())));
+        }
+        Ok(())
+    }
+
     #[inline]
     fn in_tx_or_watch(&self) -> bool {
         self.in_transaction() || self.has_watch()

@@ -3374,6 +3374,82 @@ static void test_phase3_cluster_scaling(void) {
            (long long)elapsed);
 }
 
+static void test_phase4_resp3_poll_push(void) {
+    int port = 0;
+    pid_t srv = spawn_fake_resp_server(&port);
+    char err[256] = {0};
+
+    valkey_rdma_engine_t *trk = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *writer = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(trk != NULL && writer != NULL, "phase4 connect trk + writer");
+
+    /* Switch tracking connection to RESP3 and enable BCAST PREFIX csc: */
+    const void *hello_a[2] = {"HELLO", "3"};
+    uint32_t hello_l[2] = {5, 1};
+    valkey_rdma_reply_t rep;
+    CHECK(valkey_rdma_cmd_exec(trk, 2, hello_a, hello_l, &rep) == VALKEY_RDMA_FFM_OK &&
+              rep.type != VK_REPLY_ERROR,
+          "HELLO 3 on tracking conn");
+
+    const void *trk_a[6] = {"CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "csc:"};
+    uint32_t trk_l[6] = {6, 8, 2, 5, 6, 4};
+    CHECK(valkey_rdma_cmd_exec(trk, 6, trk_a, trk_l, &rep) == VALKEY_RDMA_FFM_OK &&
+              rep.type != VK_REPLY_ERROR,
+          "CLIENT TRACKING ON BCAST PREFIX csc:");
+
+    /* Idle timeout returns 0 without disconnecting */
+    CHECK(valkey_rdma_engine_poll_push(trk, 40, &rep) == 0, "poll_push idle timeout returns 0");
+    CHECK(valkey_rdma_engine_is_connected(trk) == 1, "still connected after idle poll_push timeout");
+
+    /* Mutate tracked key -> receives RESP3 push ["invalidate", ["csc:k1"]] */
+    CHECK(valkey_rdma_cmd_set(writer, "csc:k1", 6, "v1", 2, 0, VK_SET_FLAG_NONE) == 1, "SET csc:k1");
+    CHECK(valkey_rdma_engine_poll_push(trk, 1000, &rep) == 1, "poll_push received invalidation");
+    CHECK(rep.type == VK_REPLY_PUSH && rep.str_len == 2 && rep.ptr != NULL, "push has 2 elems");
+    const valkey_rdma_reply_t *pe = (const valkey_rdma_reply_t *)rep.ptr;
+    CHECK(pe[0].type == VK_REPLY_STRING && pe[0].str_len == 10 && memcmp(pe[0].ptr, "invalidate", 10) == 0,
+          "push[0] == invalidate");
+    CHECK(pe[1].type == VK_REPLY_ARRAY && pe[1].str_len == 1 && pe[1].ptr != NULL, "push[1] is 1-elem array");
+    const valkey_rdma_reply_t *ke = (const valkey_rdma_reply_t *)pe[1].ptr;
+    CHECK(ke[0].type == VK_REPLY_STRING && ke[0].str_len == 6 && memcmp(ke[0].ptr, "csc:k1", 6) == 0,
+          "invalidated key == csc:k1");
+
+    /* FLUSHDB sends RESP3 push ["invalidate", NIL] */
+    const void *fl_a[1] = {"FLUSHDB"};
+    uint32_t fl_l[1] = {7};
+    CHECK(valkey_rdma_cmd_exec(writer, 1, fl_a, fl_l, &rep) == VALKEY_RDMA_FFM_OK, "FLUSHDB");
+    CHECK(valkey_rdma_engine_poll_push(trk, 1000, &rep) == 1 && rep.type == VK_REPLY_PUSH && rep.str_len == 2,
+          "poll_push received FLUSHDB invalidate");
+    pe = (const valkey_rdma_reply_t *)rep.ptr;
+    CHECK(pe[1].type == VK_REPLY_NIL, "FLUSHDB push[1] == NIL (full flush)");
+
+    /* Push-safe heartbeat: send_ping + concurrent key mutation delivers both PONG and invalidate via poll_push! */
+    CHECK(valkey_rdma_engine_send_ping(trk) == VALKEY_RDMA_FFM_OK, "send_ping on tracking conn");
+    CHECK(valkey_rdma_cmd_set(writer, "csc:hb", 6, "ok", 2, 0, VK_SET_FLAG_NONE) == 1, "SET csc:hb");
+    int saw_pong = 0, saw_inv = 0;
+    for (int step = 0; step < 2; step++) {
+        CHECK(valkey_rdma_engine_poll_push(trk, 1000, &rep) == 1, "poll_push got frame");
+        if (rep.type == VK_REPLY_STRING && rep.str_len == 4 && memcmp(rep.ptr, "PONG", 4) == 0) {
+            saw_pong = 1;
+        } else if (rep.type == VK_REPLY_PUSH && rep.str_len == 2) {
+            saw_inv = 1;
+        }
+    }
+    CHECK(saw_pong && saw_inv, "send_ping + poll_push received BOTH PONG and invalidate without dropping pushes");
+
+    /* Server drops tracking connection -> poll_push returns < 0 (disconnect-flush signal) */
+    const char *drop_trk[] = {"FAKE", "DROP_TRACKING"};
+    fake_cmd(writer, 2, drop_trk);
+    CHECK(valkey_rdma_engine_poll_push(trk, 1000, &rep) < 0, "poll_push returns < 0 on tracking disconnect");
+
+    valkey_rdma_engine_close(trk);
+    valkey_rdma_engine_close(writer);
+    kill(srv, SIGTERM);
+    waitpid(srv, NULL, 0);
+    printf("  [PASS] test_phase4_resp3_poll_push (RESP3 CLIENT TRACKING invalidate, FLUSHDB nil push, disconnect signal)\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -3407,6 +3483,7 @@ int main(void) {
     test_cluster_read_from_replicas();
     test_sentinel_live_watcher_and_replicas();
     test_phase3_cluster_scaling();
+    test_phase4_resp3_poll_push();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

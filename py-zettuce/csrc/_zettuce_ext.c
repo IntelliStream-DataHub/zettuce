@@ -3105,6 +3105,66 @@ static PyObject *py_pubsub_spublish(PyObject *self, PyObject *const *args, Py_ss
     return PyLong_FromLongLong((long long)receivers);
 }
 
+static PyObject *py_engine_poll_push(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "engine_poll_push(eng, timeout_ms, decode_str)");
+        return NULL;
+    }
+    long raw_tmo = PyLong_AsLong(args[1]);
+    if (raw_tmo == -1 && PyErr_Occurred()) return NULL;
+    if (raw_tmo < INT32_MIN || raw_tmo > INT32_MAX) {
+        PyErr_SetString(PyExc_OverflowError, "timeout_ms out of 32-bit range");
+        return NULL;
+    }
+    int decode_str = PyObject_IsTrue(args[2]);
+    if (decode_str < 0) return NULL;
+
+    py_engine_guard_t *g = NULL;
+    valkey_rdma_engine_t *eng = engine_acquire(args[0], &g);
+    if (!eng) return NULL;
+
+    valkey_rdma_reply_t rep;
+    memset(&rep, 0, sizeof(rep));
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_engine_poll_push(eng, (int32_t)raw_tmo, &rep);
+    Py_END_ALLOW_THREADS
+
+    if (rc == 0) {
+        engine_release(g);
+        Py_RETURN_NONE;
+    }
+    if (rc < 0) {
+        PyErr_Format(RdmaError, "poll_push failed: %s", valkey_rdma_engine_last_error(eng));
+        engine_release(g);
+        return NULL;
+    }
+    PyObject *out = decode_reply_to_py_ex(&rep, decode_str, 0);
+    engine_release(g);
+    return out;
+}
+
+static PyObject *py_engine_send_ping(PyObject *self, PyObject *arg) {
+    (void)self;
+    py_engine_guard_t *g = NULL;
+    valkey_rdma_engine_t *eng = engine_acquire(arg, &g);
+    if (!eng) return NULL;
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_engine_send_ping(eng);
+    Py_END_ALLOW_THREADS
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "send_ping failed: %s", valkey_rdma_engine_last_error(eng));
+        engine_release(g);
+        return NULL;
+    }
+    engine_release(g);
+    Py_RETURN_NONE;
+}
+
 /*-------------------------------------------------------------------------
  * Module Registration
  *-------------------------------------------------------------------------
@@ -3134,6 +3194,8 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"engine_close", py_engine_close, METH_O, "Close a native valkey_rdma_engine_t."},
     {"engine_interrupt", py_engine_interrupt, METH_O, "Interrupt an in-flight blocking call on valkey_rdma_engine_t."},
     {"engine_is_connected", py_engine_is_connected, METH_O, "Check whether the native RDMA engine is connected."},
+    {"engine_poll_push", FASTCALL_CAST(py_engine_poll_push), METH_FASTCALL, "Poll next unsolicited RESP3 Push frame up to timeout_ms."},
+    {"engine_send_ping", py_engine_send_ping, METH_O, "Transmit raw RESP PING without reading reply (push-safe heartbeat)."},
     {"cmd_ping", py_cmd_ping, METH_O, "Execute single-call RDMA PING."},
     {"cmd_get", FASTCALL_CAST(py_cmd_get), METH_FASTCALL, "Execute single-call RDMA GET."},
     {"cmd_set", FASTCALL_CAST(py_cmd_set), METH_FASTCALL, "Execute single-call RDMA SET."},

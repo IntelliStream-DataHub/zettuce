@@ -1936,6 +1936,24 @@ static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
             int one = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+            {
+                int keep_idle = 30;
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
+            }
+#endif
+#ifdef TCP_KEEPINTVL
+            {
+                int keep_intvl = 10;
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
+            }
+#endif
+#ifdef TCP_KEEPCNT
+            {
+                int keep_cnt = 3;
+                (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof(keep_cnt));
+            }
+#endif
             if (busy_poll) {
                 const char *bp_env = getenv("ZETTUCE_TCP_BUSY_POLL");
                 if (bp_env && bp_env[0] != '\0' && bp_env[0] != '0') {

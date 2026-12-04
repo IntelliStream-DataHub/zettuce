@@ -84,6 +84,8 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
 
     private volatile boolean autoReconnect = true;
 
+    private volatile RdmaConnectionOptions.Transport resolvedTransport;
+
     ValkeyRdmaConnection(String host, int port, RdmaConnectionOptions options) {
         Preconditions.notEmpty(host, "Host must not be empty");
         Preconditions.notNull(options, "Options must not be null");
@@ -155,6 +157,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             }
             // PL-1: Mark configured initial session state as the clean pool baseline.
             clearSessionChanged();
+            this.resolvedTransport = computeActiveTransportUnsafe();
         } catch (RuntimeException e) {
             close();
             throw e;
@@ -184,6 +187,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         this.batchReplyBuf = donor.batchReplyBuf;
         this.batchReplyCap = donor.batchReplyCap;
         this.batchGeneration = donor.batchGeneration;
+        this.resolvedTransport = donor.resolvedTransport;
         // Restore default autoReconnect when moving into or out of a pool so borrower changes don't leak.
         this.autoReconnect = true;
 
@@ -403,13 +407,16 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         try {
             if (javaBackend != null) {
                 javaBackend.reconnect();
+                this.resolvedTransport = computeActiveTransportUnsafe();
                 return;
             }
             if (this.engHandle == null) {
                 this.engHandle = RdmaEngineNative.engineConnect(host, port, options, this.scratchArena);
+                this.resolvedTransport = computeActiveTransportUnsafe();
                 return;
             }
             RdmaEngineNative.engineReconnect(this.engHandle);
+            this.resolvedTransport = computeActiveTransportUnsafe();
         } finally {
             endCall();
         }
@@ -475,6 +482,87 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         endCall();
     }
 
+    private RdmaConnectionOptions.Transport computeActiveTransportUnsafe() {
+        if (javaBackend != null) {
+            return javaBackend.activeTransport();
+        }
+        if (engHandle != null && !engHandle.equals(MemorySegment.NULL)) {
+            return RdmaConnectionOptions.Transport.fromCode(RdmaEngineNative.engineTransport(engHandle));
+        }
+        return options.getTransport();
+    }
+
+    private CommandListener.CommandContext listenerContext(String command, boolean batch, int batchSize) {
+        RdmaConnectionOptions.Transport t = this.resolvedTransport;
+        return new CommandListener.CommandContext(command, host, port, t != null ? t : options.getTransport(), batch, batchSize);
+    }
+
+    private static Object safeOnStart(CommandListener listener, CommandListener.CommandContext ctx) {
+        try {
+            return listener.onCommandStart(ctx);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static void safeOnSuccess(CommandListener listener, CommandListener.CommandContext ctx, Object token, long startNs) {
+        try {
+            listener.onCommandSuccess(ctx, token, System.nanoTime() - startNs);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void safeOnError(CommandListener listener, CommandListener.CommandContext ctx, Object token, long startNs,
+            Throwable err) {
+        try {
+            listener.onCommandError(ctx, token, System.nanoTime() - startNs, err);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /**
+     * Wait up to {@code timeoutMs} for a single unsolicited RESP3 Push frame (e.g. {@code CLIENT TRACKING}
+     * invalidation). Returns {@code null} on timeout, or throws {@link RdmaException} on disconnect/EOF/error.
+     */
+    public Object pollPush(int timeoutMs) {
+        beginCall();
+        try {
+            if (javaBackend != null) {
+                return javaBackend.pollPush(timeoutMs);
+            }
+            int rc = RdmaEngineNative.enginePollPush(engHandle, timeoutMs, replySlot);
+            if (rc == 0) {
+                return null;
+            }
+            if (rc < 0) {
+                throw new RdmaException("pollPush failed: " + RdmaEngineNative.engineLastError(engHandle));
+            }
+            return RdmaEngineNative.decodeReply(replySlot, 0L, false, false);
+        } finally {
+            endCall();
+        }
+    }
+
+    /**
+     * Transmit a raw RESP PING without reading the reply so a dedicated RESP3 push-polling connection can perform
+     * liveness heartbeats without discarding interleaved invalidation push frames.
+     */
+    public void sendPing() {
+        beginCall();
+        try {
+            if (javaBackend != null) {
+                javaBackend.sendPing();
+                return;
+            }
+            int rc = RdmaEngineNative.engineSendPing(engHandle);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("sendPing failed: " + RdmaEngineNative.engineLastError(engHandle));
+            }
+        } finally {
+            endCall();
+        }
+    }
+
     /*
      * ===================================================================== Strings & Keys
      * =====================================================================
@@ -489,6 +577,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     public String ping() {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return pingCore();
+        }
+        CommandListener.CommandContext ctx = listenerContext("PING", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        String res;
+        try {
+            res = pingCore();
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private String pingCore() {
         beginCall();
         try {
             ensureConnected();
@@ -516,6 +623,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     public String get(String key) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return getCore(key);
+        }
+        CommandListener.CommandContext ctx = listenerContext("GET", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        String res;
+        try {
+            res = getCore(key);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private String getCore(String key) {
         beginCall();
         try {
             ensureConnected();
@@ -543,6 +669,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     public byte[] getBytes(byte[] key) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return getBytesCore(key);
+        }
+        CommandListener.CommandContext ctx = listenerContext("GET", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        byte[] res;
+        try {
+            res = getBytesCore(key);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private byte[] getBytesCore(byte[] key) {
         beginCall();
         try {
             ensureConnected();
@@ -602,6 +747,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     public String setBytes(byte[] key, byte[] value) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return setBytesCore(key, value);
+        }
+        CommandListener.CommandContext ctx = listenerContext("SET", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        String res;
+        try {
+            res = setBytesCore(key, value);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private String setBytesCore(byte[] key, byte[] value) {
         beginCall();
         try {
             ensureConnected();
@@ -632,6 +796,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         if (pxMs < 0L) {
             throw new IllegalArgumentException("Expiry millis must be >= 0, got: " + pxMs);
         }
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return setInternalCore(key, value, pxMs, flags);
+        }
+        CommandListener.CommandContext ctx = listenerContext("SET", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        boolean res;
+        try {
+            res = setInternalCore(key, value, pxMs, flags);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private boolean setInternalCore(String key, String value, long pxMs, int flags) {
         beginCall();
         try {
             ensureConnected();
@@ -671,6 +854,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     public long del(String key) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return delCore(key);
+        }
+        CommandListener.CommandContext ctx = listenerContext("DEL", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        long res;
+        try {
+            res = delCore(key);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private long delCore(String key) {
         beginCall();
         try {
             ensureConnected();
@@ -719,6 +921,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     public long incrBy(String key, long delta) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return incrByCore(key, delta);
+        }
+        CommandListener.CommandContext ctx = listenerContext("INCRBY", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        long res;
+        try {
+            res = incrByCore(key, delta);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private long incrByCore(String key, long delta) {
         beginCall();
         try {
             ensureConnected();
@@ -774,6 +995,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
      */
 
     public long hset(String key, String field, String value) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return hsetCore(key, field, value);
+        }
+        CommandListener.CommandContext ctx = listenerContext("HSET", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        long res;
+        try {
+            res = hsetCore(key, field, value);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private long hsetCore(String key, String field, String value) {
         beginCall();
         try {
             ensureConnected();
@@ -802,6 +1042,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     public String hget(String key, String field) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return hgetCore(key, field);
+        }
+        CommandListener.CommandContext ctx = listenerContext("HGET", false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        String res;
+        try {
+            res = hgetCore(key, field);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private String hgetCore(String key, String field) {
         beginCall();
         try {
             ensureConnected();
@@ -1089,6 +1348,26 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
 
     public Object execute(String... args) {
         Preconditions.notEmpty(args, "Args must not be empty");
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return executeCore(args);
+        }
+        String cmdUpper = args[0] != null ? args[0].toUpperCase(Locale.ROOT) : "";
+        CommandListener.CommandContext ctx = listenerContext(cmdUpper, false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        Object res;
+        try {
+            res = executeCore(args);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private Object executeCore(String... args) {
         beginCall();
         try {
             String cmdUpper = args[0] != null ? args[0].toUpperCase(Locale.ROOT) : "";
@@ -1126,6 +1405,26 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
 
     public Object executeRaw(byte[]... args) {
         Preconditions.notEmpty(args, "Args must not be empty");
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return executeRawCore(args);
+        }
+        String cmdUpper = args[0] != null ? new String(args[0], StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT) : "";
+        CommandListener.CommandContext ctx = listenerContext(cmdUpper, false, 1);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        Object res;
+        try {
+            res = executeRawCore(args);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private Object executeRawCore(byte[]... args) {
         beginCall();
         try {
             String cmdUpper = args[0] != null ? new String(args[0], StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT) : "";
@@ -1214,6 +1513,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
      * Execute {@code count} pipelined PINGs inside ONE single C FFM call (zero Java allocations).
      */
     public int pingBurst(int count) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return pingBurstCore(count);
+        }
+        CommandListener.CommandContext ctx = listenerContext("PING", true, count);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        int res;
+        try {
+            res = pingBurstCore(count);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private int pingBurstCore(int count) {
         beginCall();
         try {
             batchGeneration++;
@@ -1312,6 +1630,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     List<Object> batchExec(int expectedCount, long gen) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return batchExecCore(expectedCount, gen);
+        }
+        CommandListener.CommandContext ctx = listenerContext("BATCH", true, expectedCount);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        List<Object> res;
+        try {
+            res = batchExecCore(expectedCount, gen);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private List<Object> batchExecCore(int expectedCount, long gen) {
         beginCall();
         try {
             assertBatchGeneration(gen);
@@ -1350,6 +1687,25 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     int batchExecAndDiscard(int expectedCount, long gen) {
+        CommandListener listener = options.getCommandListener();
+        if (listener == null) {
+            return batchExecAndDiscardCore(expectedCount, gen);
+        }
+        CommandListener.CommandContext ctx = listenerContext("BATCH", true, expectedCount);
+        Object token = safeOnStart(listener, ctx);
+        long t0 = System.nanoTime();
+        int res;
+        try {
+            res = batchExecAndDiscardCore(expectedCount, gen);
+        } catch (Throwable err) {
+            safeOnError(listener, ctx, token, t0, err);
+            throw err;
+        }
+        safeOnSuccess(listener, ctx, token, t0);
+        return res;
+    }
+
+    private int batchExecAndDiscardCore(int expectedCount, long gen) {
         beginCall();
         try {
             assertBatchGeneration(gen);

@@ -213,6 +213,10 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_ENG_LAST_ERROR;
 
+    private static final MethodHandle MH_ENG_POLL_PUSH;
+
+    private static final MethodHandle MH_ENG_SEND_PING;
+
     private static final MethodHandle MH_REPLY_FREE;
 
     private static final MethodHandle MH_BUFFER_FREE;
@@ -432,6 +436,10 @@ public final class RdmaEngineNative {
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CMD_EXEC = bind(linker, lookup, "valkey_rdma_cmd_exec", FunctionDescriptor.of(ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_ENG_POLL_PUSH = bind(linker, lookup, "valkey_rdma_engine_poll_push",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_ENG_SEND_PING = bind(linker, lookup, "valkey_rdma_engine_send_ping",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
 
         MH_BATCH_RESET = bind(linker, lookup, "valkey_rdma_batch_reset", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_BATCH_ADD = bind(linker, lookup, "valkey_rdma_batch_add", FunctionDescriptor.of(ValueLayout.JAVA_INT,
@@ -994,6 +1002,22 @@ public final class RdmaEngineNative {
             return (int) MH_CMD_EXEC.invokeExact(eng, argc, argvPtrs, argvLens, outReply);
         } catch (Throwable t) {
             throw new RdmaException("cmdExec error", t);
+        }
+    }
+
+    public static int enginePollPush(MemorySegment eng, int timeoutMs, MemorySegment outReply) {
+        try {
+            return (int) MH_ENG_POLL_PUSH.invokeExact(eng, timeoutMs, outReply);
+        } catch (Throwable t) {
+            throw new RdmaException("enginePollPush error", t);
+        }
+    }
+
+    public static int engineSendPing(MemorySegment eng) {
+        try {
+            return (int) MH_ENG_SEND_PING.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("engineSendPing error", t);
         }
     }
 

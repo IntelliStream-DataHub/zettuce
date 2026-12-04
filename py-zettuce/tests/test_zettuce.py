@@ -1336,5 +1336,183 @@ class TestPhase3ClusterScaling(unittest.TestCase):
             gc.collect()
 
 
+class TestPhase4ObservabilityAndClientCache(unittest.TestCase):
+    def test_latency_histogram_and_client_cache(self) -> None:
+        # 1. OBS-1: LatencyHistogram accuracy, overflow, reset, multi-thread contention
+        hist = zt.LatencyHistogram()
+        self.assertEqual(hist.snapshot().count, 0)
+        for us in range(1, 10001):
+            hist.record_nanos(us * 1000)
+        snap = hist.snapshot()
+        self.assertEqual(snap.count, 10000)
+        self.assertEqual(snap.min_nanos, 1000)
+        self.assertEqual(snap.max_nanos, 10_000_000)
+        self.assertLessEqual(abs(snap.p50_nanos - 5_000_000), 200_000)
+        self.assertLessEqual(abs(snap.p99_nanos - 9_900_000), 400_000)
+        hist.record_nanos(90_000_000_000)
+        self.assertEqual(hist.snapshot().max_nanos, 90_000_000_000)
+        hist.reset()
+        self.assertEqual(hist.snapshot().count, 0)
+
+        def rec_worker(tid: int) -> None:
+            for i in range(1, 5001):
+                hist.record_nanos((i + tid * 10) * 100)
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(rec_worker, range(4)))
+        csnap = hist.snapshot()
+        self.assertEqual(csnap.count, 20000)
+        self.assertLessEqual(csnap.p50_nanos, csnap.p99_nanos)
+
+        # 2. CSC-1: RESP3 CLIENT TRACKING ClientCache + invalidation + FLUSHDB + disconnect-flush
+        from fake_resp_server import FakeRespServer, FaultRule
+
+        with FakeRespServer() as srv:
+            opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, connect_timeout_ms=2000, io_timeout_ms=2000)
+            with zt.ValkeyRdmaClient("127.0.0.1", srv.port, opts).connect() as ctl, \
+                 zt.ValkeyRdmaClient("127.0.0.1", srv.port, opts).create_pool(max_size=4) as pool:
+                ctl.set("app:k1", "v1")
+                ctl.set("app:k2", "v2")
+                ctl.set("app:k3", "v3")
+                ctl.set("app:k4", "v4")
+                ctl.set("other:x", "ox1")
+
+                with zt.ClientCache(
+                    pool,
+                    "127.0.0.1",
+                    srv.port,
+                    opts,
+                    max_entries=3,
+                    prefixes=["app:"],
+                    reconnect_delay_s=0.04,
+                ) as cache:
+                    self.assertTrue(cache.is_tracking_active)
+                    srv.clear_log()
+
+                    # Hit serves locally without extra server GET
+                    self.assertEqual(cache.get("app:k1"), "v1")
+                    self.assertEqual(cache.get("app:k1"), "v1")
+                    self.assertEqual(cache.stats().hits, 1)
+                    self.assertEqual(srv.count_command("GET"), 1)
+
+                    # Untracked prefix never cached
+                    self.assertEqual(cache.get("other:x"), "ox1")
+                    ctl.set("other:x", "ox2")
+                    self.assertEqual(cache.get("other:x"), "ox2")
+
+                    # Server mutation triggers RESP3 invalidation push
+                    ctl.set("app:k1", "v2")
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and cache.stats().invalidations == 0:
+                        time.sleep(0.015)
+                    self.assertGreaterEqual(cache.stats().invalidations, 1)
+                    self.assertEqual(cache.get("app:k1"), "v2")
+
+                    # Bounded max_entries=3
+                    cache.get("app:k2")
+                    cache.get("app:k3")
+                    cache.get("app:k4")
+                    self.assertLessEqual(cache.stats().size, 3)
+
+                    # FLUSHDB full flush
+                    flushes_before = cache.stats().flushes
+                    ctl.execute("FLUSHDB")
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and cache.stats().flushes == flushes_before:
+                        time.sleep(0.015)
+                    self.assertEqual(cache.stats().size, 0)
+
+                    # Disconnect-flush safety invariant
+                    inv_before_warm = cache.stats().invalidations
+                    ctl.set("app:k1", "before-drop")
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and cache.stats().invalidations == inv_before_warm:
+                        time.sleep(0.01)
+                    self.assertEqual(cache.get("app:k1"), "before-drop")
+                    self.assertEqual(cache.stats().size, 1)
+                    ctl.execute("FAKE", "DROP_TRACKING")
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and cache.stats().disconnect_flushes == 0:
+                        time.sleep(0.015)
+                    self.assertGreaterEqual(cache.stats().disconnect_flushes, 1)
+                    ctl.set("app:k1", "after-drop")
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and not cache.is_tracking_active:
+                        time.sleep(0.015)
+                    self.assertTrue(cache.is_tracking_active)
+                    self.assertEqual(cache.get("app:k1"), "after-drop")
+
+                    # MUST-FIX #1 regression: 200 invalidate/reload cycles stay strictly bounded
+                    for _ in range(200):
+                        cache.invalidate("app:k1")
+                        self.assertEqual(cache.get("app:k1"), "after-drop")
+                    self.assertLessEqual(cache.stats().size, 3)
+
+                    # SHOULD-FIX #3 regression: bytes keys rejected with TypeError
+                    with self.assertRaises(TypeError):
+                        cache.get(b"app:k1")  # type: ignore[arg-type]
+
+                # SHOULD-FIX #3 regression: mid-load invalidate / flush MUST NOT cache stale value
+                mode = [0]
+                holder: list[Any] = [None]
+
+                def race_loader(k: str) -> str:
+                    if mode[0] == 1:
+                        holder[0].invalidate(k)
+                    elif mode[0] == 2:
+                        holder[0].invalidate_all()
+                    return "stale-py"
+
+                with zt.ClientCache(pool, "127.0.0.1", srv.port, opts, max_entries=16, loader=race_loader) as rcache:
+                    holder[0] = rcache
+                    mode[0] = 1
+                    self.assertEqual(rcache.get("race:k"), "stale-py")
+                    self.assertEqual(rcache.stats().size, 0)
+                    mode[0] = 2
+                    self.assertEqual(rcache.get("race:k"), "stale-py")
+                    self.assertEqual(rcache.stats().size, 0)
+
+                # TTL + cache_nulls + silent-peer heartbeat blackhole test
+                ctl.set("ttl:py", "t1")
+                ctl.delete("null:py")
+                with zt.ClientCache(
+                    pool,
+                    "127.0.0.1",
+                    srv.port,
+                    opts,
+                    ttl_seconds=0.07,
+                    cache_nulls=True,
+                    reconnect_delay_s=0.04,
+                    heartbeat_interval_s=0.06,
+                    heartbeat_timeout_s=0.08,
+                ) as hb_cache:
+                    self.assertIsNone(hb_cache.get("null:py"))
+                    self.assertIsNone(hb_cache.get("null:py"))
+                    self.assertEqual(hb_cache.stats().hits, 1)
+
+                    self.assertEqual(hb_cache.get("ttl:py"), "t1")
+                    time.sleep(0.11)
+                    misses_before = hb_cache.stats().misses
+                    self.assertEqual(hb_cache.get("ttl:py"), "t1")
+                    self.assertEqual(hb_cache.stats().misses, misses_before + 1)
+
+                    # Verify healthy heartbeat PING/PONG cycles do NOT flush cache before fault injection
+                    srv.clear_log()
+                    h_deadline = time.monotonic() + 1.5
+                    while time.monotonic() < h_deadline and srv.count_command("PING") < 2:
+                        time.sleep(0.02)
+                    self.assertGreaterEqual(srv.count_command("PING"), 2)
+                    self.assertEqual(hb_cache.stats().disconnect_flushes, 0)
+                    self.assertTrue(hb_cache.is_tracking_active)
+
+                    # Silent peer (delayed PING, no FIN/RST) triggers heartbeat disconnect-flush!
+                    srv.add_fault(FaultRule(kind="delay_reply", cmd="PING", delay_ms=2000, remaining=1))
+                    deadline = time.monotonic() + 2.5
+                    while time.monotonic() < deadline and hb_cache.stats().disconnect_flushes == 0:
+                        time.sleep(0.015)
+                    self.assertGreaterEqual(hb_cache.stats().disconnect_flushes, 1)
+                    srv.faults.clear()
+
+
 if __name__ == "__main__":
     unittest.main()

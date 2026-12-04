@@ -368,6 +368,16 @@ extern "C" {
         out_reply: *mut ValkeyRdmaReply,
     ) -> i32;
 
+    pub fn valkey_rdma_engine_poll_push(
+        eng: *mut valkey_rdma_engine_t,
+        timeout_ms: i32,
+        out_reply: *mut ValkeyRdmaReply,
+    ) -> i32;
+
+    pub fn valkey_rdma_engine_send_ping(eng: *mut valkey_rdma_engine_t) -> i32;
+
+    pub fn valkey_rdma_engine_interrupt(eng: *mut valkey_rdma_engine_t);
+
     /* C-side zero-copy pipelined batching */
     pub fn valkey_rdma_batch_reset(eng: *mut valkey_rdma_engine_t);
     pub fn valkey_rdma_batch_add(

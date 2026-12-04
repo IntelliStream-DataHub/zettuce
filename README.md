@@ -40,6 +40,8 @@ It works over **RDMA** (RoCE / InfiniBand with Valkey) for single-digit microsec
 > **Read-from-Replicas & Live Sentinel Failover:** All four clients support `ReadFrom` policies (`MASTER`, `MASTER_PREFERRED`, `REPLICA_PREFERRED`, `REPLICA`, `ANY`, `LOWEST_LATENCY` with EWMA RTT tracking) across **Valkey Cluster** (automatic `READONLY`/`READWRITE` and `WATCH`/`MULTI`/`SCAN` master pinning), standalone **Master-Replica pools** (`INFO REPLICATION` discovery or static replicas), and **live Sentinel failover pools** backed by a native background watcher (`+switch-master` Pub/Sub + periodic polling fallback).
 >
 > **Cluster Scaling:** `ValkeyRdmaClusterClient` / `ClusterClient` supports configurable per-node connection pools (`connectionsPerNode` 1–16 for hot-shard parallelism), shard-grouped Cluster pipelining (`cluster.batch()`) with transparent mid-batch `MOVED`/`ASK` redirect handling, cross-slot scatter-gather `mget`/`mset`/`del`, optional periodic background `CLUSTER SLOTS` topology refresh, and pure-Java Cluster fallback parity on macOS/Windows/older-glibc hosts.
+>
+> **Observability & Client-Side Caching:** Zero-dependency fixed-footprint `LatencyHistogram` (100 ns–>60 s; lock-free in Java and Rust, thread-safe in Python), zero-overhead `CommandListener` tracing SPI + built-in `LatencyRecorder` in Java (`ValkeyRdmaConnection`, `ValkeyRdmaBatch`, `ValkeyRdmaClusterClient`), and RESP3 `CLIENT TRACKING` client-side caching (`ZettuceClientCache` / `ClientCache`) with push-safe `PING` heartbeats (`send_ping` / `poll_push`), race-free epoch guards, and automatic disconnect-flush safety.
 
 See [PRODUCTION.md](PRODUCTION.md) for deployment tuning, security/TLS notes, observability, and operational guidelines.
 

@@ -1417,3 +1417,210 @@ fn phase3_cluster_scaling() {
     assert_eq!(cl.node_count(), 3);
     cl.set_topology_refresh_ms(0).unwrap();
 }
+
+#[test]
+fn phase4_histogram_and_client_cache() {
+    use zettuce::{ClientCache, ClientCacheConfig, LatencyHistogram};
+
+    // 1. OBS-1: Lock-free LatencyHistogram accuracy + 4-thread contention
+    let hist = Arc::new(LatencyHistogram::new());
+    for us in 1u64..=10_000u64 {
+        hist.record_nanos(us * 1_000);
+    }
+    let snap = hist.snapshot();
+    assert_eq!(snap.count, 10_000);
+    assert_eq!(snap.min_nanos, 1_000);
+    assert_eq!(snap.max_nanos, 10_000_000);
+    assert!((snap.p50_nanos as f64 - 5_000_000.0).abs() <= 200_000.0);
+    assert!((snap.p99_nanos as f64 - 9_900_000.0).abs() <= 400_000.0);
+    hist.reset();
+    assert_eq!(hist.snapshot().count, 0);
+
+    let threads: Vec<_> = (0..4u64)
+        .map(|t| {
+            let h = Arc::clone(&hist);
+            thread::spawn(move || {
+                for i in 1..=10_000u64 {
+                    h.record_nanos((i + t * 5) * 100);
+                }
+            })
+        })
+        .collect();
+    for th in threads {
+        th.join().unwrap();
+    }
+    let csnap = hist.snapshot();
+    assert_eq!(csnap.count, 40_000);
+    assert!(csnap.p50_nanos <= csnap.p99_nanos && csnap.p99_nanos <= csnap.max_nanos);
+
+    // MUST-FIX #2 regression: concurrent record_nanos + snapshot + reset must NEVER panic!
+    {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h_rec = Arc::clone(&hist);
+        let s_rec = Arc::clone(&stop);
+        let t_rec = thread::spawn(move || {
+            let mut v = 100u64;
+            while !s_rec.load(std::sync::atomic::Ordering::Relaxed) {
+                h_rec.record_nanos(v);
+                v = (v.wrapping_add(373)) % 50_000 + 100;
+            }
+        });
+        let h_rst = Arc::clone(&hist);
+        let s_rst = Arc::clone(&stop);
+        let t_rst = thread::spawn(move || {
+            while !s_rst.load(std::sync::atomic::Ordering::Relaxed) {
+                h_rst.reset();
+            }
+        });
+        for _ in 0..5_000 {
+            let sp = hist.snapshot();
+            assert!(sp.min_nanos <= sp.max_nanos);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        t_rec.join().unwrap();
+        t_rst.join().unwrap();
+    }
+
+    // 2. CSC-1: Live RESP3 CLIENT TRACKING ClientCache + invalidation + disconnect-flush invariant
+    let (_srv, port) = start_fake_resp_server_tls(None, None, None, None);
+    let opts = RdmaOptions::tcp().connect_timeout_ms(2000).io_timeout_ms(2000);
+    let mut ctl = Client::with_options("127.0.0.1", port, opts.clone()).connect().unwrap();
+    ctl.set("app:k1", "v1").unwrap();
+    ctl.set("other:x", "ox1").unwrap();
+
+    let pool = Arc::new(
+        Client::with_options("127.0.0.1", port, opts.clone())
+            .create_pool(4)
+            .unwrap(),
+    );
+    let cfg = ClientCacheConfig {
+        max_entries: 16,
+        ttl: None,
+        prefixes: vec!["app:".to_string()],
+        cache_nulls: false,
+        reconnect_delay: Duration::from_millis(40),
+        heartbeat_interval: Some(Duration::from_secs(5)),
+        heartbeat_timeout: Duration::from_secs(2),
+    };
+    let cache = ClientCache::connect(Arc::clone(&pool), "127.0.0.1", port, opts, cfg).unwrap();
+    assert!(cache.is_tracking_active());
+    ctl.execute(&["FAKE", "CLEAR_LOG"]).unwrap();
+
+    // First GET loads from server; second GET is a local cache hit (0 extra server GETs!)
+    assert_eq!(cache.get("app:k1").unwrap().as_deref(), Some("v1"));
+    assert_eq!(cache.get("app:k1").unwrap().as_deref(), Some("v1"));
+    assert_eq!(cache.stats().hits, 1);
+    assert_eq!(ctl.execute(&["FAKE", "COUNT", "GET"]).unwrap().as_i64(), Some(1));
+
+    // Untracked prefix never caches stale values
+    assert_eq!(cache.get("other:x").unwrap().as_deref(), Some("ox1"));
+    ctl.set("other:x", "ox2").unwrap();
+    assert_eq!(cache.get("other:x").unwrap().as_deref(), Some("ox2"));
+
+    // Server SET pushes RESP3 invalidate -> cache reloads fresh value
+    ctl.set("app:k1", "v2").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && cache.stats().invalidations == 0 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(cache.stats().invalidations >= 1);
+    assert_eq!(cache.get("app:k1").unwrap().as_deref(), Some("v2"));
+
+    // Disconnect-flush safety invariant
+    ctl.execute(&["FAKE", "DROP_TRACKING"]).unwrap();
+    let d_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < d_deadline && cache.stats().disconnect_flushes == 0 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(cache.stats().disconnect_flushes >= 1);
+    ctl.set("app:k1", "v3-after-drop").unwrap();
+    let r_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < r_deadline && !cache.is_tracking_active() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(cache.is_tracking_active());
+    assert_eq!(cache.get("app:k1").unwrap().as_deref(), Some("v3-after-drop"));
+
+    // MUST-FIX #1 regression: 200 invalidate/reload cycles on 1 key keep order_len bounded!
+    for _ in 0..200 {
+        cache.invalidate("app:k1");
+        assert_eq!(cache.get("app:k1").unwrap().as_deref(), Some("v3-after-drop"));
+    }
+    assert!(cache.order_len() <= 32, "order_len grew unbounded: {}", cache.order_len());
+
+    // SHOULD-FIX #4 regression: mid-load invalidate & flush race guard in Rust ClientCache
+    assert_eq!(
+        cache
+            .get_with_loader("app:race", || {
+                cache.invalidate("app:race");
+                Ok(Some("stale-rs".to_string()))
+            })
+            .unwrap()
+            .as_deref(),
+        Some("stale-rs")
+    );
+    let hits_before_race = cache.stats().hits;
+    // Must miss because stale value was NOT cached!
+    assert_eq!(cache.get("app:race").unwrap(), None);
+    assert_eq!(cache.stats().hits, hits_before_race);
+
+    assert_eq!(
+        cache
+            .get_with_loader("app:race2", || {
+                cache.invalidate_all();
+                Ok(Some("stale-rs2".to_string()))
+            })
+            .unwrap()
+            .as_deref(),
+        Some("stale-rs2")
+    );
+    assert_eq!(cache.stats().size, 0);
+    drop(cache);
+
+    // TTL + cache_nulls + silent-peer heartbeat blackhole test
+    let hb_opts = RdmaOptions::tcp().connect_timeout_ms(2000).io_timeout_ms(2000);
+    ctl.set("ttl:rs", "t1").unwrap();
+    ctl.del("null:rs").unwrap();
+    let hb_cfg = ClientCacheConfig {
+        max_entries: 16,
+        ttl: Some(Duration::from_millis(70)),
+        prefixes: Vec::new(),
+        cache_nulls: true,
+        reconnect_delay: Duration::from_millis(40),
+        heartbeat_interval: Some(Duration::from_millis(60)),
+        heartbeat_timeout: Duration::from_millis(80),
+    };
+    let hb_cache =
+        ClientCache::connect(Arc::clone(&pool), "127.0.0.1", port, hb_opts, hb_cfg).unwrap();
+    assert_eq!(hb_cache.get("null:rs").unwrap(), None);
+    assert_eq!(hb_cache.get("null:rs").unwrap(), None);
+    assert_eq!(hb_cache.stats().hits, 1);
+
+    assert_eq!(hb_cache.get("ttl:rs").unwrap().as_deref(), Some("t1"));
+    thread::sleep(Duration::from_millis(110));
+    let m_before = hb_cache.stats().misses;
+    assert_eq!(hb_cache.get("ttl:rs").unwrap().as_deref(), Some("t1"));
+    assert_eq!(hb_cache.stats().misses, m_before + 1);
+
+    // Verify healthy heartbeat PING/PONG cycles do NOT flush the cache before injecting fault
+    ctl.execute(&["FAKE", "CLEAR_LOG"]).unwrap();
+    let healthy_deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < healthy_deadline
+        && ctl.execute(&["FAKE", "COUNT", "PING"]).unwrap().as_i64().unwrap_or(0) < 2
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ctl.execute(&["FAKE", "COUNT", "PING"]).unwrap().as_i64().unwrap_or(0) >= 2);
+    assert_eq!(hb_cache.stats().disconnect_flushes, 0);
+    assert!(hb_cache.is_tracking_active());
+
+    // Silent peer (delayed PING, no FIN/RST) triggers heartbeat disconnect-flush!
+    ctl.execute(&["FAKE", "DELAY_REPLY", "2000", "PING", "1"]).unwrap();
+    let hb_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < hb_deadline && hb_cache.stats().disconnect_flushes == 0 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(hb_cache.stats().disconnect_flushes >= 1);
+    ctl.execute(&["FAKE", "CLEAR_FAULTS"]).unwrap();
+    drop(hb_cache);
+}

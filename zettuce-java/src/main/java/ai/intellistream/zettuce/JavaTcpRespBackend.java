@@ -86,6 +86,8 @@ final class JavaTcpRespBackend implements AutoCloseable {
 
     private volatile Selector unixWriteSelector;
 
+    private volatile UnixTimeoutInputStream unixIn;
+
     private BufferedInputStream in;
 
     private BufferedOutputStream out;
@@ -194,12 +196,15 @@ final class JavaTcpRespBackend implements AutoCloseable {
                     closeTransportOnly();
                     throw new RdmaException("ValkeyRdmaConnection is closed");
                 }
-                this.in = new BufferedInputStream(new UnixTimeoutInputStream(ch, rSel, ioMs), 65536);
+                UnixTimeoutInputStream uin = new UnixTimeoutInputStream(ch, rSel, ioMs);
+                this.unixIn = uin;
+                this.in = new BufferedInputStream(uin, 65536);
                 this.out = new BufferedOutputStream(new UnixTimeoutOutputStream(ch, wSel, ioMs), 65536);
             } else {
                 Socket sock = new Socket();
                 sock.setTcpNoDelay(true);
                 sock.setKeepAlive(true);
+                tuneTcpKeepAlive(sock);
                 if (ioMs > 0) {
                     sock.setSoTimeout(ioMs);
                 }
@@ -237,6 +242,27 @@ final class JavaTcpRespBackend implements AutoCloseable {
             }
             throw new RdmaException("Pure-Java fallback connect failed (" + host + (isUnix ? "" : ":" + port) + "): "
                     + e.getMessage(), e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void tuneTcpKeepAlive(Socket sock) {
+        try {
+            for (java.net.SocketOption<?> opt : sock.supportedOptions()) {
+                if (opt.type() != Integer.class) {
+                    continue;
+                }
+                String name = opt.name();
+                if ("TCP_KEEPIDLE".equals(name)) {
+                    sock.setOption((java.net.SocketOption<Integer>) opt, 30);
+                } else if ("TCP_KEEPINTERVAL".equals(name)) {
+                    sock.setOption((java.net.SocketOption<Integer>) opt, 10);
+                } else if ("TCP_KEEPCOUNT".equals(name)) {
+                    sock.setOption((java.net.SocketOption<Integer>) opt, 3);
+                }
+            }
+        } catch (UnsupportedOperationException | IOException ignored) {
+            // Best-effort keepalive tuning on platforms that expose TCP_KEEP* socket options.
         }
     }
 
@@ -934,6 +960,79 @@ final class JavaTcpRespBackend implements AutoCloseable {
         }
     }
 
+    /**
+     * Wait up to {@code timeoutMs} for a single unsolicited RESP3 Push frame (or other server-initiated frame).
+     * Returns {@code null} on clean idle timeout before any byte arrived; throws {@link RdmaException} on EOF,
+     * interrupt, or mid-frame timeout.
+     */
+    Object pollPush(int timeoutMs) {
+        if (closed || !open) {
+            throw new RdmaException("Connection is not open");
+        }
+        int prevTmo = (int) Math.min(Integer.MAX_VALUE, options.getIoTimeout().toMillis());
+        int effTmo = timeoutMs < 0 ? prevTmo : Math.max(1, timeoutMs);
+        Socket sock = this.tcpSocket;
+        UnixTimeoutInputStream uin = this.unixIn;
+        try {
+            if (sock != null) {
+                sock.setSoTimeout(effTmo);
+            } else if (uin != null) {
+                uin.setTimeoutMs(effTmo);
+            }
+            int prefix;
+            try {
+                prefix = readByte();
+            } catch (SocketTimeoutException ste) {
+                return null;
+            }
+            int bodyTmo = prevTmo == 0 ? 0 : Math.max(prevTmo, effTmo);
+            if (sock != null) {
+                sock.setSoTimeout(bodyTmo);
+            } else if (uin != null) {
+                uin.setTimeoutMs(bodyTmo);
+            }
+            if (prefix == '>') {
+                return readArray(false, 1);
+            }
+            return parseByPrefix(prefix, false, false, 0);
+        } catch (IOException e) {
+            closeTransportOnly();
+            throw new RdmaException("pollPush failed: " + e.getMessage(), e);
+        } finally {
+            if (open) {
+                if (sock != null) {
+                    try {
+                        sock.setSoTimeout(prevTmo);
+                    } catch (IOException ignored) {
+                    }
+                } else if (uin != null) {
+                    uin.setTimeoutMs(prevTmo);
+                }
+            }
+        }
+    }
+
+    /** Transmit a raw RESP PING without reading replies (used for push-safe tracking heartbeats). */
+    void sendPing() {
+        if (closed || !open) {
+            throw new RdmaException("Connection is not open");
+        }
+        if (batchCount > 0) {
+            throw new RdmaException("sendPing: cannot send raw PING while a batch is in progress");
+        }
+        try {
+            byte[] pingBytes = "*1\r\n$4\r\nPING\r\n".getBytes(StandardCharsets.US_ASCII);
+            out.write(pingBytes);
+            out.flush();
+            txBytes += pingBytes.length;
+            txOps++;
+            sessionChanged = true;
+        } catch (IOException e) {
+            closeTransportOnly();
+            throw new RdmaException("sendPing failed: " + e.getMessage(), e);
+        }
+    }
+
     private static int parseRespInt(byte[] line, String what) throws IOException {
         try {
             return Integer.parseInt(new String(line, StandardCharsets.US_ASCII));
@@ -1182,6 +1281,7 @@ final class JavaTcpRespBackend implements AutoCloseable {
         } finally {
             unixChannel = null;
         }
+        unixIn = null;
         in = null;
         out = null;
     }
@@ -1229,13 +1329,17 @@ final class JavaTcpRespBackend implements AutoCloseable {
 
         private final Selector selector;
 
-        private final int timeoutMs;
+        private volatile int timeoutMs;
 
         private final byte[] single = new byte[1];
 
         UnixTimeoutInputStream(SocketChannel ch, Selector selector, int timeoutMs) {
             this.ch = ch;
             this.selector = selector;
+            this.timeoutMs = timeoutMs;
+        }
+
+        void setTimeoutMs(int timeoutMs) {
             this.timeoutMs = timeoutMs;
         }
 

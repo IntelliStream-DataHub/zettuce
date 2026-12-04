@@ -96,7 +96,8 @@ final class JavaClusterBackend implements AutoCloseable {
     private volatile boolean closed;
 
     JavaClusterBackend(String seedEndpoints, RdmaConnectionOptions options) {
-        this.options = options;
+        // Strip CommandListener on internal node pools because ValkeyRdmaClusterClient invokes it once per cluster op.
+        this.options = options.getCommandListener() != null ? options.toBuilder().commandListener(null).build() : options;
         this.readFrom = options.getReadFrom() != null ? options.getReadFrom() : ReadFrom.MASTER;
         this.connectionsPerNode = new AtomicInteger(Math.max(1, Math.min(16, options.getConnectionsPerNode())));
         this.seeds = parseSeeds(seedEndpoints);

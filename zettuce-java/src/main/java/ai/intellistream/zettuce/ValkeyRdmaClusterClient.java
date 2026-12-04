@@ -48,6 +48,12 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
     private final JavaClusterBackend javaBackend;
 
+    private final RdmaConnectionOptions options;
+
+    private final String seedHost;
+
+    private final int seedPort;
+
     private MemorySegment clusterHandle;
 
     private Arena upcallArena;
@@ -61,6 +67,18 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     private ValkeyRdmaClusterClient(String seedEndpoints, RdmaConnectionOptions options) {
         Preconditions.notEmpty(seedEndpoints, "Seed endpoints must not be empty");
         Preconditions.notNull(options, "Options must not be null");
+        this.options = options;
+        String firstSeed = seedEndpoints.split(",")[0].trim();
+        int colon = firstSeed.lastIndexOf(':');
+        this.seedHost = colon > 0 ? firstSeed.substring(0, colon) : firstSeed;
+        int parsedPort = 6379;
+        if (colon > 0 && colon + 1 < firstSeed.length()) {
+            try {
+                parsedPort = Integer.parseInt(firstSeed.substring(colon + 1).trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        this.seedPort = parsedPort;
         boolean forceJava = Boolean.getBoolean("zettuce.force.java.fallback");
         if (forceJava || !RdmaNative.isNativeAvailable()) {
             this.javaBackend = new JavaClusterBackend(seedEndpoints, options);
@@ -322,6 +340,25 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         if (commands.isEmpty()) {
             return List.of();
         }
+        CommandListener l = options.getCommandListener();
+        if (l == null) {
+            return executeBatchCore(commands);
+        }
+        CommandListener.CommandContext ctx = clusterListenerCtx("BATCH", true, commands.size());
+        Object tok = safeClusterOnStart(l, ctx);
+        long t0 = System.nanoTime();
+        List<Object> res;
+        try {
+            res = executeBatchCore(commands);
+        } catch (Throwable err) {
+            safeClusterOnError(l, ctx, tok, t0, err);
+            throw err;
+        }
+        safeClusterOnSuccess(l, ctx, tok, t0);
+        return res;
+    }
+
+    private List<Object> executeBatchCore(List<ValkeyRdmaClusterBatch.QueuedCommand> commands) {
         if (javaBackend != null) {
             return javaBackend.executeBatch(commands);
         }
@@ -400,8 +437,54 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         }
     }
 
+    private CommandListener.CommandContext clusterListenerCtx(String cmd, boolean batch, int batchSize) {
+        return new CommandListener.CommandContext(cmd, seedHost, seedPort, options.getTransport(), batch, batchSize);
+    }
+
+    private static Object safeClusterOnStart(CommandListener l, CommandListener.CommandContext ctx) {
+        try {
+            return l.onCommandStart(ctx);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static void safeClusterOnSuccess(CommandListener l, CommandListener.CommandContext ctx, Object tok, long t0) {
+        try {
+            l.onCommandSuccess(ctx, tok, System.nanoTime() - t0);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void safeClusterOnError(CommandListener l, CommandListener.CommandContext ctx, Object tok, long t0,
+            Throwable err) {
+        try {
+            l.onCommandError(ctx, tok, System.nanoTime() - t0, err);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     public String get(String key) {
         Preconditions.notNull(key, "Key must not be null");
+        CommandListener l = options.getCommandListener();
+        if (l == null) {
+            return getCore(key);
+        }
+        CommandListener.CommandContext ctx = clusterListenerCtx("GET", false, 1);
+        Object tok = safeClusterOnStart(l, ctx);
+        long t0 = System.nanoTime();
+        String res;
+        try {
+            res = getCore(key);
+        } catch (Throwable err) {
+            safeClusterOnError(l, ctx, tok, t0, err);
+            throw err;
+        }
+        safeClusterOnSuccess(l, ctx, tok, t0);
+        return res;
+    }
+
+    private String getCore(String key) {
         if (javaBackend != null) {
             Object v = javaBackend.execute(key, new String[] { "GET", key });
             return v != null ? v.toString() : null;
@@ -441,6 +524,25 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         if (pxMs < 0L) {
             throw new IllegalArgumentException("Expiry millis must be >= 0, got: " + pxMs);
         }
+        CommandListener l = options.getCommandListener();
+        if (l == null) {
+            return setCore(key, value, pxMs, setFlags);
+        }
+        CommandListener.CommandContext ctx = clusterListenerCtx("SET", false, 1);
+        Object tok = safeClusterOnStart(l, ctx);
+        long t0 = System.nanoTime();
+        boolean res;
+        try {
+            res = setCore(key, value, pxMs, setFlags);
+        } catch (Throwable err) {
+            safeClusterOnError(l, ctx, tok, t0, err);
+            throw err;
+        }
+        safeClusterOnSuccess(l, ctx, tok, t0);
+        return res;
+    }
+
+    private boolean setCore(String key, String value, long pxMs, int setFlags) {
         List<String> cmd = new ArrayList<>(6);
         cmd.add("SET");
         cmd.add(key);
@@ -480,6 +582,25 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
     public long del(String key) {
         Preconditions.notNull(key, "Key must not be null");
+        CommandListener l = options.getCommandListener();
+        if (l == null) {
+            return delCore(key);
+        }
+        CommandListener.CommandContext ctx = clusterListenerCtx("DEL", false, 1);
+        Object tok = safeClusterOnStart(l, ctx);
+        long t0 = System.nanoTime();
+        long res;
+        try {
+            res = delCore(key);
+        } catch (Throwable err) {
+            safeClusterOnError(l, ctx, tok, t0, err);
+            throw err;
+        }
+        safeClusterOnSuccess(l, ctx, tok, t0);
+        return res;
+    }
+
+    private long delCore(String key) {
         if (javaBackend != null) {
             Object v = javaBackend.execute(key, new String[] { "DEL", key });
             return v instanceof Number n ? n.longValue() : 0L;
@@ -503,6 +624,25 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
     public long incrBy(String key, long delta) {
         Preconditions.notNull(key, "Key must not be null");
+        CommandListener l = options.getCommandListener();
+        if (l == null) {
+            return incrByCore(key, delta);
+        }
+        CommandListener.CommandContext ctx = clusterListenerCtx("INCRBY", false, 1);
+        Object tok = safeClusterOnStart(l, ctx);
+        long t0 = System.nanoTime();
+        long res;
+        try {
+            res = incrByCore(key, delta);
+        } catch (Throwable err) {
+            safeClusterOnError(l, ctx, tok, t0, err);
+            throw err;
+        }
+        safeClusterOnSuccess(l, ctx, tok, t0);
+        return res;
+    }
+
+    private long incrByCore(String key, long delta) {
         if (javaBackend != null) {
             Object v = javaBackend.execute(key, new String[] { "INCRBY", key, Long.toString(delta) });
             return v instanceof Number n ? n.longValue() : 0L;
@@ -527,6 +667,26 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
     public Object execute(String routingKey, String... args) {
         Preconditions.notEmpty(args, "Args must not be empty");
+        CommandListener l = options.getCommandListener();
+        if (l == null) {
+            return executeCore(routingKey, args);
+        }
+        String cmdUpper = args[0] != null ? args[0].toUpperCase(java.util.Locale.ROOT) : "";
+        CommandListener.CommandContext ctx = clusterListenerCtx(cmdUpper, false, 1);
+        Object tok = safeClusterOnStart(l, ctx);
+        long t0 = System.nanoTime();
+        Object res;
+        try {
+            res = executeCore(routingKey, args);
+        } catch (Throwable err) {
+            safeClusterOnError(l, ctx, tok, t0, err);
+            throw err;
+        }
+        safeClusterOnSuccess(l, ctx, tok, t0);
+        return res;
+    }
+
+    private Object executeCore(String routingKey, String... args) {
         if (javaBackend != null) {
             return javaBackend.execute(routingKey, args);
         }

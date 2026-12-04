@@ -235,6 +235,32 @@ int32_t valkey_rdma_engine_get_metrics(valkey_rdma_engine_t *eng, valkey_rdma_me
 typedef void (*valkey_rdma_push_cb_t)(const valkey_rdma_reply_t *push_frame, void *ctx);
 void valkey_rdma_engine_set_push_cb(valkey_rdma_engine_t *eng, valkey_rdma_push_cb_t cb, void *ctx);
 
+/*
+ * valkey_rdma_engine_poll_push
+ *      Wait up to `timeout_ms` for the next unsolicited RESP3 Push frame (or
+ *      other server-initiated frame such as CLIENT TRACKING invalidations) on
+ *      a dedicated tracking connection.
+ *
+ * Returns:
+ *    1  : a frame was decoded into `out_reply` (valid until next call on `eng`)
+ *    0  : `timeout_ms` elapsed with no complete frame available
+ *   < 0 : transport EOF, interrupt, or protocol error (caller must flush
+ *         client-side cache and reconnect)
+ */
+int32_t valkey_rdma_engine_poll_push(valkey_rdma_engine_t *eng,
+                                     int32_t timeout_ms,
+                                     valkey_rdma_reply_t *out_reply);
+
+/*
+ * valkey_rdma_engine_send_ping
+ *      Transmit a raw RESP PING command without reading the reply. Used by
+ *      dedicated RESP3 tracking/push connections to perform application-level
+ *      liveness heartbeats (detecting silent RDMA/TCP peer loss) while reading
+ *      both PONG and any interleaved invalidation push frames via
+ *      valkey_rdma_engine_poll_push().
+ */
+int32_t valkey_rdma_engine_send_ping(valkey_rdma_engine_t *eng);
+
 /* Standalone RESP2/3 parser fuzz entry point (parses arbitrary untrusted bytes). */
 int32_t valkey_rdma_resp_fuzz_one(const uint8_t *buf, size_t len);
 

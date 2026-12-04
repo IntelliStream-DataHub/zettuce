@@ -54,6 +54,7 @@ public class ZettuceAccuracyTests {
         testPhase1TlsAndCredentialRotation();
         testPhase2ReadFromAndLiveSentinelFailover();
         testPhase3ClusterScaling();
+        testPhase4ObservabilityAndClientCache();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -304,6 +305,24 @@ public class ZettuceAccuracyTests {
         }
         String[] parts = line.trim().split("\\s+");
         outPort[0] = Integer.parseInt(parts[2]);
+        return p;
+    }
+
+    private static Process startFakeRespServerUnix(Path unixPath) throws Exception {
+        Path script = Path.of("tests/fake_resp_server.py");
+        if (!Files.exists(script)) {
+            script = Path.of("../tests/fake_resp_server.py");
+        }
+        ProcessBuilder pb = new ProcessBuilder("python3", script.toAbsolutePath().toString(),
+                "--unix", unixPath.toAbsolutePath().toString());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+        String line = br.readLine();
+        if (line == null || !line.startsWith("FAKE_RESP_SERVER_READY ")) {
+            p.destroyForcibly();
+            throw new IllegalStateException("fake_resp_server unix failed to start: " + line);
+        }
         return p;
     }
 
@@ -2229,6 +2248,380 @@ public class ZettuceAccuracyTests {
             stopServer(srvC);
         }
         System.out.println("  [PASS] testPhase3ClusterScaling (Native C + Java fallback: CLU-1 pool, CLU-2 batch+ASK, CLU-3 mget/mset/del, CLU-4 bg refresh)");
+    }
+
+    private static void testPhase4ObservabilityAndClientCache() throws Exception {
+        // 1. OBS-1: Lock-free LatencyHistogram accuracy, bounds, overflow, reset & 8-thread stress
+        LatencyHistogram hist = new LatencyHistogram();
+        check("empty histogram count == 0", hist.snapshot().count() == 0);
+        for (int us = 1; us <= 10_000; us++) {
+            hist.recordNanos(us * 1_000L);
+        }
+        LatencyHistogram.Snapshot s = hist.snapshot();
+        check("histogram count == 10000", s.count() == 10_000L);
+        check("histogram min == 1us", s.minNanos() == 1_000L);
+        check("histogram max == 10ms", s.maxNanos() == 10_000_000L);
+        check("p50 within 4% of 5ms (got " + s.p50Micros() + "us)", Math.abs(s.p50Micros() - 5000.0) <= 200.0);
+        check("p90 within 4% of 9ms (got " + s.p90Micros() + "us)", Math.abs(s.p90Micros() - 9000.0) <= 360.0);
+        check("p99 within 4% of 9.9ms (got " + s.p99Micros() + "us)", Math.abs(s.p99Micros() - 9900.0) <= 400.0);
+        check("monotonic percentiles",
+                s.p50Nanos() <= s.p90Nanos() && s.p90Nanos() <= s.p99Nanos()
+                        && s.p99Nanos() <= s.p999Nanos() && s.p999Nanos() <= s.maxNanos());
+        // Overflow >60s sample
+        hist.recordNanos(120_000_000_000L);
+        check("overflow max == 120s", hist.snapshot().maxNanos() == 120_000_000_000L);
+        hist.reset();
+        check("reset clears count", hist.snapshot().count() == 0L);
+
+        // 8-thread contention test
+        ExecutorService exec = Executors.newFixedThreadPool(8);
+        try {
+            List<Future<?>> futs = new ArrayList<>();
+            for (int t = 0; t < 8; t++) {
+                final int tid = t;
+                futs.add(exec.submit(() -> {
+                    for (int i = 1; i <= 25_000; i++) {
+                        hist.recordNanos((long) (i + tid * 10) * 100L);
+                    }
+                }));
+            }
+            for (Future<?> f : futs) {
+                f.get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            exec.shutdownNow();
+        }
+        LatencyHistogram.Snapshot cs = hist.snapshot();
+        check("8-thread histogram exact count == 200000", cs.count() == 200_000L);
+        check("8-thread monotonic percentiles", cs.p50Nanos() <= cs.p99Nanos() && cs.p99Nanos() <= cs.maxNanos());
+
+        // 2. OBS-2 (CommandListener + LatencyRecorder) & CSC-1 (ZettuceClientCache) on BOTH Native C and Java fallback
+        int[] portBox = new int[1];
+        Process srv = startFakeRespServer(portBox);
+        int port = portBox[0];
+        String prevFallback = System.getProperty("zettuce.force.java.fallback");
+        boolean[] modes = RdmaNative.isNativeAvailable() ? new boolean[] { false, true } : new boolean[] { true };
+        try {
+            for (boolean forceJava : modes) {
+                if (forceJava) {
+                    System.setProperty("zettuce.force.java.fallback", "true");
+                } else {
+                    System.clearProperty("zettuce.force.java.fallback");
+                }
+                String tag = forceJava ? "java-fallback" : "native-c";
+
+                // OBS-2: CommandListener token propagation + LatencyRecorder + error recording
+                CommandListener.LatencyRecorder recorder = new CommandListener.LatencyRecorder();
+                AtomicInteger startCalls = new AtomicInteger();
+                AtomicInteger okTokens = new AtomicInteger();
+                AtomicInteger errCalls = new AtomicInteger();
+                CommandListener composite = new CommandListener() {
+                    @Override
+                    public Object onCommandStart(CommandContext ctx) {
+                        startCalls.incrementAndGet();
+                        return "tok-" + ctx.command();
+                    }
+
+                    @Override
+                    public void onCommandSuccess(CommandContext ctx, Object token, long durationNanos) {
+                        if (("tok-" + ctx.command()).equals(token)) {
+                            okTokens.incrementAndGet();
+                        }
+                        recorder.onCommandSuccess(ctx, token, durationNanos);
+                    }
+
+                    @Override
+                    public void onCommandError(CommandContext ctx, Object token, long durationNanos, Throwable error) {
+                        errCalls.incrementAndGet();
+                        recorder.onCommandError(ctx, token, durationNanos, error);
+                    }
+                };
+                RdmaConnectionOptions obsOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .commandListener(composite)
+                        .build();
+                try (ValkeyRdmaConnection conn = ValkeyRdmaClient.create("127.0.0.1", port, obsOpts).connect()) {
+                    conn.execute("FLUSHDB");
+                    check("[" + tag + "] ping", "PONG".equals(conn.ping()));
+                    conn.set("obs:k", "v1");
+                    check("[" + tag + "] get", "v1".equals(conn.get("obs:k")));
+                    List<Object> bres = conn.batch().ping().get("obs:k").execute();
+                    check("[" + tag + "] batch size == 2", bres.size() == 2);
+                    conn.execute("LPUSH", "obs:list", "x");
+                    boolean threw = false;
+                    try {
+                        conn.get("obs:list");
+                    } catch (ValkeyCommandException expected) {
+                        threw = true;
+                    }
+                    check("[" + tag + "] WRONGTYPE threw ValkeyCommandException", threw);
+                }
+                check("[" + tag + "] startCalls >= 5", startCalls.get() >= 5);
+                check("[" + tag + "] okTokens >= 4", okTokens.get() >= 4);
+                check("[" + tag + "] errCalls == 1", errCalls.get() == 1);
+                check("[" + tag + "] recorder captured GET histogram", recorder.histogramFor("GET") != null
+                        && recorder.histogramFor("GET").snapshot().count() >= 2);
+                check("[" + tag + "] recorder captured BATCH histogram", recorder.histogramFor("BATCH") != null
+                        && recorder.histogramFor("BATCH").snapshot().count() == 1);
+                check("[" + tag + "] recorder totalErrors == 1", recorder.totalErrors() == 1L);
+
+                // Throwing listener must NEVER break command execution
+                CommandListener buggy = new CommandListener() {
+                    @Override
+                    public Object onCommandStart(CommandContext ctx) {
+                        throw new IllegalStateException("buggy listener");
+                    }
+
+                    @Override
+                    public void onCommandSuccess(CommandContext ctx, Object token, long durationNanos) {
+                        throw new IllegalStateException("buggy listener");
+                    }
+                };
+                RdmaConnectionOptions buggyOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .commandListener(buggy)
+                        .build();
+                try (ValkeyRdmaConnection conn = ValkeyRdmaClient.create("127.0.0.1", port, buggyOpts).connect()) {
+                    check("[" + tag + "] buggy listener did not break PING", "PONG".equals(conn.ping()));
+                }
+
+                // SHOULD-FIX #1 regression: Cluster CommandListener covers GET/SET/INCRBY/BATCH/MGET/MSET/DEL
+                CommandListener.LatencyRecorder cluRec = new CommandListener.LatencyRecorder();
+                RdmaConnectionOptions cluObsOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .commandListener(cluRec)
+                        .build();
+                try (ValkeyRdmaClusterClient ccl = ValkeyRdmaClusterClient.connect("127.0.0.1", port, cluObsOpts)) {
+                    ccl.set("clu:obs:k", "v");
+                    check("[" + tag + "] cluster get", "v".equals(ccl.get("clu:obs:k")));
+                    check("[" + tag + "] cluster incrBy", ccl.incrBy("clu:obs:n", 2L) >= 2L);
+                    ccl.batch().get("clu:obs:k").execute();
+                    ccl.mset(Map.of("clu:obs:m1", "a", "clu:obs:m2", "b"));
+                    ccl.mget(List.of("clu:obs:m1", "clu:obs:m2"));
+                    ccl.del(List.of("clu:obs:m1", "clu:obs:m2"));
+                }
+                check("[" + tag + "] cluster listener recorded SET", cluRec.histogramFor("SET") != null);
+                check("[" + tag + "] cluster listener recorded GET", cluRec.histogramFor("GET") != null);
+                check("[" + tag + "] cluster listener recorded INCRBY", cluRec.histogramFor("INCRBY") != null);
+                check("[" + tag + "] cluster listener recorded BATCH (batch+mset+mget+del)",
+                        cluRec.histogramFor("BATCH") != null && cluRec.histogramFor("BATCH").snapshot().count() == 4L);
+
+                // CSC-1: ZettuceClientCache with RESP3 CLIENT TRACKING, PREFIX, maxEntries, FLUSHDB, disconnect-flush & TTL
+                RdmaConnectionOptions tcpOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .connectTimeout(Duration.ofSeconds(2))
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .build();
+                try (ValkeyRdmaConnection ctl = ValkeyRdmaClient.create("127.0.0.1", port, tcpOpts).connect();
+                     ValkeyRdmaPool pool = ValkeyRdmaClient.create("127.0.0.1", port, tcpOpts).createPool(4)) {
+                    ctl.execute("FLUSHDB");
+                    ctl.set("app:k1", "v1");
+                    ctl.set("app:k2", "v2");
+                    ctl.set("app:k3", "v3");
+                    ctl.set("app:k4", "v4");
+                    ctl.set("other:x", "ox1");
+
+                    ZettuceClientCache.Config cfg = ZettuceClientCache.Config.builder()
+                            .maxEntries(3)
+                            .prefixes("app:")
+                            .reconnectDelay(Duration.ofMillis(40))
+                            .build();
+                    try (ZettuceClientCache<String, String> cache = ZettuceClientCache.forStrings(
+                            pool, "127.0.0.1", port, tcpOpts, cfg)) {
+                        check("[" + tag + "] tracking active immediately", cache.isTrackingActive());
+                        ctl.execute("FAKE", "CLEAR_LOG");
+
+                        // 1st GET -> miss (loads from Valkey); 2nd GET -> local cache HIT (0 extra server GETs!)
+                        check("[" + tag + "] miss loads v1", "v1".equals(cache.get("app:k1")));
+                        check("[" + tag + "] hit returns v1", "v1".equals(cache.get("app:k1")));
+                        check("[" + tag + "] hit count == 1", cache.stats().hits() == 1L);
+                        check("[" + tag + "] server saw only 1 GET for app:k1",
+                                ((Number) ctl.execute("FAKE", "COUNT", "GET")).longValue() == 1L);
+
+                        // Untracked prefix is NEVER cached locally
+                        check("[" + tag + "] untracked key loads ox1", "ox1".equals(cache.get("other:x")));
+                        ctl.set("other:x", "ox2");
+                        check("[" + tag + "] untracked key bypasses local cache", "ox2".equals(cache.get("other:x")));
+
+                        // Server mutation pushes RESP3 invalidate -> cache reloads fresh v1-updated!
+                        ctl.set("app:k1", "v1-updated");
+                        long invDeadline = System.currentTimeMillis() + 2000;
+                        while (System.currentTimeMillis() < invDeadline && cache.stats().invalidations() == 0L) {
+                            Thread.sleep(15);
+                        }
+                        check("[" + tag + "] received RESP3 invalidation push", cache.stats().invalidations() >= 1L);
+                        check("[" + tag + "] reloaded v1-updated after invalidation",
+                                "v1-updated".equals(cache.get("app:k1")));
+
+                        // Bounded maxEntries=3 eviction
+                        cache.get("app:k2");
+                        cache.get("app:k3");
+                        cache.get("app:k4");
+                        check("[" + tag + "] bounded size <= 3", cache.size() <= 3);
+
+                        // FLUSHDB sends RESP3 invalidate null -> full cache flush
+                        long flushesBefore = cache.stats().flushes();
+                        ctl.execute("FLUSHDB");
+                        long flDeadline = System.currentTimeMillis() + 2000;
+                        while (System.currentTimeMillis() < flDeadline && cache.stats().flushes() == flushesBefore) {
+                            Thread.sleep(15);
+                        }
+                        check("[" + tag + "] FLUSHDB flushed entire local cache", cache.size() == 0);
+
+                        // Disconnect-Flush Safety Invariant: drop tracking conn -> immediate flush + reconnect!
+                        long invBeforeWarm = cache.stats().invalidations();
+                        ctl.set("app:k1", "before-drop");
+                        long warmInvDeadline = System.currentTimeMillis() + 2000;
+                        while (System.currentTimeMillis() < warmInvDeadline
+                                && cache.stats().invalidations() == invBeforeWarm) {
+                            Thread.sleep(10);
+                        }
+                        check("[" + tag + "] cache warmed with before-drop", "before-drop".equals(cache.get("app:k1")));
+                        check("[" + tag + "] size == 1 before drop", cache.size() == 1);
+                        ctl.execute("FAKE", "DROP_TRACKING");
+                        long dropDeadline = System.currentTimeMillis() + 2500;
+                        while (System.currentTimeMillis() < dropDeadline && cache.stats().disconnectFlushes() == 0L) {
+                            Thread.sleep(15);
+                        }
+                        check("[" + tag + "] disconnect flushed local cache", cache.stats().disconnectFlushes() >= 1L);
+                        ctl.set("app:k1", "after-drop");
+                        long recDeadline = System.currentTimeMillis() + 2500;
+                        while (System.currentTimeMillis() < recDeadline && !cache.isTrackingActive()) {
+                            Thread.sleep(15);
+                        }
+                        check("[" + tag + "] tracking reconnected cleanly", cache.isTrackingActive());
+                        check("[" + tag + "] never returned stale before-drop after tracking drop",
+                                "after-drop".equals(cache.get("app:k1")));
+
+                        // MUST-FIX #1 regression: 200 invalidate/reload cycles on 1 key keep orderSize bounded <= maxEntries!
+                        for (int ci = 0; ci < 200; ci++) {
+                            cache.invalidate("app:k1");
+                            check("[" + tag + "] reload in cycle", "after-drop".equals(cache.get("app:k1")));
+                        }
+                        check("[" + tag + "] orderSize stays bounded (got " + cache.orderSize() + ")",
+                                cache.orderSize() <= 3);
+                    }
+
+                    // SHOULD-FIX #3 regression: concurrent invalidate / flush inside loader MUST NOT cache stale value!
+                    @SuppressWarnings("unchecked")
+                    ZettuceClientCache<String, String>[] holder = new ZettuceClientCache[1];
+                    AtomicInteger mode = new AtomicInteger(0);
+                    try (ZettuceClientCache<String, String> raceCache = ZettuceClientCache.create(
+                            "127.0.0.1", port, tcpOpts, k -> k, k -> {
+                                if (mode.get() == 1) {
+                                    holder[0].invalidate(k);
+                                } else if (mode.get() == 2) {
+                                    holder[0].invalidateAll();
+                                }
+                                return "stale-val";
+                            }, ZettuceClientCache.Config.builder().maxEntries(16).build())) {
+                        holder[0] = raceCache;
+                        mode.set(1);
+                        check("[" + tag + "] race load returns loaded value", "stale-val".equals(raceCache.get("race:k")));
+                        check("[" + tag + "] mid-load invalidate prevented stale insert", raceCache.size() == 0);
+                        mode.set(2);
+                        check("[" + tag + "] race load 2 returns loaded value", "stale-val".equals(raceCache.get("race:k")));
+                        check("[" + tag + "] mid-load flush prevented stale insert", raceCache.size() == 0);
+                    }
+
+                    // Local TTL expiry + cacheNulls(true) + silent-peer heartbeat blackhole test
+                    ctl.set("ttl:k", "t1");
+                    ctl.del("null:k");
+                    ZettuceClientCache.Config ttlCfg = ZettuceClientCache.Config.builder()
+                            .ttl(Duration.ofMillis(70))
+                            .cacheNulls(true)
+                            .build();
+                    try (ZettuceClientCache<String, String> ttlCache = ZettuceClientCache.forStrings(
+                            pool, "127.0.0.1", port, tcpOpts, ttlCfg)) {
+                        check("[" + tag + "] ttl miss loads t1", "t1".equals(ttlCache.get("ttl:k")));
+                        check("[" + tag + "] ttl hit", ttlCache.stats().hits() == 0L && "t1".equals(ttlCache.get("ttl:k"))
+                                && ttlCache.stats().hits() == 1L);
+                        // cacheNulls(true) caches missing key locally until invalidated by SET!
+                        check("[" + tag + "] null miss returns null", ttlCache.get("null:k") == null);
+                        long hitsBeforeNull = ttlCache.stats().hits();
+                        check("[" + tag + "] null hit returns cached null", ttlCache.get("null:k") == null);
+                        check("[" + tag + "] null hit incremented hits", ttlCache.stats().hits() == hitsBeforeNull + 1L);
+                        long invBeforeNullSet = ttlCache.stats().invalidations();
+                        ctl.set("null:k", "now-present");
+                        long nDeadline = System.currentTimeMillis() + 2000;
+                        while (System.currentTimeMillis() < nDeadline
+                                && ttlCache.stats().invalidations() == invBeforeNullSet) {
+                            Thread.sleep(10);
+                        }
+                        check("[" + tag + "] null key invalidated and reloaded", "now-present".equals(ttlCache.get("null:k")));
+
+                        Thread.sleep(110);
+                        long missesBefore = ttlCache.stats().misses();
+                        check("[" + tag + "] ttl expired triggers reload", "t1".equals(ttlCache.get("ttl:k")));
+                        check("[" + tag + "] miss counter incremented after TTL expiry",
+                                ttlCache.stats().misses() == missesBefore + 1L);
+                    }
+
+                    // MUST-FIX #1 regression: silent peer (delayed PING, NO FIN/RST) triggers heartbeat disconnect-flush!
+                    ctl.set("hb:k", "v-hb1");
+                    ZettuceClientCache.Config hbCfg = ZettuceClientCache.Config.builder()
+                            .heartbeatInterval(Duration.ofMillis(60))
+                            .heartbeatTimeout(Duration.ofMillis(80))
+                            .reconnectDelay(Duration.ofMillis(40))
+                            .build();
+                    try (ZettuceClientCache<String, String> hbCache = ZettuceClientCache.forStrings(
+                            pool, "127.0.0.1", port, tcpOpts, hbCfg)) {
+                        check("[" + tag + "] hb warm", "v-hb1".equals(hbCache.get("hb:k")));
+                        check("[" + tag + "] hb size == 1", hbCache.size() == 1);
+                        ctl.execute("FAKE", "CLEAR_LOG");
+                        // Let >=2 healthy heartbeat PING/PONG cycles pass: must NOT flush on healthy PONGs!
+                        long healthyDeadline = System.currentTimeMillis() + 1500;
+                        while (System.currentTimeMillis() < healthyDeadline
+                                && ((Number) ctl.execute("FAKE", "COUNT", "PING")).longValue() < 2L) {
+                            Thread.sleep(20);
+                        }
+                        check("[" + tag + "] healthy heartbeat sent >= 2 PINGs",
+                                ((Number) ctl.execute("FAKE", "COUNT", "PING")).longValue() >= 2L);
+                        check("[" + tag + "] healthy PONGs did not trigger disconnectFlush",
+                                hbCache.stats().disconnectFlushes() == 0L && hbCache.isTrackingActive() && hbCache.size() == 1);
+                        // Stall PING reply for 2s without closing the socket -> heartbeat must flush cache in < 1.5s!
+                        ctl.execute("FAKE", "DELAY_REPLY", "2000", "PING", "1");
+                        long hbDeadline = System.currentTimeMillis() + 2500;
+                        while (System.currentTimeMillis() < hbDeadline && hbCache.stats().disconnectFlushes() == 0L) {
+                            Thread.sleep(15);
+                        }
+                        check("[" + tag + "] silent peer detected by heartbeat & cache flushed",
+                                hbCache.stats().disconnectFlushes() >= 1L);
+                        ctl.execute("FAKE", "CLEAR_FAULTS");
+                    }
+
+                    // SHOULD-FIX #4 regression: Unix-socket pollPush honors short timeoutMs even when ioTimeout is 5s
+                    if (forceJava) {
+                        Path udsPath = Path.of("/tmp/zettuce-p4-uds-" + ProcessHandle.current().pid() + "-" + System.nanoTime() + ".sock");
+                        Process udsSrv = startFakeRespServerUnix(udsPath);
+                        try {
+                            RdmaConnectionOptions udsOpts = RdmaConnectionOptions.builder()
+                                    .transport(RdmaConnectionOptions.Transport.UNIX)
+                                    .ioTimeout(Duration.ofSeconds(5))
+                                    .build();
+                            try (ValkeyRdmaConnection udsConn = ValkeyRdmaClient.create(udsPath.toString(), 0, udsOpts).connect()) {
+                                long t0 = System.currentTimeMillis();
+                                Object p = udsConn.pollPush(60);
+                                long dt = System.currentTimeMillis() - t0;
+                                check("[java-fallback] unix pollPush returned null on timeout", p == null);
+                                check("[java-fallback] unix pollPush respected 60ms timeout (dt=" + dt + "ms)", dt < 1000);
+                            }
+                        } finally {
+                            stopServer(udsSrv);
+                            Files.deleteIfExists(udsPath);
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (prevFallback == null) {
+                System.clearProperty("zettuce.force.java.fallback");
+            } else {
+                System.setProperty("zettuce.force.java.fallback", prevFallback);
+            }
+            stopServer(srv);
+        }
+        System.out.println("  [PASS] testPhase4ObservabilityAndClientCache (LatencyHistogram, CommandListener, RESP3 ZettuceClientCache + disconnect-flush)");
     }
 
     private static void check(String name, boolean cond) {

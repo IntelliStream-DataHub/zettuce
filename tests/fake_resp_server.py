@@ -101,6 +101,12 @@ class _ConnState:
         self.subscribed_patterns: set[bytes] = set()
         self.asking = False
         self.readonly = False
+        self.tracking_enabled = False
+        self.tracking_bcast = False
+        self.tracking_noloop = False
+        self.tracking_prefixes: List[bytes] = []
+        self.tracking_redirect_id: Optional[int] = None
+        self.tracked_keys: set[Tuple[int, bytes]] = set()
         self.stall_read_until = 0.0
         self.stall_after_flush_ms = 0
         self.delayed_replies: List[Tuple[float, bytes, bool]] = []
@@ -718,9 +724,60 @@ class FakeRespServer:
     # State helpers & command execution
     # ------------------------------------------------------------------
 
-    def _bump_version(self, db: int, key: bytes) -> None:
+    def _send_invalidation(self, target: _ConnState, keys: Optional[List[bytes]], now: float) -> None:
+        if target.closed:
+            return
+        if target.resp_version == 3:
+            if keys is None:
+                frame = encode_push([encode_bulk(b"invalidate"), b"_\r\n"])
+            else:
+                frame = encode_push([encode_bulk(b"invalidate"), encode_array([encode_bulk(k) for k in keys])])
+        else:
+            if b"__redis__:invalidate" not in target.subscribed_channels:
+                return
+            if keys is None:
+                frame = encode_array([encode_bulk(b"message"), encode_bulk(b"__redis__:invalidate"), b"*-1\r\n"])
+            else:
+                frame = encode_array([
+                    encode_bulk(b"message"),
+                    encode_bulk(b"__redis__:invalidate"),
+                    encode_array([encode_bulk(k) for k in keys]),
+                ])
+        target.queue_out(frame)
+        self._update_interest(target, now)
+
+    def _notify_tracking_key(self, db: int, key: bytes, writer: Optional[_ConnState] = None, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else now
+        for other in list(self._conns.values()):
+            if other.closed or not other.tracking_enabled:
+                continue
+            if other.tracking_noloop and writer is not None and other.conn_id == writer.conn_id:
+                continue
+            dest = self._conns.get(other.tracking_redirect_id) if other.tracking_redirect_id is not None else other
+            if dest is None or dest.closed:
+                continue
+            if other.tracking_bcast:
+                if not other.tracking_prefixes or any(key.startswith(p) for p in other.tracking_prefixes):
+                    self._send_invalidation(dest, [key], ts)
+            else:
+                tk = (db, key)
+                if tk in other.tracked_keys:
+                    other.tracked_keys.discard(tk)
+                    self._send_invalidation(dest, [key], ts)
+
+    def _notify_tracking_flush(self, now: float) -> None:
+        for other in list(self._conns.values()):
+            if other.closed or not other.tracking_enabled:
+                continue
+            other.tracked_keys.clear()
+            dest = self._conns.get(other.tracking_redirect_id) if other.tracking_redirect_id is not None else other
+            if dest is not None and not dest.closed:
+                self._send_invalidation(dest, None, now)
+
+    def _bump_version(self, db: int, key: bytes, writer: Optional[_ConnState] = None, now: Optional[float] = None) -> None:
         k = (db, key)
         self.key_versions[k] = self.key_versions.get(k, 0) + 1
+        self._notify_tracking_key(db, key, writer=writer, now=now)
 
     def _expire_if_needed(self, db: int, key: bytes) -> None:
         exp = self.expiries.get((db, key))
@@ -892,6 +949,12 @@ class FakeRespServer:
             st.subscribed_channels.clear()
             st.subscribed_patterns.clear()
             st.readonly = False
+            st.tracking_enabled = False
+            st.tracking_bcast = False
+            st.tracking_noloop = False
+            st.tracking_prefixes.clear()
+            st.tracking_redirect_id = None
+            st.tracked_keys.clear()
             return encode_simple("RESET")
 
         if cmd == "AUTH":
@@ -981,6 +1044,55 @@ class FakeRespServer:
                     return encode_bulk(st.client_name if st.client_name else None)
                 if sub == "ID":
                     return encode_int(st.conn_id)
+                if sub == "TRACKING" and len(argv) >= 3:
+                    mode = argv[2].decode("latin-1").upper()
+                    if mode == "OFF":
+                        st.tracking_enabled = False
+                        st.tracking_bcast = False
+                        st.tracking_noloop = False
+                        st.tracking_prefixes.clear()
+                        st.tracking_redirect_id = None
+                        st.tracked_keys.clear()
+                        return encode_simple("OK")
+                    if mode == "ON":
+                        bcast = False
+                        noloop = False
+                        prefixes: List[bytes] = []
+                        redir_id: Optional[int] = None
+                        i = 3
+                        while i < len(argv):
+                            tok = argv[i].decode("latin-1").upper()
+                            if tok == "BCAST":
+                                bcast = True
+                                i += 1
+                            elif tok == "NOLOOP":
+                                noloop = True
+                                i += 1
+                            elif tok == "PREFIX" and i + 1 < len(argv):
+                                prefixes.append(argv[i + 1])
+                                i += 2
+                            elif tok == "REDIRECT" and i + 1 < len(argv):
+                                try:
+                                    redir_id = int(argv[i + 1])
+                                except ValueError:
+                                    return encode_error("ERR client ID must be an integer")
+                                if redir_id not in self._conns:
+                                    return encode_error("ERR The client ID you want redirect to does not exist")
+                                i += 2
+                            elif tok in ("OPTIN", "OPTOUT"):
+                                i += 1
+                            else:
+                                return encode_error("ERR syntax error")
+                        if prefixes and not bcast:
+                            return encode_error("ERR PREFIX option requires BCAST mode to be enabled")
+                        st.tracking_enabled = True
+                        st.tracking_bcast = bcast
+                        st.tracking_noloop = noloop
+                        st.tracking_prefixes = prefixes
+                        st.tracking_redirect_id = redir_id
+                        st.tracked_keys.clear()
+                        return encode_simple("OK")
+                    return encode_error("ERR syntax error")
             return encode_simple("OK")
 
         if cmd == "ASKING":
@@ -1021,6 +1133,8 @@ class FakeRespServer:
                 return encode_error("ERR wrong number of arguments for 'get' command")
             key = argv[1]
             self._expire_if_needed(st.db, key)
+            if st.tracking_enabled and not st.tracking_bcast:
+                st.tracked_keys.add((st.db, key))
             val = self.dbs.get(st.db, {}).get(key)
             if val is None:
                 return b"$-1\r\n"
@@ -1076,7 +1190,7 @@ class FakeRespServer:
                 self.expiries[(st.db, key)] = now + ttl_sec
             else:
                 self.expiries.pop((st.db, key), None)
-            self._bump_version(st.db, key)
+            self._bump_version(st.db, key, writer=st, now=now)
             return encode_simple("OK")
 
         if cmd in ("TTL", "PTTL"):
@@ -1100,7 +1214,7 @@ class FakeRespServer:
                 if key in dbmap:
                     del dbmap[key]
                     self.expiries.pop((st.db, key), None)
-                    self._bump_version(st.db, key)
+                    self._bump_version(st.db, key, writer=st, now=now)
                     deleted += 1
             return encode_int(deleted)
 
@@ -1133,7 +1247,7 @@ class FakeRespServer:
                     return encode_error("ERR value is not an integer or out of range")
             num += delta
             dbmap[key] = str(num).encode("ascii")
-            self._bump_version(st.db, key)
+            self._bump_version(st.db, key, writer=st, now=now)
             return encode_int(num)
 
         if cmd == "HSET":
@@ -1154,7 +1268,7 @@ class FakeRespServer:
                 if f not in cur:
                     added += 1
                 cur[f] = v
-            self._bump_version(st.db, key)
+            self._bump_version(st.db, key, writer=st, now=now)
             return encode_int(added)
 
         if cmd == "HGET":
@@ -1183,7 +1297,7 @@ class FakeRespServer:
                 return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
             for item in argv[2:]:
                 cur.insert(0, item)
-            self._bump_version(st.db, key)
+            self._bump_version(st.db, key, writer=st, now=now)
             return encode_int(len(cur))
 
         if cmd == "LLEN":
@@ -1335,17 +1449,19 @@ class FakeRespServer:
             dbmap = self.dbs.get(st.db)
             if dbmap:
                 for key in list(dbmap.keys()):
-                    self._bump_version(st.db, key)
+                    self.key_versions[(st.db, key)] = self.key_versions.get((st.db, key), 0) + 1
                     self.expiries.pop((st.db, key), None)
                 dbmap.clear()
+            self._notify_tracking_flush(now)
             return encode_simple("OK")
 
         if cmd == "FLUSHALL":
             for db_id, dbmap in self.dbs.items():
                 for key in list(dbmap.keys()):
-                    self._bump_version(db_id, key)
+                    self.key_versions[(db_id, key)] = self.key_versions.get((db_id, key), 0) + 1
             self.dbs.clear()
             self.expiries.clear()
+            self._notify_tracking_flush(now)
             return encode_simple("OK")
 
         return encode_error(f"ERR unknown command '{cmd}'")
@@ -1615,6 +1731,15 @@ class FakeRespServer:
 
         if sub == "CONN_COUNT":
             st.queue_out(encode_int(len(self._conns)))
+            return
+
+        if sub == "DROP_TRACKING":
+            dropped = 0
+            for other in list(self._conns.values()):
+                if not other.closed and other.tracking_enabled and other.conn_id != st.conn_id:
+                    self._close_conn(other)
+                    dropped += 1
+            st.queue_out(encode_int(dropped))
             return
 
         st.queue_out(encode_error(f"ERR unknown FAKE subcommand '{sub}'"))

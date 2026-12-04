@@ -15,6 +15,7 @@ mod ffi;
 pub mod cluster;
 pub mod connection;
 pub mod error;
+pub mod observability;
 pub mod options;
 pub mod pubsub;
 pub mod value;
@@ -22,6 +23,9 @@ pub mod value;
 pub use cluster::{key_slot, ClusterBatch, ClusterClient};
 pub use connection::{Batch, Client, Connection, Metrics, Pool, PooledConnection, ScanResult};
 pub use error::{Error, Result};
+pub use observability::{
+    ClientCache, ClientCacheConfig, ClientCacheStats, HistogramSnapshot, LatencyHistogram,
+};
 pub use options::{
     Credentials, CredentialsProvider, RdmaOptions, ReadFrom, RetryPolicy, TlsOptions,
     TlsVerifyMode, TlsVersion, Transport,

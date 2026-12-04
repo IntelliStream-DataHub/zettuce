@@ -3321,6 +3321,60 @@ int32_t valkey_rdma_batch_ping_exec(valkey_rdma_engine_t *eng, int32_t count) {
 }
 
 /*
+ * valkey_rdma_engine_poll_push
+ *      Poll for an unsolicited RESP3 Push frame (e.g. CLIENT TRACKING
+ *      invalidation) up to `timeout_ms`. Resets the per-engine arena before
+ *      reading so repeated polling never grows memory.
+ */
+int32_t valkey_rdma_engine_poll_push(valkey_rdma_engine_t *eng,
+                                     int32_t timeout_ms,
+                                     valkey_rdma_reply_t *out_reply) {
+    if (UNLIKELY(!eng || !out_reply)) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (UNLIKELY(!eng->conn || !valkey_rdma_is_connected(eng->conn))) {
+        eng_set_error(eng, "poll_push: engine not connected");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    valkey_rdma_engine_reset_arena(eng);
+    int32_t rc = valkey_rdma_engine_read_one_reply(eng, timeout_ms, out_reply);
+    if (rc == VALKEY_RDMA_FFM_OK) {
+        return 1;
+    }
+    if (rc == VALKEY_RDMA_FFM_TIMEOUT) {
+        return 0;
+    }
+    return rc;
+}
+
+/*
+ * valkey_rdma_engine_send_ping
+ *      Send a raw RESP PING without consuming replies so callers polling
+ *      RESP3 push frames never discard interleaved invalidations.
+ */
+int32_t valkey_rdma_engine_send_ping(valkey_rdma_engine_t *eng) {
+    if (UNLIKELY(!eng || !eng->conn || !valkey_rdma_is_connected(eng->conn))) {
+        if (eng) {
+            eng_set_error(eng, "send_ping: engine not connected");
+        }
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (UNLIKELY(eng->batch_count > 0 || eng->batch_flushed)) {
+        eng_set_error(eng, "send_ping: cannot send raw PING while a batch is in progress");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    static const char ping_resp[] = "*1\r\n$4\r\nPING\r\n";
+    int32_t rc = valkey_rdma_engine_send_raw(eng, ping_resp, (uint32_t)(sizeof(ping_resp) - 1U));
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        valkey_rdma_mark_disconnected(eng->conn);
+    } else {
+        /* Unconsumed PONG alters reply framing; prevent returning this handle to a pool. */
+        eng->session_changed = 1;
+    }
+    return rc;
+}
+
+/*
  * valkey_rdma_reply_free
  *      Release the single heap block owned by a caller-owned reply returned
  *      from valkey_rdma_cluster_exec(). Safe on NULL or scalar/nil replies.

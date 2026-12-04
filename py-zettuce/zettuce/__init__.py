@@ -44,6 +44,12 @@ from .client import (
     key_slot,
 )
 from .aio import AsyncValkeyRdmaConnection, AsyncValkeyRdmaPool
+from .observability import (
+    ClientCache,
+    ClientCacheStats,
+    HistogramSnapshot,
+    LatencyHistogram,
+)
 
 __version__ = "0.9.3"
 
@@ -83,6 +89,10 @@ __all__ = [
     "ValkeyRdmaMasterReplicaPool",
     "AsyncValkeyRdmaConnection",
     "AsyncValkeyRdmaPool",
+    "LatencyHistogram",
+    "HistogramSnapshot",
+    "ClientCache",
+    "ClientCacheStats",
     "is_available",
     "is_tls_available",
     "key_slot",

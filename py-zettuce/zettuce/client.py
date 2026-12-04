@@ -353,6 +353,19 @@ class ValkeyRdmaConnection:
             raise RdmaError("Connection is closed")
         return dict(_ext.engine_get_metrics(self._eng))
 
+    def poll_push(self, timeout_ms: int = 100, *, decode_responses: Optional[bool] = None) -> Any:
+        """Wait up to `timeout_ms` for an unsolicited RESP3 Push frame (e.g. CLIENT TRACKING invalidation)."""
+        if self._closed or self._eng is None:
+            raise RdmaError("Connection is closed")
+        dec = self.options.decode_responses if decode_responses is None else bool(decode_responses)
+        return _ext.engine_poll_push(self._eng, int(timeout_ms), dec)
+
+    def send_ping(self) -> None:
+        """Send raw RESP PING without reading reply (for push-safe tracking heartbeats)."""
+        if self._closed or self._eng is None:
+            raise RdmaError("Connection is closed")
+        _ext.engine_send_ping(self._eng)
+
     def reconnect(self) -> None:
         if self._closed:
             raise RdmaError("Connection is closed")

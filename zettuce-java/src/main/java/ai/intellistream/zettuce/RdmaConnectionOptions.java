@@ -104,6 +104,8 @@ public final class RdmaConnectionOptions {
 
     private final Duration topologyRefreshInterval;
 
+    private final CommandListener commandListener;
+
     private RdmaConnectionOptions(Builder builder) {
         this.rxBufferSize = builder.rxBufferSize;
         this.connectTimeout = builder.connectTimeout;
@@ -127,6 +129,7 @@ public final class RdmaConnectionOptions {
         this.readFrom = builder.readFrom;
         this.connectionsPerNode = builder.connectionsPerNode;
         this.topologyRefreshInterval = builder.topologyRefreshInterval;
+        this.commandListener = builder.commandListener;
     }
 
     public static RdmaConnectionOptions defaults() {
@@ -241,6 +244,39 @@ public final class RdmaConnectionOptions {
         return topologyRefreshInterval;
     }
 
+    public CommandListener getCommandListener() {
+        return commandListener;
+    }
+
+    /** Create a new {@link Builder} initialized with all settings from this options instance. */
+    public Builder toBuilder() {
+        Builder b = new Builder();
+        b.rxBufferSize = this.rxBufferSize;
+        b.connectTimeout = this.connectTimeout;
+        b.ioTimeout = this.ioTimeout;
+        b.busyPoll = this.busyPoll;
+        b.spinMicros = this.spinMicros;
+        b.sourceAddress = this.sourceAddress;
+        b.transport = this.transport;
+        b.tcpFallbackPort = this.tcpFallbackPort;
+        b.username = this.username;
+        b.password = this.password;
+        b.database = this.database;
+        b.respVersion = this.respVersion;
+        b.clientName = this.clientName;
+        b.retryPolicy = this.retryPolicy;
+        b.maxRetries = this.maxRetries;
+        b.retryBackoff = this.retryBackoff;
+        b.rdmaPortOffset = this.rdmaPortOffset;
+        b.tlsOptions = this.tlsOptions;
+        b.credentialsProvider = this.credentialsProvider;
+        b.readFrom = this.readFrom;
+        b.connectionsPerNode = this.connectionsPerNode;
+        b.topologyRefreshInterval = this.topologyRefreshInterval;
+        b.commandListener = this.commandListener;
+        return b;
+    }
+
     public static final class Builder {
 
         private int rxBufferSize = DEFAULT_RX_BUFFER_SIZE;
@@ -286,6 +322,8 @@ public final class RdmaConnectionOptions {
         private int connectionsPerNode = 1;
 
         private Duration topologyRefreshInterval = Duration.ZERO;
+
+        private CommandListener commandListener = null;
 
         private Builder() {
         }
@@ -426,6 +464,12 @@ public final class RdmaConnectionOptions {
             Preconditions.isTrue(!topologyRefreshInterval.isNegative(),
                     "topologyRefreshInterval must not be negative");
             this.topologyRefreshInterval = topologyRefreshInterval;
+            return this;
+        }
+
+        /** Attach an optional {@link CommandListener} tracing/latency SPI (null disables with zero overhead). */
+        public Builder commandListener(CommandListener commandListener) {
+            this.commandListener = commandListener;
             return this;
         }
 
