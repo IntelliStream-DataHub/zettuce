@@ -28,11 +28,32 @@ pub struct Metrics {
     pub active_transport: Transport,
 }
 
-/// Scan result returned by [`Connection::scan`].
+/// Scan result returned by [`Connection::scan`] and [`Connection::sscan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanResult {
     pub cursor: String,
     pub keys: Vec<String>,
+}
+
+/// Hash scan result returned by [`Connection::hscan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HScanResult {
+    pub cursor: String,
+    pub entries: HashMap<String, String>,
+}
+
+/// Sorted-set scan result returned by [`Connection::zscan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZScanResult {
+    pub cursor: String,
+    pub entries: Vec<(String, f64)>,
+}
+
+/// Geographic coordinate `(longitude, latitude)` returned by [`Connection::geopos`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeoPoint {
+    pub longitude: f64,
+    pub latitude: f64,
 }
 
 /// Entry point configuring target host, port, and [`RdmaOptions`].
@@ -840,6 +861,452 @@ impl Connection {
     pub fn zrange(&mut self, key: &str, start: i64, stop: i64) -> Result<Vec<String>> {
         let (a, b) = (start.to_string(), stop.to_string());
         let arr = self.execute(&["ZRANGE", key, &a, &b])?.into_array()?;
+        arr.into_iter().map(Value::into_string).collect()
+    }
+
+    pub fn zrem(&mut self, key: &str, members: &[&str]) -> Result<i64> {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(members.len() + 2);
+        args.push(b"ZREM");
+        args.push(key.as_bytes());
+        for m in members {
+            args.push(m.as_bytes());
+        }
+        self.execute_bytes(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("ZREM returned non-integer".into()))
+    }
+
+    /* =====================================================================
+     * Extended Keys, Strings, Hashes, Scans, Geo, HLL, Bitmaps, Functions, Streams & ACL
+     * ===================================================================== */
+
+    pub fn get_del(&mut self, key: &str) -> Result<Option<String>> {
+        match self.execute(&["GETDEL", key])? {
+            Value::Nil => Ok(None),
+            v => Ok(Some(v.into_string()?)),
+        }
+    }
+
+    pub fn get_ex(&mut self, key: &str, ex_secs: Option<i64>, px_ms: Option<i64>, persist: bool) -> Result<Option<String>> {
+        let opt_count = usize::from(persist) + usize::from(ex_secs.is_some()) + usize::from(px_ms.is_some());
+        if opt_count > 1 {
+            return Err(Error::InvalidArg(
+                "get_ex accepts at most one of ex_secs, px_ms, or persist".into(),
+            ));
+        }
+        let mut args: Vec<String> = vec!["GETEX".into(), key.into()];
+        if persist {
+            args.push("PERSIST".into());
+        } else if let Some(px) = px_ms {
+            if px <= 0 {
+                return Err(Error::InvalidArg("px_ms must be > 0".into()));
+            }
+            args.push("PX".into());
+            args.push(px.to_string());
+        } else if let Some(ex) = ex_secs {
+            if ex <= 0 {
+                return Err(Error::InvalidArg("ex_secs must be > 0".into()));
+            }
+            args.push("EX".into());
+            args.push(ex.to_string());
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match self.execute(&refs)? {
+            Value::Nil => Ok(None),
+            v => Ok(Some(v.into_string()?)),
+        }
+    }
+
+    pub fn set_get(&mut self, key: &str, value: &str) -> Result<Option<String>> {
+        match self.execute(&["SET", key, value, "GET"])? {
+            Value::Nil => Ok(None),
+            v => Ok(Some(v.into_string()?)),
+        }
+    }
+
+    pub fn copy(&mut self, source: &str, destination: &str, replace: bool) -> Result<bool> {
+        let val = if replace {
+            self.execute(&["COPY", source, destination, "REPLACE"])?
+        } else {
+            self.execute(&["COPY", source, destination])?
+        };
+        Ok(val.as_i64() == Some(1))
+    }
+
+    pub fn unlink(&mut self, keys: &[&str]) -> Result<i64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut args: Vec<&[u8]> = Vec::with_capacity(keys.len() + 1);
+        args.push(b"UNLINK");
+        for k in keys {
+            args.push(k.as_bytes());
+        }
+        self.execute_bytes(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("UNLINK returned non-integer".into()))
+    }
+
+    pub fn persist(&mut self, key: &str) -> Result<bool> {
+        Ok(self.execute(&["PERSIST", key])?.as_i64() == Some(1))
+    }
+
+    pub fn pexpire(&mut self, key: &str, millis: i64) -> Result<bool> {
+        let ms = millis.to_string();
+        Ok(self.execute(&["PEXPIRE", key, &ms])?.as_i64() == Some(1))
+    }
+
+    pub fn pttl(&mut self, key: &str) -> Result<i64> {
+        self.execute(&["PTTL", key])?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("PTTL returned non-integer".into()))
+    }
+
+    pub fn hscan(&mut self, key: &str, cursor: &str, pattern: Option<&str>, count: Option<usize>) -> Result<HScanResult> {
+        let count_s = count.map(|c| c.to_string());
+        let mut args: Vec<&str> = vec!["HSCAN", key, cursor];
+        if let Some(p) = pattern {
+            args.push("MATCH");
+            args.push(p);
+        }
+        if let Some(ref c) = count_s {
+            args.push("COUNT");
+            args.push(c);
+        }
+        let mut arr = self.execute(&args)?.into_array()?;
+        if arr.len() != 2 {
+            return Err(Error::Rdma("HSCAN returned unexpected array length".into()));
+        }
+        let flat = arr.pop().unwrap().into_array()?;
+        let next_cursor = arr.pop().unwrap().into_string()?;
+        let mut entries = HashMap::with_capacity(flat.len() / 2);
+        let mut iter = flat.into_iter();
+        while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+            entries.insert(k.into_string()?, v.into_string()?);
+        }
+        Ok(HScanResult {
+            cursor: next_cursor,
+            entries,
+        })
+    }
+
+    pub fn sscan(&mut self, key: &str, cursor: &str, pattern: Option<&str>, count: Option<usize>) -> Result<ScanResult> {
+        let count_s = count.map(|c| c.to_string());
+        let mut args: Vec<&str> = vec!["SSCAN", key, cursor];
+        if let Some(p) = pattern {
+            args.push("MATCH");
+            args.push(p);
+        }
+        if let Some(ref c) = count_s {
+            args.push("COUNT");
+            args.push(c);
+        }
+        let mut arr = self.execute(&args)?.into_array()?;
+        if arr.len() != 2 {
+            return Err(Error::Rdma("SSCAN returned unexpected array length".into()));
+        }
+        let vals = arr.pop().unwrap().into_array()?;
+        let next_cursor = arr.pop().unwrap().into_string()?;
+        let keys: Result<Vec<String>> = vals.into_iter().map(Value::into_string).collect();
+        Ok(ScanResult {
+            cursor: next_cursor,
+            keys: keys?,
+        })
+    }
+
+    pub fn zscan(&mut self, key: &str, cursor: &str, pattern: Option<&str>, count: Option<usize>) -> Result<ZScanResult> {
+        let count_s = count.map(|c| c.to_string());
+        let mut args: Vec<&str> = vec!["ZSCAN", key, cursor];
+        if let Some(p) = pattern {
+            args.push("MATCH");
+            args.push(p);
+        }
+        if let Some(ref c) = count_s {
+            args.push("COUNT");
+            args.push(c);
+        }
+        let mut arr = self.execute(&args)?.into_array()?;
+        if arr.len() != 2 {
+            return Err(Error::Rdma("ZSCAN returned unexpected array length".into()));
+        }
+        let flat = arr.pop().unwrap().into_array()?;
+        let next_cursor = arr.pop().unwrap().into_string()?;
+        let mut entries = Vec::with_capacity(flat.len() / 2);
+        let mut iter = flat.into_iter();
+        while let (Some(m), Some(s)) = (iter.next(), iter.next()) {
+            let sc = s.as_f64().ok_or_else(|| Error::Rdma("ZSCAN score not float".into()))?;
+            entries.push((m.into_string()?, sc));
+        }
+        Ok(ZScanResult {
+            cursor: next_cursor,
+            entries,
+        })
+    }
+
+    pub fn hexpire(&mut self, key: &str, seconds: i64, fields: &[&str]) -> Result<Vec<i64>> {
+        let sec_s = seconds.to_string();
+        let nf_s = fields.len().to_string();
+        let mut args: Vec<&str> = Vec::with_capacity(5 + fields.len());
+        args.extend(["HEXPIRE", key, &sec_s, "FIELDS", &nf_s]);
+        args.extend_from_slice(fields);
+        let arr = self.execute(&args)?.into_array()?;
+        arr.into_iter()
+            .map(|v| v.as_i64().ok_or_else(|| Error::Rdma("HEXPIRE element not int".into())))
+            .collect()
+    }
+
+    pub fn httl(&mut self, key: &str, fields: &[&str]) -> Result<Vec<i64>> {
+        let nf_s = fields.len().to_string();
+        let mut args: Vec<&str> = Vec::with_capacity(4 + fields.len());
+        args.extend(["HTTL", key, "FIELDS", &nf_s]);
+        args.extend_from_slice(fields);
+        let arr = self.execute(&args)?.into_array()?;
+        arr.into_iter()
+            .map(|v| v.as_i64().ok_or_else(|| Error::Rdma("HTTL element not int".into())))
+            .collect()
+    }
+
+    pub fn geoadd(&mut self, key: &str, longitude: f64, latitude: f64, member: &str) -> Result<i64> {
+        let (lon, lat) = (longitude.to_string(), latitude.to_string());
+        self.execute(&["GEOADD", key, &lon, &lat, member])?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("GEOADD returned non-integer".into()))
+    }
+
+    pub fn geopos(&mut self, key: &str, members: &[&str]) -> Result<Vec<Option<GeoPoint>>> {
+        let mut args: Vec<&str> = Vec::with_capacity(2 + members.len());
+        args.push("GEOPOS");
+        args.push(key);
+        args.extend_from_slice(members);
+        let arr = self.execute(&args)?.into_array()?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            match item {
+                Value::Nil => out.push(None),
+                Value::Array(coords) if coords.len() >= 2 => {
+                    let lon = coords[0].as_f64().ok_or_else(|| Error::Rdma("GEOPOS lon not float".into()))?;
+                    let lat = coords[1].as_f64().ok_or_else(|| Error::Rdma("GEOPOS lat not float".into()))?;
+                    out.push(Some(GeoPoint { longitude: lon, latitude: lat }));
+                }
+                _ => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn geodist(&mut self, key: &str, member1: &str, member2: &str, unit: &str) -> Result<Option<f64>> {
+        match self.execute(&["GEODIST", key, member1, member2, unit])? {
+            Value::Nil => Ok(None),
+            other => other
+                .as_f64()
+                .map(Some)
+                .ok_or_else(|| Error::Rdma("GEODIST returned non-float".into())),
+        }
+    }
+
+    pub fn geosearch(
+        &mut self,
+        key: &str,
+        longitude: f64,
+        latitude: f64,
+        radius: f64,
+        unit: &str,
+    ) -> Result<Vec<String>> {
+        let (lon, lat, rad) = (longitude.to_string(), latitude.to_string(), radius.to_string());
+        let arr = self
+            .execute(&["GEOSEARCH", key, "FROMLONLAT", &lon, &lat, "BYRADIUS", &rad, unit])?
+            .into_array()?;
+        arr.into_iter().map(Value::into_string).collect()
+    }
+
+    pub fn pfadd(&mut self, key: &str, elements: &[&str]) -> Result<bool> {
+        let mut args: Vec<&str> = Vec::with_capacity(2 + elements.len());
+        args.push("PFADD");
+        args.push(key);
+        args.extend_from_slice(elements);
+        Ok(self.execute(&args)?.as_i64() == Some(1))
+    }
+
+    pub fn pfcount(&mut self, keys: &[&str]) -> Result<i64> {
+        let mut args: Vec<&str> = Vec::with_capacity(1 + keys.len());
+        args.push("PFCOUNT");
+        args.extend_from_slice(keys);
+        self.execute(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("PFCOUNT returned non-integer".into()))
+    }
+
+    pub fn pfmerge(&mut self, dest: &str, sources: &[&str]) -> Result<()> {
+        let mut args: Vec<&str> = Vec::with_capacity(2 + sources.len());
+        args.push("PFMERGE");
+        args.push(dest);
+        args.extend_from_slice(sources);
+        let _ = self.execute(&args)?;
+        Ok(())
+    }
+
+    pub fn setbit(&mut self, key: &str, offset: u64, value: bool) -> Result<bool> {
+        let off = offset.to_string();
+        let bit = if value { "1" } else { "0" };
+        Ok(self.execute(&["SETBIT", key, &off, bit])?.as_i64() == Some(1))
+    }
+
+    pub fn getbit(&mut self, key: &str, offset: u64) -> Result<bool> {
+        let off = offset.to_string();
+        Ok(self.execute(&["GETBIT", key, &off])?.as_i64() == Some(1))
+    }
+
+    pub fn bitcount(&mut self, key: &str, range: Option<(i64, i64)>) -> Result<i64> {
+        let val = match range {
+            Some((s, e)) => {
+                let (ss, es) = (s.to_string(), e.to_string());
+                self.execute(&["BITCOUNT", key, &ss, &es])?
+            }
+            None => self.execute(&["BITCOUNT", key])?,
+        };
+        val.as_i64()
+            .ok_or_else(|| Error::Rdma("BITCOUNT returned non-integer".into()))
+    }
+
+    pub fn bitop(&mut self, op: &str, dest: &str, src_keys: &[&str]) -> Result<i64> {
+        let mut args: Vec<&str> = Vec::with_capacity(3 + src_keys.len());
+        args.extend(["BITOP", op, dest]);
+        args.extend_from_slice(src_keys);
+        self.execute(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("BITOP returned non-integer".into()))
+    }
+
+    pub fn bitpos(&mut self, key: &str, bit: bool) -> Result<i64> {
+        let b = if bit { "1" } else { "0" };
+        self.execute(&["BITPOS", key, b])?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("BITPOS returned non-integer".into()))
+    }
+
+    pub fn script_load(&mut self, script: &str) -> Result<String> {
+        self.execute(&["SCRIPT", "LOAD", script])?.into_string()
+    }
+
+    pub fn evalsha(&mut self, sha1: &str, keys: &[&str], script_args: &[&str]) -> Result<Value> {
+        let nkeys = keys.len().to_string();
+        let mut args: Vec<&[u8]> = Vec::with_capacity(3 + keys.len() + script_args.len());
+        args.push(b"EVALSHA");
+        args.push(sha1.as_bytes());
+        args.push(nkeys.as_bytes());
+        for k in keys {
+            args.push(k.as_bytes());
+        }
+        for a in script_args {
+            args.push(a.as_bytes());
+        }
+        self.execute_bytes(&args)
+    }
+
+    pub fn function_load(&mut self, code: &str, replace: bool) -> Result<String> {
+        if replace {
+            self.execute(&["FUNCTION", "LOAD", "REPLACE", code])?.into_string()
+        } else {
+            self.execute(&["FUNCTION", "LOAD", code])?.into_string()
+        }
+    }
+
+    pub fn function_delete(&mut self, library_name: &str) -> Result<()> {
+        let _ = self.execute(&["FUNCTION", "DELETE", library_name])?;
+        Ok(())
+    }
+
+    pub fn function_list(&mut self) -> Result<Value> {
+        self.execute(&["FUNCTION", "LIST"])
+    }
+
+    pub fn fcall(&mut self, function: &str, keys: &[&str], fn_args: &[&str]) -> Result<Value> {
+        self.exec_fcall(b"FCALL", function, keys, fn_args)
+    }
+
+    pub fn fcall_ro(&mut self, function: &str, keys: &[&str], fn_args: &[&str]) -> Result<Value> {
+        self.exec_fcall(b"FCALL_RO", function, keys, fn_args)
+    }
+
+    fn exec_fcall(&mut self, cmd: &[u8], function: &str, keys: &[&str], fn_args: &[&str]) -> Result<Value> {
+        let nkeys = keys.len().to_string();
+        let mut args: Vec<&[u8]> = Vec::with_capacity(3 + keys.len() + fn_args.len());
+        args.push(cmd);
+        args.push(function.as_bytes());
+        args.push(nkeys.as_bytes());
+        for k in keys {
+            args.push(k.as_bytes());
+        }
+        for a in fn_args {
+            args.push(a.as_bytes());
+        }
+        self.execute_bytes(&args)
+    }
+
+    pub fn xgroup_create(&mut self, key: &str, group: &str, start_id: &str, mkstream: bool) -> Result<()> {
+        if mkstream {
+            let _ = self.execute(&["XGROUP", "CREATE", key, group, start_id, "MKSTREAM"])?;
+        } else {
+            let _ = self.execute(&["XGROUP", "CREATE", key, group, start_id])?;
+        }
+        Ok(())
+    }
+
+    pub fn xreadgroup(
+        &mut self,
+        group: &str,
+        consumer: &str,
+        key: &str,
+        id: &str,
+        count: Option<usize>,
+    ) -> Result<Value> {
+        match count {
+            Some(c) => {
+                let cs = c.to_string();
+                self.execute(&["XREADGROUP", "GROUP", group, consumer, "COUNT", &cs, "STREAMS", key, id])
+            }
+            None => self.execute(&["XREADGROUP", "GROUP", group, consumer, "STREAMS", key, id]),
+        }
+    }
+
+    pub fn xack(&mut self, key: &str, group: &str, ids: &[&str]) -> Result<i64> {
+        let mut args: Vec<&str> = Vec::with_capacity(3 + ids.len());
+        args.extend(["XACK", key, group]);
+        args.extend_from_slice(ids);
+        self.execute(&args)?
+            .as_i64()
+            .ok_or_else(|| Error::Rdma("XACK returned non-integer".into()))
+    }
+
+    pub fn xpending(&mut self, key: &str, group: &str) -> Result<Value> {
+        self.execute(&["XPENDING", key, group])
+    }
+
+    pub fn xautoclaim(
+        &mut self,
+        key: &str,
+        group: &str,
+        consumer: &str,
+        min_idle_ms: u64,
+        start_id: &str,
+        count: Option<usize>,
+    ) -> Result<Value> {
+        let idle = min_idle_ms.to_string();
+        match count {
+            Some(c) => {
+                let cs = c.to_string();
+                self.execute(&["XAUTOCLAIM", key, group, consumer, &idle, start_id, "COUNT", &cs])
+            }
+            None => self.execute(&["XAUTOCLAIM", key, group, consumer, &idle, start_id]),
+        }
+    }
+
+    pub fn acl_whoami(&mut self) -> Result<String> {
+        self.execute(&["ACL", "WHOAMI"])?.into_string()
+    }
+
+    pub fn acl_list(&mut self) -> Result<Vec<String>> {
+        let arr = self.execute(&["ACL", "LIST"])?.into_array()?;
         arr.into_iter().map(Value::into_string).collect()
     }
 

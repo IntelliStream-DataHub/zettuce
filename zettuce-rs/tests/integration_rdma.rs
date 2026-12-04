@@ -1624,3 +1624,112 @@ fn phase4_histogram_and_client_cache() {
     ctl.execute(&["FAKE", "CLEAR_FAULTS"]).unwrap();
     drop(hb_cache);
 }
+
+#[test]
+fn phase5_expanded_commands() {
+    let (_srv, port) = start_fake_resp_server_tls(None, None, None, None);
+    let opts = RdmaOptions::tcp().connect_timeout_ms(2000).io_timeout_ms(2000);
+    let mut c = Client::with_options("127.0.0.1", port, opts).connect().unwrap();
+
+    // Strings & Keys
+    assert_eq!(c.set_get("rs5:sg", "v1").unwrap(), None);
+    assert_eq!(c.set_get("rs5:sg", "v2").unwrap().as_deref(), Some("v1"));
+    assert_eq!(c.get_ex("rs5:sg", Some(30), None, false).unwrap().as_deref(), Some("v2"));
+    assert!(c.pttl("rs5:sg").unwrap() > 0);
+    assert_eq!(c.get_ex("rs5:sg", None, None, true).unwrap().as_deref(), Some("v2"));
+    assert_eq!(c.pttl("rs5:sg").unwrap(), -1);
+    assert!(c.pexpire("rs5:sg", 20_000).unwrap());
+    assert!(c.persist("rs5:sg").unwrap());
+    assert!(c.copy("rs5:sg", "rs5:sg2", false).unwrap());
+    assert!(!c.copy("rs5:sg", "rs5:sg2", false).unwrap());
+    assert!(c.copy("rs5:sg", "rs5:sg2", true).unwrap());
+    assert_eq!(c.get_del("rs5:sg").unwrap().as_deref(), Some("v2"));
+    assert_eq!(c.get("rs5:sg").unwrap(), None);
+    assert_eq!(c.unlink(&["rs5:sg2"]).unwrap(), 1);
+
+    // Hashes, Scans, Hash Expiry
+    c.hset("rs5:h", "f1", "a").unwrap();
+    c.hset("rs5:h", "f2", "b").unwrap();
+    let hsr = c.hscan("rs5:h", "0", Some("f*"), Some(10)).unwrap();
+    assert_eq!(hsr.cursor, "0");
+    assert_eq!(hsr.entries.len(), 2);
+    assert_eq!(c.hexpire("rs5:h", 60, &["f1", "missing"]).unwrap(), vec![1, -2]);
+    let httls = c.httl("rs5:h", &["f1", "f2", "missing"]).unwrap();
+    assert!(httls[0] > 0 && httls[1] == -1 && httls[2] == -2);
+
+    c.sadd("rs5:s", &["alpha", "apricot", "banana"]).unwrap();
+    assert_eq!(c.sscan("rs5:s", "0", Some("a*"), Some(10)).unwrap().keys.len(), 2);
+    c.zadd("rs5:z", 1.5, "m1").unwrap();
+    c.zadd("rs5:z", 2.5, "m2").unwrap();
+    let zsr = c.zscan("rs5:z", "0", Some("m*"), Some(10)).unwrap();
+    assert_eq!(zsr.entries.len(), 2);
+    assert_eq!(c.zrem("rs5:z", &["m1"]).unwrap(), 1);
+
+    // Geo
+    assert_eq!(c.geoadd("rs5:geo", 10.7522, 59.9139, "oslo").unwrap(), 1);
+    assert_eq!(c.geoadd("rs5:geo", 5.3221, 60.3913, "bergen").unwrap(), 1);
+    let pos = c.geopos("rs5:geo", &["oslo", "missing"]).unwrap();
+    assert_eq!(pos.len(), 2);
+    assert!(pos[0].is_some() && pos[1].is_none());
+    let dist = c.geodist("rs5:geo", "oslo", "bergen", "km").unwrap().unwrap();
+    assert!(dist > 280.0 && dist < 330.0);
+    assert_eq!(c.geosearch("rs5:geo", 10.75, 59.91, 50.0, "km").unwrap(), vec!["oslo"]);
+
+    // HyperLogLog
+    assert!(c.pfadd("rs5:hll1", &["a", "b", "c"]).unwrap());
+    assert!(c.pfadd("rs5:hll2", &["c", "d"]).unwrap());
+    assert_eq!(c.pfcount(&["rs5:hll1", "rs5:hll2"]).unwrap(), 4);
+    c.pfmerge("rs5:hll3", &["rs5:hll1", "rs5:hll2"]).unwrap();
+    assert_eq!(c.pfcount(&["rs5:hll3"]).unwrap(), 4);
+
+    // Bitmaps
+    assert!(!c.setbit("rs5:b1", 7, true).unwrap());
+    assert!(c.getbit("rs5:b1", 7).unwrap());
+    assert_eq!(c.bitcount("rs5:b1", None).unwrap(), 1);
+    assert_eq!(c.bitpos("rs5:b1", true).unwrap(), 7);
+    c.setbit("rs5:b2", 6, true).unwrap();
+    assert_eq!(c.bitop("OR", "rs5:bor", &["rs5:b1", "rs5:b2"]).unwrap(), 1);
+    assert_eq!(c.bitcount("rs5:bor", None).unwrap(), 2);
+
+    // Functions & Scripting
+    let sha = c.script_load("return KEYS[1]").unwrap();
+    assert_eq!(sha.len(), 40);
+    assert_eq!(c.evalsha(&sha, &["rk1"], &[]).unwrap().as_str(), Some("rk1"));
+    assert_eq!(c.function_load("#!lua name=rslib\n", true).unwrap(), "rslib");
+    assert!(!c.function_list().unwrap().into_array().unwrap().is_empty());
+    assert_eq!(c.fcall("fn", &[], &["hi"]).unwrap().as_str(), Some("hi"));
+    assert_eq!(c.fcall_ro("fn", &[], &["ro"]).unwrap().as_str(), Some("ro"));
+    c.function_delete("rslib").unwrap();
+
+    // Streams Consumer Groups & ACL
+    let sid = c.xadd("rs5:st", "*", &[("evt", "ok")]).unwrap();
+    c.xgroup_create("rs5:st", "g1", "0", true).unwrap();
+    let xrg = c.xreadgroup("g1", "c1", "rs5:st", ">", Some(10)).unwrap().into_array().unwrap();
+    assert_eq!(xrg.len(), 1);
+    let stream_row = xrg[0].clone().into_array().unwrap();
+    assert_eq!(stream_row[0].as_str(), Some("rs5:st"));
+    let entries = stream_row[1].clone().into_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry0 = entries[0].clone().into_array().unwrap();
+    assert_eq!(entry0[0].as_str(), Some(sid.as_str()));
+    let fields = entry0[1].clone().into_array().unwrap();
+    assert_eq!(fields[0].as_str(), Some("evt"));
+    assert_eq!(fields[1].as_str(), Some("ok"));
+
+    let xpend = c.xpending("rs5:st", "g1").unwrap().into_array().unwrap();
+    assert_eq!(xpend[0].as_i64(), Some(1));
+    assert_eq!(xpend[1].as_str(), Some(sid.as_str()));
+    assert_eq!(xpend[2].as_str(), Some(sid.as_str()));
+
+    let xclaim = c.xautoclaim("rs5:st", "g1", "c2", 0, "0-0", Some(10)).unwrap().into_array().unwrap();
+    let claimed = xclaim[1].clone().into_array().unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].clone().into_array().unwrap()[0].as_str(), Some(sid.as_str()));
+    assert_eq!(c.xack("rs5:st", "g1", &[&sid]).unwrap(), 1);
+    assert_eq!(c.acl_whoami().unwrap(), "default");
+    assert!(!c.acl_list().unwrap().is_empty());
+
+    // Conflicting get_ex options must return InvalidArg
+    assert!(matches!(c.get_ex("rs5:st", Some(10), None, true), Err(zettuce::Error::InvalidArg(_))));
+    assert!(matches!(c.get_ex("rs5:st", Some(10), Some(1000), false), Err(zettuce::Error::InvalidArg(_))));
+}

@@ -1514,5 +1514,133 @@ class TestPhase4ObservabilityAndClientCache(unittest.TestCase):
                     srv.faults.clear()
 
 
+class TestPhase5ExpandedCommands(unittest.TestCase):
+    def test_geo_hll_bitmaps_functions_streams_scans_acl(self) -> None:
+        from fake_resp_server import FakeRespServer
+
+        with FakeRespServer() as srv:
+            opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=3000)
+            with zt.ValkeyRdmaClient("127.0.0.1", srv.port, opts).connect() as c:
+                # Strings & Keys
+                self.assertIsNone(c.setget("py5:sg", "v1"))
+                self.assertEqual(c.setget("py5:sg", "v2"), "v1")
+                self.assertEqual(c.getex("py5:sg", ex=30), "v2")
+                self.assertGreater(c.pttl("py5:sg"), 0)
+                self.assertEqual(c.getex("py5:sg", persist=True), "v2")
+                self.assertEqual(c.pttl("py5:sg"), -1)
+                self.assertTrue(c.pexpire("py5:sg", 20000))
+                self.assertTrue(c.persist("py5:sg"))
+                self.assertTrue(c.copy("py5:sg", "py5:sg2"))
+                self.assertFalse(c.copy("py5:sg", "py5:sg2"))
+                self.assertTrue(c.copy("py5:sg", "py5:sg2", replace=True))
+                self.assertEqual(c.getdel("py5:sg"), "v2")
+                self.assertIsNone(c.get("py5:sg"))
+                self.assertEqual(c.unlink("py5:sg2"), 1)
+
+                # Hashes, Scans, Hash Expiry
+                c.hset("py5:h", "f1", "a")
+                c.hset("py5:h", "f2", "b")
+                cur, entries = c.hscan("py5:h", "0", match="f*", count=10)
+                self.assertEqual(cur, "0")
+                self.assertEqual(entries, {"f1": "a", "f2": "b"})
+                self.assertEqual(c.hexpire("py5:h", 60, "f1", "missing"), [1, -2])
+                httls = c.httl("py5:h", "f1", "f2", "missing")
+                self.assertTrue(httls[0] > 0 and httls[1] == -1 and httls[2] == -2)
+
+                c.sadd("py5:s", "alpha", "apricot", "banana")
+                self.assertEqual(len(c.sscan("py5:s", "0", match="a*", count=10).keys), 2)
+                c.zadd("py5:z", 1.5, "m1")
+                c.zadd("py5:z", 2.5, "m2")
+                _, zent = c.zscan("py5:z", "0", match="m*", count=10)
+                self.assertEqual(len(zent), 2)
+                self.assertEqual(c.zrem("py5:z", "m1"), 1)
+
+                # Geo
+                self.assertEqual(c.geoadd("py5:geo", 10.7522, 59.9139, "oslo"), 1)
+                self.assertEqual(c.geoadd("py5:geo", 5.3221, 60.3913, "bergen"), 1)
+                pos = c.geopos("py5:geo", "oslo", "missing")
+                self.assertIsNotNone(pos[0])
+                self.assertIsNone(pos[1])
+                dist = c.geodist("py5:geo", "oslo", "bergen", "km")
+                self.assertIsNotNone(dist)
+                assert dist is not None
+                self.assertTrue(280.0 < dist < 330.0)
+                self.assertEqual(c.geosearch("py5:geo", 10.75, 59.91, 50.0, "km"), ["oslo"])
+
+                # HyperLogLog
+                self.assertTrue(c.pfadd("py5:hll1", "a", "b", "c"))
+                self.assertTrue(c.pfadd("py5:hll2", "c", "d"))
+                self.assertEqual(c.pfcount("py5:hll1", "py5:hll2"), 4)
+                self.assertEqual(c.pfmerge("py5:hll3", "py5:hll1", "py5:hll2"), "OK")
+                self.assertEqual(c.pfcount("py5:hll3"), 4)
+
+                # Bitmaps
+                self.assertEqual(c.setbit("py5:b1", 7, 1), 0)
+                self.assertEqual(c.getbit("py5:b1", 7), 1)
+                self.assertEqual(c.bitcount("py5:b1"), 1)
+                self.assertEqual(c.bitpos("py5:b1", 1), 7)
+                c.setbit("py5:b2", 6, 1)
+                self.assertEqual(c.bitop("OR", "py5:bor", "py5:b1", "py5:b2"), 1)
+                self.assertEqual(c.bitcount("py5:bor"), 2)
+
+                # Functions & Scripting
+                sha = c.script_load("return KEYS[1]")
+                self.assertEqual(len(sha), 40)
+                self.assertEqual(c.evalsha(sha, ["pk1"]), "pk1")
+                self.assertEqual(c.function_load("#!lua name=pylib\n", replace=True), "pylib")
+                self.assertTrue(len(c.function_list()) >= 1)
+                self.assertEqual(c.fcall("fn", args=["hi"]), "hi")
+                self.assertEqual(c.fcall_ro("fn", args=["ro"]), "ro")
+                self.assertEqual(c.function_delete("pylib"), "OK")
+
+                # Streams Consumer Groups & ACL
+                sid = c.xadd("py5:st", {"evt": "ok"})
+                self.assertEqual(c.xgroup_create("py5:st", "g1", "0", mkstream=True), "OK")
+                xrg = c.xreadgroup("g1", "c1", "py5:st", ">", count=10)
+                self.assertEqual(xrg, [["py5:st", [[sid, ["evt", "ok"]]]]])
+                xpend = c.xpending("py5:st", "g1")
+                self.assertEqual(xpend[0], 1)
+                self.assertEqual(xpend[1], sid)
+                self.assertEqual(xpend[2], sid)
+                xclaim = c.xautoclaim("py5:st", "g1", "c2", 0, "0-0", count=10)
+                self.assertEqual(xclaim[1], [[sid, ["evt", "ok"]]])
+                self.assertEqual(c.xack("py5:st", "g1", sid), 1)
+                self.assertEqual(c.acl_whoami(), "default")
+                self.assertTrue(len(c.acl_list()) >= 1)
+
+                # SHOULD-FIX #2 & NIT regressions: bitcount single bound + fractional getex
+                with self.assertRaises(ValueError):
+                    c.bitcount("py5:b1", start=0)
+                with self.assertRaises(ValueError):
+                    c.bitcount("py5:b1", end=1)
+                c.set("py5:frac", "fv")
+                self.assertEqual(c.getex("py5:frac", ex=0.5), "fv")
+                self.assertGreater(c.pttl("py5:frac"), 0)
+
+            # MUST-FIX #3 regression: decode_responses=False returns clean str cursors/SHAs/OK (never "b'...'")
+            raw_opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=3000, decode_responses=False)
+            with zt.ValkeyRdmaClient("127.0.0.1", srv.port, raw_opts).connect() as rc:
+                sc = rc.scan("0", match="py5:*", count=50)
+                self.assertEqual(sc.cursor, "0")
+                hc, hent = rc.hscan("py5:h", "0", match="f*", count=10)
+                self.assertEqual(hc, "0")
+                self.assertEqual(hent, {b"f1": b"a", b"f2": b"b"})
+                ss = rc.sscan("py5:s", "0", match="a*", count=10)
+                self.assertEqual(ss.cursor, "0")
+                zc, zent = rc.zscan("py5:z", "0", match="m*", count=10)
+                self.assertEqual(zc, "0")
+                self.assertGreaterEqual(len(zent), 1)
+                sha_raw = rc.script_load("return KEYS[1]")
+                self.assertEqual(len(sha_raw), 40)
+                self.assertFalse(sha_raw.startswith("b'"))
+                self.assertEqual(rc.evalsha(sha_raw, ["rk1"]), b"rk1")
+                self.assertEqual(rc.pfmerge("py5:hll_raw", "py5:hll1"), "OK")
+                self.assertEqual(rc.xgroup_create("py5:st_raw", "gr", "0", mkstream=True), "OK")
+                self.assertEqual(rc.acl_whoami(), "default")
+                self.assertTrue(all(isinstance(r, str) and not r.startswith("b'") for r in rc.acl_list()))
+                self.assertEqual(rc.function_load("#!lua name=rawlib\n", replace=True), "rawlib")
+                self.assertEqual(rc.function_delete("rawlib"), "OK")
+
+
 if __name__ == "__main__":
     unittest.main()

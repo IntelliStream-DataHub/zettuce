@@ -31,6 +31,10 @@
  */
 package ai.intellistream.zettuce;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -42,6 +46,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 /**
  * Thread-safe, bounded client-side cache backed by Valkey RESP3 {@code CLIENT TRACKING} push invalidations.
@@ -227,6 +232,8 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
     private final Config config;
     private final Function<K, String> keyEncoder;
     private final Function<K, V> loader;
+    private final UnaryOperator<V> onStoreCopy;
+    private final UnaryOperator<V> onReadCopy;
     private final long ttlNanos;
 
     private final ConcurrentHashMap<String, CacheEntry<V>> entries = new ConcurrentHashMap<>();
@@ -257,6 +264,8 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
             RdmaConnectionOptions options,
             Function<K, String> keyEncoder,
             Function<K, V> loader,
+            UnaryOperator<V> onStoreCopy,
+            UnaryOperator<V> onReadCopy,
             Config config) {
         Preconditions.notEmpty(host, "host must not be empty");
         Preconditions.notNull(options, "options must not be null");
@@ -279,6 +288,8 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
         this.trackingOptions = tb.build();
         this.keyEncoder = keyEncoder;
         this.loader = loader;
+        this.onStoreCopy = onStoreCopy != null ? onStoreCopy : UnaryOperator.identity();
+        this.onReadCopy = onReadCopy != null ? onReadCopy : UnaryOperator.identity();
         this.config = config;
         this.ttlNanos = config.ttl().isZero() ? 0L : config.ttl().toNanos();
         for (int i = 0; i < STRIPE_COUNT; i++) {
@@ -297,7 +308,11 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
         this.trackerThread.start();
     }
 
-    /** Create a generic client-side cache with custom key encoder and miss loader. */
+    /**
+     * Create a generic client-side cache with custom key encoder and miss loader.
+     * Mutable {@link ByteBuffer} values are returned as read-only duplicates preserving byte order
+     * (on both tracked and bypassed reads), and {@code byte[]} values are defensively cloned.
+     */
     public static <K, V> ZettuceClientCache<K, V> create(
             String host,
             int port,
@@ -305,7 +320,8 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
             Function<K, String> keyEncoder,
             Function<K, V> loader,
             Config config) {
-        return new ZettuceClientCache<>(host, port, options, keyEncoder, loader, config);
+        return new ZettuceClientCache<>(host, port, options, keyEncoder, loader,
+                ZettuceClientCache::defensiveStoreCopy, ZettuceClientCache::defensiveReadCopy, config);
     }
 
     /** Create a String key/value client-side cache loading misses through a {@link ValkeyRdmaPool}. */
@@ -320,7 +336,7 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
             try (ValkeyRdmaConnection c = pool.borrow()) {
                 return c.get(k);
             }
-        }, config);
+        }, UnaryOperator.identity(), UnaryOperator.identity(), config);
     }
 
     /** Create a String key/value client-side cache loading misses through a {@link ValkeyRdmaPool} with default config. */
@@ -330,6 +346,67 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
             int port,
             RdmaConnectionOptions options) {
         return forStrings(pool, host, port, options, Config.defaults());
+    }
+
+    /**
+     * Create a typed client-side cache backed by a {@link ZettuceTypedPool} whose encoded keys are valid UTF-8 strings.
+     * Non-UTF-8 binary keys are rejected with {@link IllegalArgumentException} to prevent lossy U+FFFD key collisions.
+     * Mutable {@link ByteBuffer} values are returned as read-only duplicates preserving byte order
+     * (on both tracked and bypassed reads), and {@code byte[]} values are defensively cloned.
+     */
+    public static <K, V> ZettuceClientCache<K, V> forTyped(
+            ZettuceTypedPool<K, V> pool,
+            String host,
+            int port,
+            RdmaConnectionOptions options,
+            Config config) {
+        Preconditions.notNull(pool, "pool must not be null");
+        ZettuceCodec<K, V> codec = pool.codec();
+        return new ZettuceClientCache<>(host, port, options,
+                k -> strictUtf8Key(codec.encodeKey(k)),
+                pool::get,
+                ZettuceClientCache::defensiveStoreCopy,
+                ZettuceClientCache::defensiveReadCopy,
+                config);
+    }
+
+    private static String strictUtf8Key(byte[] keyBytes) {
+        Preconditions.notNull(keyBytes, "encoded key must not be null");
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(keyBytes))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException(
+                    "ZettuceClientCache.forTyped requires valid UTF-8 encoded keys", e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <V> V defensiveStoreCopy(V value) {
+        if (value instanceof byte[] arr) {
+            return (V) arr.clone();
+        }
+        if (value instanceof ByteBuffer bb) {
+            ByteBuffer dup = bb.duplicate();
+            byte[] copy = new byte[dup.remaining()];
+            dup.get(copy);
+            return (V) ByteBuffer.wrap(copy).order(bb.order());
+        }
+        return value;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <V> V defensiveReadCopy(V value) {
+        if (value instanceof byte[] arr) {
+            return (V) arr.clone();
+        }
+        if (value instanceof ByteBuffer bb) {
+            return (V) bb.duplicate().asReadOnlyBuffer().order(bb.order());
+        }
+        return value;
     }
 
     private ValkeyRdmaConnection openTrackingConnection() {
@@ -394,7 +471,7 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
             if (cached != null) {
                 if (!cached.isExpired(System.nanoTime())) {
                     hits.increment();
-                    return cached.value();
+                    return onReadCopy.apply(cached.value());
                 }
                 // Perform both removals inside orderLock so a concurrent reload cannot lose its order node.
                 synchronized (orderLock) {
@@ -412,9 +489,10 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
 
         V loaded = loader.apply(key);
         if (!eligible || (loaded == null && !config.cacheNulls())) {
-            return loaded;
+            return loaded == null ? null : onReadCopy.apply(loaded);
         }
 
+        V stored = onStoreCopy.apply(loaded);
         boolean hasExp = ttlNanos > 0L;
         long expiresAt = hasExp ? (System.nanoTime() + ttlNanos) : 0L;
         flushLock.readLock().lock();
@@ -428,14 +506,14 @@ public final class ZettuceClientCache<K, V> implements AutoCloseable {
                             evictIfNeededLocked();
                             insertionOrder.add(wireKey);
                         }
-                        entries.put(wireKey, new CacheEntry<>(loaded, hasExp, expiresAt));
+                        entries.put(wireKey, new CacheEntry<>(stored, hasExp, expiresAt));
                     }
                 }
             }
         } finally {
             flushLock.readLock().unlock();
         }
-        return loaded;
+        return onReadCopy.apply(stored);
     }
 
     private void evictIfNeededLocked() {

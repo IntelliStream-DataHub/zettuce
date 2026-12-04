@@ -381,6 +381,11 @@ public final class ValkeyRdmaPool implements AutoCloseable {
                 timeoutsTotal.get());
     }
 
+    /** Create a non-owning typed view over this pool using {@code codec}. */
+    public <K, V> ZettuceTypedPool<K, V> withCodec(ZettuceCodec<K, V> codec) {
+        return new ZettuceTypedPool<>(this, codec, false);
+    }
+
     @Override
     public void close() {
         ExecutorService exec;

@@ -391,6 +391,11 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         return port;
     }
 
+    /** Wrap this connection in a strongly-typed {@link ZettuceTypedConnection} using {@code codec}. */
+    public <K, V> ZettuceTypedConnection<K, V> withCodec(ZettuceCodec<K, V> codec) {
+        return new ZettuceTypedConnection<>(this, codec);
+    }
+
     public boolean isAutoReconnect() {
         return autoReconnect;
     }
@@ -1200,25 +1205,408 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
 
     public Double zscore(String key, String member) {
         Object res = execute("ZSCORE", key, member);
-        if (res == null) {
-            return null;
+        return res == null ? null : parseDoubleVal(res);
+    }
+
+    @SuppressWarnings("unchecked")
+    public List<String> zrange(String key, long start, long stop) {
+        return (List<String>) execute("ZRANGE", key, Long.toString(start), Long.toString(stop));
+    }
+
+    public long zrem(String key, String... members) {
+        String[] args = new String[members.length + 2];
+        args[0] = "ZREM";
+        args[1] = key;
+        System.arraycopy(members, 0, args, 2, members.length);
+        return ((Number) execute(args)).longValue();
+    }
+
+    /*
+     * ===================================================================== Extended Keys, Strings, Hashes & Scans
+     * =====================================================================
+     */
+
+    public String getDel(String key) {
+        return (String) execute("GETDEL", key);
+    }
+
+    public String getEx(String key, long seconds) {
+        Preconditions.isTrue(seconds > 0L, "seconds must be > 0");
+        return (String) execute("GETEX", key, "EX", Long.toString(seconds));
+    }
+
+    public String getExPx(String key, long millis) {
+        Preconditions.isTrue(millis > 0L, "millis must be > 0");
+        return (String) execute("GETEX", key, "PX", Long.toString(millis));
+    }
+
+    public String getExPersist(String key) {
+        return (String) execute("GETEX", key, "PERSIST");
+    }
+
+    public String setGet(String key, String value) {
+        return (String) execute("SET", key, value, "GET");
+    }
+
+    public boolean copy(String source, String destination, boolean replace) {
+        Object res = replace ? execute("COPY", source, destination, "REPLACE") : execute("COPY", source, destination);
+        return ((Number) res).longValue() == 1L;
+    }
+
+    public long unlink(String... keys) {
+        Preconditions.notEmpty(keys, "keys must not be empty");
+        String[] args = new String[keys.length + 1];
+        args[0] = "UNLINK";
+        System.arraycopy(keys, 0, args, 1, keys.length);
+        return ((Number) execute(args)).longValue();
+    }
+
+    public boolean persist(String key) {
+        return ((Number) execute("PERSIST", key)).longValue() == 1L;
+    }
+
+    public boolean pexpire(String key, long millis) {
+        return ((Number) execute("PEXPIRE", key, Long.toString(millis))).longValue() == 1L;
+    }
+
+    public long pttl(String key) {
+        return ((Number) execute("PTTL", key)).longValue();
+    }
+
+    public record HScanResult(String cursor, Map<String, String> entries) {
+    }
+
+    public record ZScanEntry(String member, double score) {
+    }
+
+    public record ZScanResult(String cursor, List<ZScanEntry> entries) {
+    }
+
+    @SuppressWarnings("unchecked")
+    public HScanResult hscan(String key, String cursor, String pattern, int count) {
+        List<String> args = new ArrayList<>(7);
+        args.add("HSCAN");
+        args.add(key);
+        args.add(cursor);
+        if (pattern != null && !pattern.isEmpty()) {
+            args.add("MATCH");
+            args.add(pattern);
         }
-        if (res instanceof Number n) {
+        if (count > 0) {
+            args.add("COUNT");
+            args.add(Integer.toString(count));
+        }
+        List<Object> raw = (List<Object>) execute(args.toArray(String[]::new));
+        String nextCursor = raw.get(0).toString();
+        List<Object> flat = (List<Object>) raw.get(1);
+        Map<String, String> map = new LinkedHashMap<>(flat.size() / 2);
+        for (int i = 0; i + 1 < flat.size(); i += 2) {
+            map.put(String.valueOf(flat.get(i)), flat.get(i + 1) == null ? null : String.valueOf(flat.get(i + 1)));
+        }
+        return new HScanResult(nextCursor, map);
+    }
+
+    @SuppressWarnings("unchecked")
+    public ScanResult sscan(String key, String cursor, String pattern, int count) {
+        List<String> args = new ArrayList<>(7);
+        args.add("SSCAN");
+        args.add(key);
+        args.add(cursor);
+        if (pattern != null && !pattern.isEmpty()) {
+            args.add("MATCH");
+            args.add(pattern);
+        }
+        if (count > 0) {
+            args.add("COUNT");
+            args.add(Integer.toString(count));
+        }
+        List<Object> raw = (List<Object>) execute(args.toArray(String[]::new));
+        return new ScanResult(raw.get(0).toString(), (List<String>) raw.get(1));
+    }
+
+    @SuppressWarnings("unchecked")
+    public ZScanResult zscan(String key, String cursor, String pattern, int count) {
+        List<String> args = new ArrayList<>(7);
+        args.add("ZSCAN");
+        args.add(key);
+        args.add(cursor);
+        if (pattern != null && !pattern.isEmpty()) {
+            args.add("MATCH");
+            args.add(pattern);
+        }
+        if (count > 0) {
+            args.add("COUNT");
+            args.add(Integer.toString(count));
+        }
+        List<Object> raw = (List<Object>) execute(args.toArray(String[]::new));
+        String nextCursor = raw.get(0).toString();
+        List<Object> flat = (List<Object>) raw.get(1);
+        List<ZScanEntry> entries = new ArrayList<>(flat.size() / 2);
+        for (int i = 0; i + 1 < flat.size(); i += 2) {
+            entries.add(new ZScanEntry(String.valueOf(flat.get(i)), parseDoubleVal(flat.get(i + 1))));
+        }
+        return new ZScanResult(nextCursor, entries);
+    }
+
+    @SuppressWarnings("unchecked")
+    public List<Long> hexpire(String key, long seconds, String... fields) {
+        Preconditions.notEmpty(fields, "fields must not be empty");
+        String[] args = new String[5 + fields.length];
+        args[0] = "HEXPIRE";
+        args[1] = key;
+        args[2] = Long.toString(seconds);
+        args[3] = "FIELDS";
+        args[4] = Integer.toString(fields.length);
+        System.arraycopy(fields, 0, args, 5, fields.length);
+        List<Object> raw = (List<Object>) execute(args);
+        List<Long> out = new ArrayList<>(raw.size());
+        for (Object o : raw) {
+            out.add(((Number) o).longValue());
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    public List<Long> httl(String key, String... fields) {
+        Preconditions.notEmpty(fields, "fields must not be empty");
+        String[] args = new String[4 + fields.length];
+        args[0] = "HTTL";
+        args[1] = key;
+        args[2] = "FIELDS";
+        args[3] = Integer.toString(fields.length);
+        System.arraycopy(fields, 0, args, 4, fields.length);
+        List<Object> raw = (List<Object>) execute(args);
+        List<Long> out = new ArrayList<>(raw.size());
+        for (Object o : raw) {
+            out.add(((Number) o).longValue());
+        }
+        return out;
+    }
+
+    static double parseDoubleVal(Object v) {
+        if (v instanceof Number n) {
             return n.doubleValue();
         }
-        String s = res.toString();
+        String s = v instanceof byte[] b ? new String(b, StandardCharsets.US_ASCII) : String.valueOf(v);
         if ("inf".equalsIgnoreCase(s) || "+inf".equalsIgnoreCase(s)) {
             return Double.POSITIVE_INFINITY;
         }
         if ("-inf".equalsIgnoreCase(s)) {
             return Double.NEGATIVE_INFINITY;
         }
+        if ("nan".equalsIgnoreCase(s)) {
+            return Double.NaN;
+        }
         return Double.parseDouble(s);
     }
 
+    /*
+     * ===================================================================== Geo, HyperLogLog & Bitmaps
+     * =====================================================================
+     */
+
+    public record GeoPoint(double longitude, double latitude) {
+    }
+
+    public enum GeoUnit {
+        M("m"), KM("km"), MI("mi"), FT("ft");
+
+        private final String wire;
+
+        GeoUnit(String wire) {
+            this.wire = wire;
+        }
+
+        public String wireName() {
+            return wire;
+        }
+    }
+
+    public long geoadd(String key, double longitude, double latitude, String member) {
+        return ((Number) execute("GEOADD", key, Double.toString(longitude), Double.toString(latitude), member)).longValue();
+    }
+
     @SuppressWarnings("unchecked")
-    public List<String> zrange(String key, long start, long stop) {
-        return (List<String>) execute("ZRANGE", key, Long.toString(start), Long.toString(stop));
+    public List<GeoPoint> geopos(String key, String... members) {
+        Preconditions.notEmpty(members, "members must not be empty");
+        String[] args = new String[2 + members.length];
+        args[0] = "GEOPOS";
+        args[1] = key;
+        System.arraycopy(members, 0, args, 2, members.length);
+        List<Object> raw = (List<Object>) execute(args);
+        List<GeoPoint> out = new ArrayList<>(raw.size());
+        for (Object elem : raw) {
+            if (elem instanceof List<?> coords && coords.size() >= 2 && coords.get(0) != null && coords.get(1) != null) {
+                out.add(new GeoPoint(parseDoubleVal(coords.get(0)), parseDoubleVal(coords.get(1))));
+            } else {
+                out.add(null);
+            }
+        }
+        return out;
+    }
+
+    public Double geodist(String key, String member1, String member2, GeoUnit unit) {
+        Preconditions.notNull(unit, "unit must not be null");
+        Object res = execute("GEODIST", key, member1, member2, unit.wireName());
+        return res == null ? null : parseDoubleVal(res);
+    }
+
+    @SuppressWarnings("unchecked")
+    public List<String> geosearch(String key, double longitude, double latitude, double radius, GeoUnit unit) {
+        Preconditions.notNull(unit, "unit must not be null");
+        return (List<String>) execute("GEOSEARCH", key, "FROMLONLAT", Double.toString(longitude),
+                Double.toString(latitude), "BYRADIUS", Double.toString(radius), unit.wireName());
+    }
+
+    public boolean pfadd(String key, String... elements) {
+        String[] args = new String[2 + elements.length];
+        args[0] = "PFADD";
+        args[1] = key;
+        System.arraycopy(elements, 0, args, 2, elements.length);
+        return ((Number) execute(args)).longValue() == 1L;
+    }
+
+    public long pfcount(String... keys) {
+        Preconditions.notEmpty(keys, "keys must not be empty");
+        String[] args = new String[1 + keys.length];
+        args[0] = "PFCOUNT";
+        System.arraycopy(keys, 0, args, 1, keys.length);
+        return ((Number) execute(args)).longValue();
+    }
+
+    public String pfmerge(String destKey, String... sourceKeys) {
+        String[] args = new String[2 + sourceKeys.length];
+        args[0] = "PFMERGE";
+        args[1] = destKey;
+        System.arraycopy(sourceKeys, 0, args, 2, sourceKeys.length);
+        return (String) execute(args);
+    }
+
+    public boolean setbit(String key, long offset, boolean value) {
+        Preconditions.isTrue(offset >= 0L, "offset must be >= 0");
+        return ((Number) execute("SETBIT", key, Long.toString(offset), value ? "1" : "0")).longValue() == 1L;
+    }
+
+    public boolean getbit(String key, long offset) {
+        Preconditions.isTrue(offset >= 0L, "offset must be >= 0");
+        return ((Number) execute("GETBIT", key, Long.toString(offset))).longValue() == 1L;
+    }
+
+    public long bitcount(String key) {
+        return ((Number) execute("BITCOUNT", key)).longValue();
+    }
+
+    public long bitcount(String key, long start, long end) {
+        return ((Number) execute("BITCOUNT", key, Long.toString(start), Long.toString(end))).longValue();
+    }
+
+    public long bitop(String operation, String destKey, String... srcKeys) {
+        Preconditions.notEmpty(srcKeys, "srcKeys must not be empty");
+        String[] args = new String[3 + srcKeys.length];
+        args[0] = "BITOP";
+        args[1] = operation;
+        args[2] = destKey;
+        System.arraycopy(srcKeys, 0, args, 3, srcKeys.length);
+        return ((Number) execute(args)).longValue();
+    }
+
+    public long bitpos(String key, boolean bit) {
+        return ((Number) execute("BITPOS", key, bit ? "1" : "0")).longValue();
+    }
+
+    /*
+     * ===================================================================== Streams Consumer Groups, Functions & ACL
+     * =====================================================================
+     */
+
+    public String xgroupCreate(String key, String group, String startId, boolean mkstream) {
+        if (mkstream) {
+            return (String) execute("XGROUP", "CREATE", key, group, startId, "MKSTREAM");
+        }
+        return (String) execute("XGROUP", "CREATE", key, group, startId);
+    }
+
+    public Object xreadgroup(String group, String consumer, String key, String id, int count) {
+        if (count > 0) {
+            return execute("XREADGROUP", "GROUP", group, consumer, "COUNT", Integer.toString(count), "STREAMS", key, id);
+        }
+        return execute("XREADGROUP", "GROUP", group, consumer, "STREAMS", key, id);
+    }
+
+    public long xack(String key, String group, String... ids) {
+        Preconditions.notEmpty(ids, "ids must not be empty");
+        String[] args = new String[3 + ids.length];
+        args[0] = "XACK";
+        args[1] = key;
+        args[2] = group;
+        System.arraycopy(ids, 0, args, 3, ids.length);
+        return ((Number) execute(args)).longValue();
+    }
+
+    public Object xpending(String key, String group) {
+        return execute("XPENDING", key, group);
+    }
+
+    public Object xautoclaim(String key, String group, String consumer, long minIdleTimeMs, String startId, int count) {
+        if (count > 0) {
+            return execute("XAUTOCLAIM", key, group, consumer, Long.toString(minIdleTimeMs), startId, "COUNT",
+                    Integer.toString(count));
+        }
+        return execute("XAUTOCLAIM", key, group, consumer, Long.toString(minIdleTimeMs), startId);
+    }
+
+    public String scriptLoad(String script) {
+        return (String) execute("SCRIPT", "LOAD", script);
+    }
+
+    public String functionLoad(String code, boolean replace) {
+        return replace ? (String) execute("FUNCTION", "LOAD", "REPLACE", code) : (String) execute("FUNCTION", "LOAD", code);
+    }
+
+    public String functionDelete(String libraryName) {
+        return (String) execute("FUNCTION", "DELETE", libraryName);
+    }
+
+    public Object functionList() {
+        return execute("FUNCTION", "LIST");
+    }
+
+    public Object fcall(String function, List<String> keys, List<String> fnArgs) {
+        return execFuncCall("FCALL", function, keys, fnArgs);
+    }
+
+    public Object fcallRo(String function, List<String> keys, List<String> fnArgs) {
+        return execFuncCall("FCALL_RO", function, keys, fnArgs);
+    }
+
+    private Object execFuncCall(String cmd, String function, List<String> keys, List<String> fnArgs) {
+        int nKeys = keys == null ? 0 : keys.size();
+        int nArgs = fnArgs == null ? 0 : fnArgs.size();
+        String[] args = new String[3 + nKeys + nArgs];
+        args[0] = cmd;
+        args[1] = function;
+        args[2] = Integer.toString(nKeys);
+        int idx = 3;
+        if (keys != null) {
+            for (String k : keys) {
+                args[idx++] = k;
+            }
+        }
+        if (fnArgs != null) {
+            for (String a : fnArgs) {
+                args[idx++] = a;
+            }
+        }
+        return execute(args);
+    }
+
+    public String aclWhoami() {
+        return (String) execute("ACL", "WHOAMI");
+    }
+
+    @SuppressWarnings("unchecked")
+    public List<String> aclList() {
+        return (List<String>) execute("ACL", "LIST");
     }
 
     /*

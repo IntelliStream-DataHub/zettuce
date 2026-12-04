@@ -55,6 +55,7 @@ public class ZettuceAccuracyTests {
         testPhase2ReadFromAndLiveSentinelFailover();
         testPhase3ClusterScaling();
         testPhase4ObservabilityAndClientCache();
+        testPhase5CommandsAndCodecs();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -2622,6 +2623,301 @@ public class ZettuceAccuracyTests {
             stopServer(srv);
         }
         System.out.println("  [PASS] testPhase4ObservabilityAndClientCache (LatencyHistogram, CommandListener, RESP3 ZettuceClientCache + disconnect-flush)");
+    }
+
+    private static void testPhase5CommandsAndCodecs() throws Exception {
+        int[] portBox = new int[1];
+        Process srv = startFakeRespServer(portBox);
+        int port = portBox[0];
+        String prevFallback = System.getProperty("zettuce.force.java.fallback");
+        boolean[] modes = RdmaNative.isNativeAvailable() ? new boolean[] { false, true } : new boolean[] { true };
+        try {
+            for (boolean forceJava : modes) {
+                if (forceJava) {
+                    System.setProperty("zettuce.force.java.fallback", "true");
+                } else {
+                    System.clearProperty("zettuce.force.java.fallback");
+                }
+                String tag = forceJava ? "java-fallback" : "native-c";
+                RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .ioTimeout(Duration.ofSeconds(3))
+                        .build();
+
+                try (ValkeyRdmaConnection c = ValkeyRdmaClient.create("127.0.0.1", port, opts).connect()) {
+                    c.execute("FLUSHDB");
+
+                    // 1. Extended Strings & Keys
+                    check("[" + tag + "] setGet on missing returns null", c.setGet("p5:sg", "v1") == null);
+                    check("[" + tag + "] setGet returns previous v1", "v1".equals(c.setGet("p5:sg", "v2")));
+                    check("[" + tag + "] getEx sets EX", "v2".equals(c.getEx("p5:sg", 30L)));
+                    check("[" + tag + "] pttl > 0", c.pttl("p5:sg") > 0L);
+                    check("[" + tag + "] getExPersist clears TTL", "v2".equals(c.getExPersist("p5:sg")));
+                    check("[" + tag + "] pttl == -1 after persist", c.pttl("p5:sg") == -1L);
+                    check("[" + tag + "] pexpire sets ms TTL", c.pexpire("p5:sg", 20_000L));
+                    check("[" + tag + "] persist clears TTL", c.persist("p5:sg"));
+                    check("[" + tag + "] copy creates dst", c.copy("p5:sg", "p5:sg_copy", false));
+                    check("[" + tag + "] copy without replace fails on existing", !c.copy("p5:sg", "p5:sg_copy", false));
+                    check("[" + tag + "] copy with replace succeeds", c.copy("p5:sg", "p5:sg_copy", true));
+                    check("[" + tag + "] getDel returns & deletes", "v2".equals(c.getDel("p5:sg")));
+                    check("[" + tag + "] getDel deleted key", c.get("p5:sg") == null);
+                    check("[" + tag + "] unlink removes copy", c.unlink("p5:sg_copy") == 1L);
+
+                    // 2. Hashes, Scans & Hash Field Expiry
+                    c.hset("p5:h", "f1", "a");
+                    c.hset("p5:h", "f2", "b");
+                    ValkeyRdmaConnection.HScanResult hsr = c.hscan("p5:h", "0", "f*", 10);
+                    check("[" + tag + "] hscan cursor 0 & 2 fields", "0".equals(hsr.cursor()) && hsr.entries().size() == 2);
+                    check("[" + tag + "] hexpire returns [1, -2]",
+                            List.of(1L, -2L).equals(c.hexpire("p5:h", 60L, "f1", "missing")));
+                    List<Long> httls = c.httl("p5:h", "f1", "f2", "missing");
+                    check("[" + tag + "] httl values", httls.get(0) > 0L && httls.get(1) == -1L && httls.get(2) == -2L);
+
+                    c.sadd("p5:s", "alpha", "apricot", "banana");
+                    ValkeyRdmaConnection.ScanResult ssr = c.sscan("p5:s", "0", "a*", 10);
+                    check("[" + tag + "] sscan matches 2", ssr.keys().size() == 2);
+
+                    c.zadd("p5:z", 1.5, "m1");
+                    c.zadd("p5:z", 2.5, "m2");
+                    c.zadd("p5:z", Double.POSITIVE_INFINITY, "minf");
+                    c.zadd("p5:z", Double.NEGATIVE_INFINITY, "mninf");
+                    check("[" + tag + "] zscore finite", Double.valueOf(1.5).equals(c.zscore("p5:z", "m1")));
+                    check("[" + tag + "] zscore +inf", Double.valueOf(Double.POSITIVE_INFINITY).equals(c.zscore("p5:z", "minf")));
+                    check("[" + tag + "] zscore -inf", Double.valueOf(Double.NEGATIVE_INFINITY).equals(c.zscore("p5:z", "mninf")));
+                    check("[" + tag + "] zscore missing member returns null", c.zscore("p5:z", "missing") == null);
+                    check("[" + tag + "] zscore missing key returns null", c.zscore("p5:missing", "m1") == null);
+                    c.zrem("p5:z", "minf", "mninf");
+                    ValkeyRdmaConnection.ZScanResult zsr = c.zscan("p5:z", "0", "m*", 10);
+                    check("[" + tag + "] zscan 2 entries", zsr.entries().size() == 2 && zsr.entries().get(0).score() == 1.5);
+                    check("[" + tag + "] zrem == 1", c.zrem("p5:z", "m1") == 1L);
+
+                    // 3. Geo
+                    check("[" + tag + "] geoadd oslo", c.geoadd("p5:geo", 10.7522, 59.9139, "oslo") == 1L);
+                    check("[" + tag + "] geoadd bergen", c.geoadd("p5:geo", 5.3221, 60.3913, "bergen") == 1L);
+                    List<ValkeyRdmaConnection.GeoPoint> pos = c.geopos("p5:geo", "oslo", "missing");
+                    check("[" + tag + "] geopos oslo + null", pos.size() == 2 && pos.get(0) != null
+                            && Math.abs(pos.get(0).latitude() - 59.9139) < 0.01 && pos.get(1) == null);
+                    Double distKm = c.geodist("p5:geo", "oslo", "bergen", ValkeyRdmaConnection.GeoUnit.KM);
+                    check("[" + tag + "] geodist ~305km", distKm != null && distKm > 280.0 && distKm < 330.0);
+                    List<String> near = c.geosearch("p5:geo", 10.75, 59.91, 50.0, ValkeyRdmaConnection.GeoUnit.KM);
+                    check("[" + tag + "] geosearch finds oslo only", List.of("oslo").equals(near));
+
+                    // 4. HyperLogLog
+                    check("[" + tag + "] pfadd", c.pfadd("p5:hll1", "a", "b", "c"));
+                    check("[" + tag + "] pfadd2", c.pfadd("p5:hll2", "c", "d"));
+                    check("[" + tag + "] pfcount == 4", c.pfcount("p5:hll1", "p5:hll2") == 4L);
+                    check("[" + tag + "] pfmerge OK", "OK".equals(c.pfmerge("p5:hll3", "p5:hll1", "p5:hll2")));
+                    check("[" + tag + "] pfcount merged == 4", c.pfcount("p5:hll3") == 4L);
+
+                    // 5. Bitmaps
+                    check("[" + tag + "] setbit 7 returns false", !c.setbit("p5:b1", 7L, true));
+                    check("[" + tag + "] getbit 7 is true", c.getbit("p5:b1", 7L));
+                    check("[" + tag + "] bitcount == 1", c.bitcount("p5:b1") == 1L);
+                    check("[" + tag + "] bitpos true == 7", c.bitpos("p5:b1", true) == 7L);
+                    c.setbit("p5:b2", 6L, true);
+                    check("[" + tag + "] bitop OR == 1 byte", c.bitop("OR", "p5:bor", "p5:b1", "p5:b2") == 1L);
+                    check("[" + tag + "] bitcount OR == 2", c.bitcount("p5:bor") == 2L);
+
+                    // 6. Functions & Scripting
+                    String sha = c.scriptLoad("return KEYS[1]");
+                    check("[" + tag + "] scriptLoad returns 40-char SHA1", sha != null && sha.length() == 40);
+                    check("[" + tag + "] evalsha returns key", "k1".equals(c.evalsha(sha, List.of("k1"), List.of())));
+                    String lib = c.functionLoad("#!lua name=mylib\nredis.register_function('echo', function(k,a) return a[1] end)", true);
+                    check("[" + tag + "] functionLoad returns mylib", "mylib".equals(lib));
+                    check("[" + tag + "] functionList non-empty", c.functionList() instanceof List<?> fl && !fl.isEmpty());
+                    check("[" + tag + "] fcall returns arg", "hi".equals(c.fcall("echo", List.of(), List.of("hi"))));
+                    check("[" + tag + "] fcallRo returns arg", "ro".equals(c.fcallRo("echo", List.of(), List.of("ro"))));
+                    check("[" + tag + "] functionDelete OK", "OK".equals(c.functionDelete("mylib")));
+
+                    // 7. Streams Consumer Groups
+                    String sid = c.xadd("p5:stream", "*", Map.of("evt", "signup"));
+                    check("[" + tag + "] xgroupCreate OK", "OK".equals(c.xgroupCreate("p5:stream", "grp1", "0", true)));
+                    List<?> xrg = (List<?>) c.xreadgroup("grp1", "c1", "p5:stream", ">", 10);
+                    check("[" + tag + "] xreadgroup returns stream entry with ID & fields",
+                            xrg.size() == 1
+                                    && xrg.get(0) instanceof List<?> s0 && "p5:stream".equals(s0.get(0))
+                                    && s0.get(1) instanceof List<?> entries && entries.size() == 1
+                                    && entries.get(0) instanceof List<?> e0 && sid.equals(e0.get(0))
+                                    && List.of("evt", "signup").equals(e0.get(1)));
+                    List<?> xpend = (List<?>) c.xpending("p5:stream", "grp1");
+                    check("[" + tag + "] xpending count == 1 and min/max == sid",
+                            xpend.size() >= 3 && ((Number) xpend.get(0)).longValue() == 1L
+                                    && sid.equals(xpend.get(1)) && sid.equals(xpend.get(2)));
+                    List<?> xclaim = (List<?>) c.xautoclaim("p5:stream", "grp1", "c2", 0L, "0-0", 10);
+                    check("[" + tag + "] xautoclaim claims sid",
+                            xclaim.size() >= 2 && xclaim.get(1) instanceof List<?> claimed && claimed.size() == 1
+                                    && claimed.get(0) instanceof List<?> c0 && sid.equals(c0.get(0)));
+                    check("[" + tag + "] xack == 1", c.xack("p5:stream", "grp1", sid) == 1L);
+
+                    // 8. ACL
+                    check("[" + tag + "] aclWhoami default", "default".equals(c.aclWhoami()));
+                    check("[" + tag + "] aclList non-empty", !c.aclList().isEmpty());
+
+                    // 9. CODEC-1: StringCodec, ByteArrayCodec, Utf8ByteBufferCodec, custom binary Integer codec
+                    ZettuceTypedConnection<byte[], byte[]> binConn = c.withCodec(ZettuceCodec.byteArray());
+                    byte[] bk = new byte[] { 'b', 0, '\r', '\n', 'k' };
+                    byte[] bv = new byte[] { 0, 1, 2, (byte) 0xFF, '\r', '\n', 42 };
+                    binConn.set(bk, bv);
+                    check("[" + tag + "] ByteArrayCodec roundtrip", java.util.Arrays.equals(bv, binConn.get(bk)));
+
+                    ZettuceTypedConnection<String, java.nio.ByteBuffer> bbConn = c.withCodec(ZettuceCodec.utf8ByteBuffer());
+                    bbConn.set("p5:bb", java.nio.ByteBuffer.wrap(bv));
+                    java.nio.ByteBuffer gotBb = bbConn.get("p5:bb");
+                    byte[] gotArr = new byte[gotBb.remaining()];
+                    gotBb.get(gotArr);
+                    check("[" + tag + "] Utf8ByteBufferCodec roundtrip", java.util.Arrays.equals(bv, gotArr));
+                }
+
+                // Custom binary ZettuceCodec<String, Integer> with ZettuceTypedPool + ZettuceClientCache.forTyped()
+                ZettuceCodec<String, Integer> intCodec = new ZettuceCodec<>() {
+                    @Override
+                    public byte[] encodeKey(String key) {
+                        return key.getBytes(StandardCharsets.UTF_8);
+                    }
+
+                    @Override
+                    public String decodeKey(byte[] bytes) {
+                        return new String(bytes, StandardCharsets.UTF_8);
+                    }
+
+                    @Override
+                    public byte[] encodeValue(Integer v) {
+                        return java.nio.ByteBuffer.allocate(4).putInt(v).array();
+                    }
+
+                    @Override
+                    public Integer decodeValue(byte[] bytes) {
+                        return java.nio.ByteBuffer.wrap(bytes).getInt();
+                    }
+                };
+                try (ValkeyRdmaPool rawPool = ValkeyRdmaClient.create("127.0.0.1", port, opts).createPool(4)) {
+                    ZettuceTypedPool<String, Integer> intPool = rawPool.withCodec(intCodec);
+                    intPool.set("typed:n1", 123456);
+                    check("[" + tag + "] typed pool get == 123456", Integer.valueOf(123456).equals(intPool.get("typed:n1")));
+                    intPool.mset(Map.of("typed:n2", 222, "typed:n3", 333));
+                    check("[" + tag + "] typed pool mget", List.of(222, 333).equals(intPool.mget(List.of("typed:n2", "typed:n3"))));
+                    intPool.hset("typed:h", "score", 999);
+                    check("[" + tag + "] typed pool hget == 999", Integer.valueOf(999).equals(intPool.hget("typed:h", "score")));
+                    check("[" + tag + "] typed pool hgetAll", Map.of("score", 999).equals(intPool.hgetAll("typed:h")));
+                    intPool.execute(tc -> {
+                        tc.lpush("typed:l", 10, 20);
+                        tc.sadd("typed:s", 7, 8);
+                        tc.zadd("typed:z", 1.5, 42);
+                        tc.zadd("typed:z", Double.POSITIVE_INFINITY, 43);
+                        tc.zadd("typed:z", Double.NEGATIVE_INFINITY, 41);
+                        check("[" + tag + "] typed lrange", List.of(20, 10).equals(tc.lrange("typed:l", 0, -1)));
+                        check("[" + tag + "] typed sismember", tc.sismember("typed:s", 7));
+                        check("[" + tag + "] typed zrange", List.of(41, 42, 43).equals(tc.zrange("typed:z", 0, -1)));
+                        check("[" + tag + "] typed zscore finite", Double.valueOf(1.5).equals(tc.zscore("typed:z", 42)));
+                        check("[" + tag + "] typed zscore +inf", Double.valueOf(Double.POSITIVE_INFINITY).equals(tc.zscore("typed:z", 43)));
+                        check("[" + tag + "] typed zscore -inf", Double.valueOf(Double.NEGATIVE_INFINITY).equals(tc.zscore("typed:z", 41)));
+                        check("[" + tag + "] typed zscore missing returns null", tc.zscore("typed:z", 9999) == null);
+                        boolean overflowRejected = false;
+                        try {
+                            tc.setEx("typed:ovf", Long.MAX_VALUE, 1);
+                        } catch (IllegalArgumentException expected) {
+                            overflowRejected = true;
+                        }
+                        check("[" + tag + "] typed setEx rejects overflow with IllegalArgumentException", overflowRejected);
+                        return null;
+                    });
+                    try (ZettuceClientCache<String, Integer> typedCache = ZettuceClientCache.forTyped(
+                            intPool, "127.0.0.1", port, opts,
+                            ZettuceClientCache.Config.builder().prefixes("typed:").build())) {
+                        check("[" + tag + "] typed cache miss loads 123456", Integer.valueOf(123456).equals(typedCache.get("typed:n1")));
+                        check("[" + tag + "] typed cache hit returns 123456",
+                                Integer.valueOf(123456).equals(typedCache.get("typed:n1")) && typedCache.stats().hits() == 1L);
+                        // Verify server-side RESP3 invalidation reloads updated typed value
+                        intPool.set("typed:n1", 654321);
+                        long invDeadline = System.currentTimeMillis() + 2000;
+                        while (System.currentTimeMillis() < invDeadline && typedCache.stats().invalidations() == 0L) {
+                            Thread.sleep(10);
+                        }
+                        check("[" + tag + "] typed cache invalidated on server update",
+                                typedCache.stats().invalidations() >= 1L
+                                        && Integer.valueOf(654321).equals(typedCache.get("typed:n1")));
+                    }
+
+                    // MUST-FIX #1 regression: ByteBuffer cached values return independent read-only duplicates
+                    ZettuceTypedPool<String, java.nio.ByteBuffer> bbPool = rawPool.withCodec(ZettuceCodec.utf8ByteBuffer());
+                    byte[] bbPayload = new byte[] { 10, 20, 30, 40 };
+                    bbPool.set("bbcache:k", java.nio.ByteBuffer.wrap(bbPayload));
+                    try (ZettuceClientCache<String, java.nio.ByteBuffer> bbCache = ZettuceClientCache.forTyped(
+                            bbPool, "127.0.0.1", port, opts,
+                            ZettuceClientCache.Config.builder().prefixes("bbcache:").build())) {
+                        java.nio.ByteBuffer first = bbCache.get("bbcache:k");
+                        check("[" + tag + "] bbCache first read-only", first != null && first.isReadOnly());
+                        byte[] out1 = new byte[first.remaining()];
+                        first.get(out1);
+                        check("[" + tag + "] bbCache first bytes match", java.util.Arrays.equals(bbPayload, out1));
+                        check("[" + tag + "] bbCache first drained", first.remaining() == 0);
+                        // Second call is a cache hit and MUST still see all 4 bytes unread
+                        java.nio.ByteBuffer second = bbCache.get("bbcache:k");
+                        check("[" + tag + "] bbCache hit count == 1", bbCache.stats().hits() == 1L);
+                        check("[" + tag + "] bbCache second has full remaining", second != null && second.remaining() == bbPayload.length);
+                        byte[] out2 = new byte[second.remaining()];
+                        second.get(out2);
+                        check("[" + tag + "] bbCache second bytes match", java.util.Arrays.equals(bbPayload, out2));
+                    }
+
+                    // MUST-FIX #1 (Round 2) & SHOULD-FIX #1 regression: ByteBuffer byte order + read-only consistency
+                    // across miss, hit, and untracked-prefix bypass
+                    try (ZettuceClientCache<String, java.nio.ByteBuffer> leCache = ZettuceClientCache.create(
+                            "127.0.0.1", port, opts,
+                            java.util.function.Function.identity(),
+                            k -> java.nio.ByteBuffer.allocate(4)
+                                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                                    .putInt(0x11223344)
+                                    .flip(),
+                            ZettuceClientCache.Config.builder().prefixes("le:").build())) {
+                        java.nio.ByteBuffer missBuf = leCache.get("le:k1");
+                        check("[" + tag + "] leCache miss preserves LITTLE_ENDIAN & read-only",
+                                missBuf != null && missBuf.isReadOnly()
+                                        && missBuf.order() == java.nio.ByteOrder.LITTLE_ENDIAN
+                                        && missBuf.getInt() == 0x11223344);
+                        java.nio.ByteBuffer hitBuf = leCache.get("le:k1");
+                        check("[" + tag + "] leCache hit preserves LITTLE_ENDIAN & read-only",
+                                leCache.stats().hits() == 1L && hitBuf != null && hitBuf.isReadOnly()
+                                        && hitBuf.order() == java.nio.ByteOrder.LITTLE_ENDIAN
+                                        && hitBuf.getInt() == 0x11223344);
+                        java.nio.ByteBuffer bypassBuf = leCache.get("untracked:k1");
+                        check("[" + tag + "] leCache untracked bypass preserves LITTLE_ENDIAN & read-only",
+                                bypassBuf != null && bypassBuf.isReadOnly()
+                                        && bypassBuf.order() == java.nio.ByteOrder.LITTLE_ENDIAN
+                                        && bypassBuf.getInt() == 0x11223344);
+                    }
+
+                    // MUST-FIX #2 regression: non-UTF-8 keys rejected by forTyped instead of colliding on U+FFFD
+                    ZettuceTypedPool<byte[], byte[]> rawBinPool = rawPool.withCodec(ZettuceCodec.byteArray());
+                    try (ZettuceClientCache<byte[], byte[]> binCache = ZettuceClientCache.forTyped(
+                            rawBinPool, "127.0.0.1", port, opts,
+                            ZettuceClientCache.Config.builder().prefixes("bin:").build())) {
+                        boolean rejectedFe = false;
+                        try {
+                            binCache.get(new byte[] { (byte) 0xFE });
+                        } catch (IllegalArgumentException expected) {
+                            rejectedFe = true;
+                        }
+                        check("[" + tag + "] forTyped rejects non-UTF-8 key 0xFE", rejectedFe);
+                        boolean rejectedFf = false;
+                        try {
+                            binCache.get(new byte[] { (byte) 0xFF });
+                        } catch (IllegalArgumentException expected) {
+                            rejectedFf = true;
+                        }
+                        check("[" + tag + "] forTyped rejects non-UTF-8 key 0xFF", rejectedFf);
+                    }
+                }
+            }
+        } finally {
+            if (prevFallback == null) {
+                System.clearProperty("zettuce.force.java.fallback");
+            } else {
+                System.setProperty("zettuce.force.java.fallback", prevFallback);
+            }
+            stopServer(srv);
+        }
+        System.out.println("  [PASS] testPhase5CommandsAndCodecs (Geo, HLL, Bitmaps, Functions, Streams, ACL, ZettuceCodec + TypedPool + TypedCache)");
     }
 
     private static void check(String name, boolean cond) {

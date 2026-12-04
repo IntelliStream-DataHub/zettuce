@@ -58,6 +58,13 @@ def key_slot(key: BytesOrStr) -> int:
 _MAX_INT64 = (1 << 63) - 1
 
 
+def _to_str(val: Any) -> str:
+    """Decode bytes/bytearray replies cleanly as UTF-8 instead of Python's `b'...'` repr."""
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", errors="surrogateescape")
+    return str(val)
+
+
 def _resolve_expiry_px_ms(
     ex: Optional[Union[int, float]],
     px: Optional[Union[int, float]],
@@ -606,6 +613,260 @@ class ValkeyRdmaConnection:
     def eval(self, script: str, keys: Sequence[BytesOrStr] = (), args: Sequence[BytesOrStr] = ()) -> Any:
         return self.execute("EVAL", script, str(len(keys)), *keys, *args)
 
+    def evalsha(self, sha1: str, keys: Sequence[BytesOrStr] = (), args: Sequence[BytesOrStr] = ()) -> Any:
+        return self.execute("EVALSHA", sha1, str(len(keys)), *keys, *args)
+
+    def script_load(self, script: str) -> str:
+        return _to_str(self.execute("SCRIPT", "LOAD", script))
+
+    def function_load(self, code: str, *, replace: bool = False) -> str:
+        if replace:
+            return _to_str(self.execute("FUNCTION", "LOAD", "REPLACE", code))
+        return _to_str(self.execute("FUNCTION", "LOAD", code))
+
+    def function_delete(self, library_name: str) -> str:
+        return _to_str(self.execute("FUNCTION", "DELETE", library_name))
+
+    def function_list(self) -> Any:
+        return self.execute("FUNCTION", "LIST")
+
+    def fcall(self, function: str, keys: Sequence[BytesOrStr] = (), args: Sequence[BytesOrStr] = ()) -> Any:
+        return self.execute("FCALL", function, str(len(keys)), *keys, *args)
+
+    def fcall_ro(self, function: str, keys: Sequence[BytesOrStr] = (), args: Sequence[BytesOrStr] = ()) -> Any:
+        return self.execute("FCALL_RO", function, str(len(keys)), *keys, *args)
+
+    def getdel(self, key: BytesOrStr) -> Any:
+        return self.execute("GETDEL", key)
+
+    def getex(
+        self,
+        key: BytesOrStr,
+        *,
+        ex: Optional[Union[int, float]] = None,
+        px: Optional[Union[int, float]] = None,
+        persist: bool = False,
+    ) -> Any:
+        cmd: List[Any] = ["GETEX", key]
+        if persist:
+            if ex is not None or px is not None:
+                raise ValueError("Cannot combine persist=True with ex or px")
+            cmd.append("PERSIST")
+        elif ex is not None or px is not None:
+            px_ms = _resolve_expiry_px_ms(ex, px)
+            cmd.extend(["PX", str(px_ms)])
+        return self.execute(*cmd)
+
+    def setget(self, key: BytesOrStr, value: BytesOrStr) -> Any:
+        return self.execute("SET", key, value, "GET")
+
+    def copy(self, source: BytesOrStr, destination: BytesOrStr, *, replace: bool = False) -> bool:
+        if replace:
+            return int(self.execute("COPY", source, destination, "REPLACE")) == 1
+        return int(self.execute("COPY", source, destination)) == 1
+
+    def unlink(self, *keys: BytesOrStr) -> int:
+        if not keys:
+            return 0
+        return int(self.execute("UNLINK", *keys))
+
+    def persist(self, key: BytesOrStr) -> bool:
+        return int(self.execute("PERSIST", key)) == 1
+
+    def pexpire(self, key: BytesOrStr, millis: int) -> bool:
+        return int(self.execute("PEXPIRE", key, str(int(millis)))) == 1
+
+    def pttl(self, key: BytesOrStr) -> int:
+        return int(self.execute("PTTL", key))
+
+    def hscan(
+        self,
+        key: BytesOrStr,
+        cursor: Union[int, str] = "0",
+        match: Optional[str] = None,
+        count: Optional[int] = None,
+    ) -> Tuple[str, Dict[Any, Any]]:
+        cmd: List[Any] = ["HSCAN", key, str(cursor)]
+        if match is not None:
+            cmd.extend(["MATCH", match])
+        if count is not None:
+            cmd.extend(["COUNT", str(int(count))])
+        raw = self.execute(*cmd)
+        flat = list(raw[1])
+        out = {flat[i]: flat[i + 1] for i in range(0, len(flat) - 1, 2)}
+        return _to_str(raw[0]), out
+
+    def sscan(
+        self,
+        key: BytesOrStr,
+        cursor: Union[int, str] = "0",
+        match: Optional[str] = None,
+        count: Optional[int] = None,
+    ) -> ScanResult:
+        cmd: List[Any] = ["SSCAN", key, str(cursor)]
+        if match is not None:
+            cmd.extend(["MATCH", match])
+        if count is not None:
+            cmd.extend(["COUNT", str(int(count))])
+        raw = self.execute(*cmd)
+        return ScanResult(cursor=_to_str(raw[0]), keys=list(raw[1]))
+
+    def zscan(
+        self,
+        key: BytesOrStr,
+        cursor: Union[int, str] = "0",
+        match: Optional[str] = None,
+        count: Optional[int] = None,
+    ) -> Tuple[str, List[Tuple[Any, float]]]:
+        cmd: List[Any] = ["ZSCAN", key, str(cursor)]
+        if match is not None:
+            cmd.extend(["MATCH", match])
+        if count is not None:
+            cmd.extend(["COUNT", str(int(count))])
+        raw = self.execute(*cmd)
+        flat = list(raw[1])
+        entries = [(flat[i], float(flat[i + 1])) for i in range(0, len(flat) - 1, 2)]
+        return _to_str(raw[0]), entries
+
+    def hexpire(self, key: BytesOrStr, seconds: int, *fields: BytesOrStr) -> List[int]:
+        if not fields:
+            raise ValueError("fields must not be empty")
+        raw = self.execute("HEXPIRE", key, str(int(seconds)), "FIELDS", str(len(fields)), *fields)
+        return [int(x) for x in raw]
+
+    def httl(self, key: BytesOrStr, *fields: BytesOrStr) -> List[int]:
+        if not fields:
+            raise ValueError("fields must not be empty")
+        raw = self.execute("HTTL", key, "FIELDS", str(len(fields)), *fields)
+        return [int(x) for x in raw]
+
+    def zrem(self, key: BytesOrStr, *members: BytesOrStr) -> int:
+        if not members:
+            return 0
+        return int(self.execute("ZREM", key, *members))
+
+    def geoadd(self, key: BytesOrStr, longitude: float, latitude: float, member: BytesOrStr) -> int:
+        return int(self.execute("GEOADD", key, str(float(longitude)), str(float(latitude)), member))
+
+    def geopos(self, key: BytesOrStr, *members: BytesOrStr) -> List[Optional[Tuple[float, float]]]:
+        if not members:
+            return []
+        raw = self.execute("GEOPOS", key, *members)
+        out: List[Optional[Tuple[float, float]]] = []
+        for elem in raw:
+            if elem is None or len(elem) < 2:
+                out.append(None)
+            else:
+                out.append((float(elem[0]), float(elem[1])))
+        return out
+
+    def geodist(self, key: BytesOrStr, member1: BytesOrStr, member2: BytesOrStr, unit: str = "m") -> Optional[float]:
+        res = self.execute("GEODIST", key, member1, member2, unit)
+        return None if res is None else float(res)
+
+    def geosearch(
+        self,
+        key: BytesOrStr,
+        longitude: float,
+        latitude: float,
+        radius: float,
+        unit: str = "m",
+    ) -> List[Any]:
+        return list(
+            self.execute(
+                "GEOSEARCH",
+                key,
+                "FROMLONLAT",
+                str(float(longitude)),
+                str(float(latitude)),
+                "BYRADIUS",
+                str(float(radius)),
+                unit,
+            )
+        )
+
+    def pfadd(self, key: BytesOrStr, *elements: BytesOrStr) -> bool:
+        return int(self.execute("PFADD", key, *elements)) == 1
+
+    def pfcount(self, *keys: BytesOrStr) -> int:
+        if not keys:
+            return 0
+        return int(self.execute("PFCOUNT", *keys))
+
+    def pfmerge(self, dest_key: BytesOrStr, *source_keys: BytesOrStr) -> str:
+        return _to_str(self.execute("PFMERGE", dest_key, *source_keys))
+
+    def setbit(self, key: BytesOrStr, offset: int, value: int) -> int:
+        if offset < 0 or value not in (0, 1):
+            raise ValueError("offset must be >= 0 and value must be 0 or 1")
+        return int(self.execute("SETBIT", key, str(int(offset)), str(int(value))))
+
+    def getbit(self, key: BytesOrStr, offset: int) -> int:
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        return int(self.execute("GETBIT", key, str(int(offset))))
+
+    def bitcount(self, key: BytesOrStr, start: Optional[int] = None, end: Optional[int] = None) -> int:
+        if (start is None) != (end is None):
+            raise ValueError("bitcount requires both start and end when specifying a range")
+        if start is not None and end is not None:
+            return int(self.execute("BITCOUNT", key, str(int(start)), str(int(end))))
+        return int(self.execute("BITCOUNT", key))
+
+    def bitop(self, operation: str, dest_key: BytesOrStr, *src_keys: BytesOrStr) -> int:
+        if not src_keys:
+            raise ValueError("src_keys must not be empty")
+        return int(self.execute("BITOP", operation, dest_key, *src_keys))
+
+    def bitpos(self, key: BytesOrStr, bit: int) -> int:
+        if bit not in (0, 1):
+            raise ValueError("bit must be 0 or 1")
+        return int(self.execute("BITPOS", key, str(int(bit))))
+
+    def xgroup_create(self, key: BytesOrStr, group: BytesOrStr, start_id: BytesOrStr = "$", *, mkstream: bool = False) -> str:
+        if mkstream:
+            return _to_str(self.execute("XGROUP", "CREATE", key, group, start_id, "MKSTREAM"))
+        return _to_str(self.execute("XGROUP", "CREATE", key, group, start_id))
+
+    def xreadgroup(
+        self,
+        group: BytesOrStr,
+        consumer: BytesOrStr,
+        key: BytesOrStr,
+        entry_id: BytesOrStr = ">",
+        count: Optional[int] = None,
+    ) -> Any:
+        if count is not None:
+            return self.execute("XREADGROUP", "GROUP", group, consumer, "COUNT", str(int(count)), "STREAMS", key, entry_id)
+        return self.execute("XREADGROUP", "GROUP", group, consumer, "STREAMS", key, entry_id)
+
+    def xack(self, key: BytesOrStr, group: BytesOrStr, *ids: BytesOrStr) -> int:
+        if not ids:
+            return 0
+        return int(self.execute("XACK", key, group, *ids))
+
+    def xpending(self, key: BytesOrStr, group: BytesOrStr) -> Any:
+        return self.execute("XPENDING", key, group)
+
+    def xautoclaim(
+        self,
+        key: BytesOrStr,
+        group: BytesOrStr,
+        consumer: BytesOrStr,
+        min_idle_ms: int,
+        start_id: BytesOrStr = "0-0",
+        count: Optional[int] = None,
+    ) -> Any:
+        if count is not None:
+            return self.execute("XAUTOCLAIM", key, group, consumer, str(int(min_idle_ms)), start_id, "COUNT", str(int(count)))
+        return self.execute("XAUTOCLAIM", key, group, consumer, str(int(min_idle_ms)), start_id)
+
+    def acl_whoami(self) -> str:
+        return _to_str(self.execute("ACL", "WHOAMI"))
+
+    def acl_list(self) -> List[str]:
+        return [_to_str(x) for x in self.execute("ACL", "LIST")]
+
     def scan(self, cursor: Union[int, str] = "0", match: Optional[str] = None, count: Optional[int] = None) -> ScanResult:
         cmd: List[Any] = ["SCAN", str(cursor)]
         if match is not None:
@@ -613,7 +874,7 @@ class ValkeyRdmaConnection:
         if count is not None:
             cmd.extend(["COUNT", str(count)])
         raw = self.execute(*cmd)
-        return ScanResult(cursor=str(raw[0]), keys=list(raw[1]))
+        return ScanResult(cursor=_to_str(raw[0]), keys=list(raw[1]))
 
     def multi(self) -> str:
         return self.execute("MULTI")
