@@ -98,6 +98,14 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
         }
     }
 
+    private static RuntimeException pubsubFailure(MemorySegment eng, int rc, String op) {
+        String err = RdmaEngineNative.engineLastError(eng);
+        if (rc == RdmaNative.SERVER_ERR) {
+            return new ValkeyCommandException(err);
+        }
+        return new RdmaException(op + " failed: " + err);
+    }
+
     public void subscribe(String channel) {
         beginCall();
         try {
@@ -108,7 +116,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
                 if (bytes.length > 0) MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
                 int rc = RdmaEngineNative.pubsubSubscribe(eng, seg, bytes.length);
                 if (rc != RdmaNative.OK) {
-                    throw new RdmaException("SUBSCRIBE failed: " + RdmaEngineNative.engineLastError(eng));
+                    throw pubsubFailure(eng, rc, "SUBSCRIBE");
                 }
                 channels.add(channel);
             } finally {
@@ -129,7 +137,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
                 if (bytes.length > 0) MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
                 int rc = RdmaEngineNative.pubsubPsubscribe(eng, seg, bytes.length);
                 if (rc != RdmaNative.OK) {
-                    throw new RdmaException("PSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(eng));
+                    throw pubsubFailure(eng, rc, "PSUBSCRIBE");
                 }
                 patterns.add(pattern);
             } finally {
@@ -150,7 +158,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
                 if (bytes.length > 0) MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
                 int rc = RdmaEngineNative.pubsubUnsubscribe(eng, seg, bytes.length);
                 if (rc != RdmaNative.OK) {
-                    throw new RdmaException("UNSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(eng));
+                    throw pubsubFailure(eng, rc, "UNSUBSCRIBE");
                 }
                 channels.remove(channel);
             } finally {
@@ -171,7 +179,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
                 if (bytes.length > 0) MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
                 int rc = RdmaEngineNative.pubsubPunsubscribe(eng, seg, bytes.length);
                 if (rc != RdmaNative.OK) {
-                    throw new RdmaException("PUNSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(eng));
+                    throw pubsubFailure(eng, rc, "PUNSUBSCRIBE");
                 }
                 patterns.remove(pattern);
             } finally {
@@ -192,7 +200,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
                 if (bytes.length > 0) MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
                 int rc = RdmaEngineNative.pubsubSsubscribe(eng, seg, bytes.length);
                 if (rc != RdmaNative.OK) {
-                    throw new RdmaException("SSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(eng));
+                    throw pubsubFailure(eng, rc, "SSUBSCRIBE");
                 }
                 shardChannels.add(shardChannel);
             } finally {
@@ -213,7 +221,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
                 if (bytes.length > 0) MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
                 int rc = RdmaEngineNative.pubsubSunsubscribe(eng, seg, bytes.length);
                 if (rc != RdmaNative.OK) {
-                    throw new RdmaException("SUNSUBSCRIBE failed: " + RdmaEngineNative.engineLastError(eng));
+                    throw pubsubFailure(eng, rc, "SUNSUBSCRIBE");
                 }
                 shardChannels.remove(shardChannel);
             } finally {
@@ -237,7 +245,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
                 if (pBytes.length > 0) MemorySegment.copy(pBytes, 0, pSeg, ValueLayout.JAVA_BYTE, 0, pBytes.length);
                 int rc = RdmaEngineNative.pubsubSpublish(eng, chSeg, chBytes.length, pSeg, pBytes.length, outLong);
                 if (rc != RdmaNative.OK) {
-                    throw new RdmaException("SPUBLISH failed: " + RdmaEngineNative.engineLastError(eng));
+                    throw pubsubFailure(eng, rc, "SPUBLISH");
                 }
                 return outLong.get(ValueLayout.JAVA_LONG, 0);
             } finally {
@@ -284,7 +292,7 @@ public final class ValkeyRdmaPubSub implements AutoCloseable {
                 }
                 int rc = RdmaEngineNative.pubsubPublish(eng, chSeg, chBytes.length, pSeg, pBytes.length, outLong);
                 if (rc != RdmaNative.OK) {
-                    throw new RdmaException("PUBLISH failed: " + RdmaEngineNative.engineLastError(eng));
+                    throw pubsubFailure(eng, rc, "PUBLISH");
                 }
                 return outLong.get(ValueLayout.JAVA_LONG, 0);
             } finally {

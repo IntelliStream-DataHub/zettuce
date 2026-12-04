@@ -1539,7 +1539,7 @@ int32_t valkey_rdma_cluster_get(valkey_rdma_cluster_t *cl,
     if (rep.type == VK_REPLY_ERROR) {
         cluster_set_tls_error("%.*s", (int)rep.str_len, rep.ptr ? (const char *)rep.ptr : "");
         valkey_rdma_reply_free(&rep);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     if (rep.type != VK_REPLY_STRING) {
         cluster_set_tls_error("cluster GET: unexpected reply type %d", rep.type);
@@ -1596,7 +1596,7 @@ int32_t valkey_rdma_cluster_set(valkey_rdma_cluster_t *cl,
     if (rep.type == VK_REPLY_ERROR) {
         cluster_set_tls_error("%.*s", (int)rep.str_len, rep.ptr ? (const char *)rep.ptr : "");
         valkey_rdma_reply_free(&rep);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     valkey_rdma_reply_free(&rep);
     return 1;
@@ -1614,7 +1614,7 @@ int32_t valkey_rdma_cluster_del(valkey_rdma_cluster_t *cl, const void *key, uint
     if (rep.type == VK_REPLY_ERROR) {
         cluster_set_tls_error("%.*s", (int)rep.str_len, rep.ptr ? (const char *)rep.ptr : "");
         valkey_rdma_reply_free(&rep);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     int32_t res = (int32_t)rep.integer;
     valkey_rdma_reply_free(&rep);
@@ -1639,7 +1639,7 @@ int32_t valkey_rdma_cluster_incrby(valkey_rdma_cluster_t *cl,
     if (rep.type == VK_REPLY_ERROR) {
         cluster_set_tls_error("%.*s", (int)rep.str_len, rep.ptr ? (const char *)rep.ptr : "");
         valkey_rdma_reply_free(&rep);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     if (out_val) *out_val = rep.integer;
     valkey_rdma_reply_free(&rep);

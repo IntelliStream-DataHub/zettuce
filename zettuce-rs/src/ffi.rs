@@ -12,6 +12,7 @@ pub const VALKEY_RDMA_FFM_EOF: i32 = -2;
 pub const VALKEY_RDMA_FFM_TIMEOUT: i32 = -3;
 pub const VALKEY_RDMA_FFM_AGAIN: i32 = -4;
 pub const VALKEY_RDMA_FFM_UNAVAIL: i32 = -5;
+pub const VALKEY_RDMA_FFM_SERVER_ERR: i32 = -6;
 
 pub const VALKEY_RDMA_DEFAULT_RX_LEN: u32 = 1024 * 1024;
 

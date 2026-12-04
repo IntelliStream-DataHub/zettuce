@@ -34,6 +34,7 @@
 #define _GNU_SOURCE
 #endif
 #include "valkey_rdma_resp.h"
+#include "valkey_rdma_internal.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -200,8 +201,43 @@ struct valkey_rdma_engine {
     valkey_rdma_push_cb_t push_cb;
     void *push_ctx;
 
+    /* FIFO queue of Pub/Sub messages buffered during subscribe/unsubscribe/publish (CB-1). */
+    struct {
+        int32_t kind;
+        char *channel;
+        uint32_t channel_len;
+        char *pattern;
+        uint32_t pattern_len;
+        char *payload;
+        uint32_t payload_len;
+        int64_t sub_count;
+    } *pubsub_queue;
+    size_t pubsub_q_head;
+    size_t pubsub_q_count;
+    size_t pubsub_q_cap;
+
     char last_error[256];
 };
+
+static void pubsub_queue_clear(valkey_rdma_engine_t *eng) {
+    if (!eng || !eng->pubsub_queue) return;
+    for (size_t i = 0; i < eng->pubsub_q_count; i++) {
+        size_t idx = (eng->pubsub_q_head + i) % eng->pubsub_q_cap;
+        free(eng->pubsub_queue[idx].channel);
+        free(eng->pubsub_queue[idx].pattern);
+        free(eng->pubsub_queue[idx].payload);
+    }
+    eng->pubsub_q_head = 0;
+    eng->pubsub_q_count = 0;
+}
+
+static void pubsub_queue_free(valkey_rdma_engine_t *eng) {
+    if (!eng) return;
+    pubsub_queue_clear(eng);
+    free(eng->pubsub_queue);
+    eng->pubsub_queue = NULL;
+    eng->pubsub_q_cap = 0;
+}
 
 static void eng_set_error(valkey_rdma_engine_t *eng, const char *fmt, ...) {
     if (!eng) {
@@ -1008,12 +1044,12 @@ static int64_t wait_rx_bytes(valkey_rdma_engine_t *eng, uint32_t previous_avail,
         if (UNLIKELY(valkey_rdma_conn_transport(c) != VALKEY_TRANSPORT_RDMA)) {
             return valkey_rdma_rx_wait(c, eff_tmo, 0);
         }
+        if (eff_tmo == 0) {
+            return valkey_rdma_rx_poll(c);
+        }
         int64_t avail = valkey_rdma_rx_poll_spin(c, eng->busy_poll ? FAST_SPIN_ITERS : 256);
         if (avail != 0) {
             return avail;
-        }
-        if (eff_tmo == 0) {
-            return 0;
         }
         if (eng->busy_poll) {
             return valkey_rdma_rx_wait(c, eff_tmo, 500);
@@ -1025,15 +1061,17 @@ static int64_t wait_rx_bytes(valkey_rdma_engine_t *eng, uint32_t previous_avail,
         return valkey_rdma_tcp_rx_wait_more(c, previous_avail, eff_tmo);
     }
 
+    if (eff_tmo == 0) {
+        int64_t avail = valkey_rdma_rx_poll(c);
+        return (avail < 0 || avail > (int64_t)previous_avail) ? avail : VALKEY_RDMA_FFM_TIMEOUT;
+    }
+
     /* Waiting for more bytes beyond previous_avail for an incomplete RDMA frame (CE-4). */
     for (int spin = 0; spin < FAST_SPIN_ITERS; spin++) {
         int64_t avail = valkey_rdma_rx_poll(c);
         if (avail < 0 || avail > (int64_t)previous_avail) {
             return avail;
         }
-    }
-    if (eff_tmo == 0) {
-        return VALKEY_RDMA_FFM_TIMEOUT;
     }
     return valkey_rdma_rx_wait_more(c, previous_avail, eff_tmo, eng->busy_poll ? 500 : eng->spin_us);
 }
@@ -1453,6 +1491,7 @@ void valkey_rdma_engine_close(valkey_rdma_engine_t *eng) {
     free(eng->rx_boundary);
     tracked_list_free(&eng->batch_tracked);
     tracked_list_free(&eng->tx_tracked);
+    pubsub_queue_free(eng);
     free(eng->host);
     free(eng->src_addr);
     free(eng->client_name);
@@ -1641,6 +1680,7 @@ int32_t valkey_rdma_engine_reconnect(valkey_rdma_engine_t *eng) {
     eng->has_watch = 0;
     eng->subscribed_std = 0;
     eng->subscribed_shard = 0;
+    pubsub_queue_clear(eng);
     eng->last_error[0] = '\0';
 
     int attempts = eng->max_retries > 0 ? eng->max_retries : 1;
@@ -1758,14 +1798,278 @@ int32_t valkey_rdma_resp_fuzz_one(const uint8_t *buf, size_t len) {
  *-------------------------------------------------------------------------
  */
 
+#define VK_PUBSUB_MAX_QUEUE 65536U
+
+static int pubsub_reply_str_eq(const valkey_rdma_reply_t *r, const char *lit) {
+    size_t n = strlen(lit);
+    return r && r->type == VK_REPLY_STRING && r->str_len == n &&
+           strncasecmp((const char *)r->ptr, lit, n) == 0;
+}
+
 /*
- * Read a command reply, automatically draining any unsolicited RESP3 Push
- * frames ('>', e.g. CLIENT TRACKING invalidate) unless `allow_push` is set
- * (used for *SUBSCRIBE / *UNSUBSCRIBE which reply with Push frames in RESP3).
+ * valkey_rdma_decode_pubsub_reply
+ *      Decode a RESP2 array or RESP3 push reply into a valkey_rdma_pubsub_msg_t.
+ *      Returns 1 on a recognized pub/sub frame, or VALKEY_RDMA_FFM_ERR otherwise.
+ */
+int32_t valkey_rdma_decode_pubsub_reply(const valkey_rdma_reply_t *rep,
+                                        valkey_rdma_pubsub_msg_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!rep || (rep->type != VK_REPLY_ARRAY && rep->type != VK_REPLY_PUSH) || rep->str_len < 3) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    const valkey_rdma_reply_t *e = (const valkey_rdma_reply_t *)rep->ptr;
+    if (pubsub_reply_str_eq(&e[0], "message") && rep->str_len >= 3) {
+        out->kind = VK_PUBSUB_MESSAGE;
+        out->channel_ptr = e[1].ptr;
+        out->channel_len = e[1].str_len;
+        out->payload_ptr = e[2].ptr;
+        out->payload_len = e[2].str_len;
+        return 1;
+    }
+    if (pubsub_reply_str_eq(&e[0], "pmessage") && rep->str_len >= 4) {
+        out->kind = VK_PUBSUB_PMESSAGE;
+        out->pattern_ptr = e[1].ptr;
+        out->pattern_len = e[1].str_len;
+        out->channel_ptr = e[2].ptr;
+        out->channel_len = e[2].str_len;
+        out->payload_ptr = e[3].ptr;
+        out->payload_len = e[3].str_len;
+        return 1;
+    }
+    if (pubsub_reply_str_eq(&e[0], "subscribe")) {
+        out->kind = VK_PUBSUB_SUBSCRIBE;
+        out->channel_ptr = e[1].ptr;
+        out->channel_len = e[1].str_len;
+        out->sub_count = e[2].integer;
+        return 1;
+    }
+    if (pubsub_reply_str_eq(&e[0], "unsubscribe")) {
+        out->kind = VK_PUBSUB_UNSUBSCRIBE;
+        out->channel_ptr = e[1].ptr;
+        out->channel_len = e[1].str_len;
+        out->sub_count = e[2].integer;
+        return 1;
+    }
+    if (pubsub_reply_str_eq(&e[0], "psubscribe")) {
+        out->kind = VK_PUBSUB_PSUBSCRIBE;
+        out->pattern_ptr = e[1].ptr;
+        out->pattern_len = e[1].str_len;
+        out->sub_count = e[2].integer;
+        return 1;
+    }
+    if (pubsub_reply_str_eq(&e[0], "punsubscribe")) {
+        out->kind = VK_PUBSUB_PUNSUBSCRIBE;
+        out->pattern_ptr = e[1].ptr;
+        out->pattern_len = e[1].str_len;
+        out->sub_count = e[2].integer;
+        return 1;
+    }
+    if (pubsub_reply_str_eq(&e[0], "smessage") && rep->str_len >= 3) {
+        out->kind = VK_PUBSUB_SMESSAGE;
+        out->channel_ptr = e[1].ptr;
+        out->channel_len = e[1].str_len;
+        out->payload_ptr = e[2].ptr;
+        out->payload_len = e[2].str_len;
+        return 1;
+    }
+    if (pubsub_reply_str_eq(&e[0], "ssubscribe")) {
+        out->kind = VK_PUBSUB_SSUBSCRIBE;
+        out->channel_ptr = e[1].ptr;
+        out->channel_len = e[1].str_len;
+        out->sub_count = e[2].integer;
+        return 1;
+    }
+    if (pubsub_reply_str_eq(&e[0], "sunsubscribe")) {
+        out->kind = VK_PUBSUB_SUNSUBSCRIBE;
+        out->channel_ptr = e[1].ptr;
+        out->channel_len = e[1].str_len;
+        out->sub_count = e[2].integer;
+        return 1;
+    }
+    return VALKEY_RDMA_FFM_ERR;
+}
+
+/*
+ * valkey_rdma_engine_pubsub_enqueue
+ *      Deep-copy a decoded pub/sub message into the engine's bounded FIFO queue
+ *      so subsequent valkey_rdma_pubsub_poll() calls deliver it without loss.
+ */
+int32_t valkey_rdma_engine_pubsub_enqueue(valkey_rdma_engine_t *eng,
+                                          const valkey_rdma_pubsub_msg_t *msg) {
+    if (!eng || !msg) return VALKEY_RDMA_FFM_ERR;
+    if (eng->pubsub_q_count >= VK_PUBSUB_MAX_QUEUE) {
+        eng_set_error(eng, "pubsub: pending message queue full (%u messages)", VK_PUBSUB_MAX_QUEUE);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (eng->pubsub_q_count == eng->pubsub_q_cap) {
+        size_t new_cap = eng->pubsub_q_cap == 0 ? 16U : eng->pubsub_q_cap * 2U;
+        if (new_cap > VK_PUBSUB_MAX_QUEUE) new_cap = VK_PUBSUB_MAX_QUEUE;
+        if (new_cap <= eng->pubsub_q_cap) return VALKEY_RDMA_FFM_ERR;
+        void *nbuf = calloc(new_cap, sizeof(*eng->pubsub_queue));
+        if (!nbuf) {
+            eng_set_error(eng, "pubsub: out of memory growing push queue");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        if (eng->pubsub_queue) {
+            for (size_t i = 0; i < eng->pubsub_q_count; i++) {
+                size_t old_idx = (eng->pubsub_q_head + i) % eng->pubsub_q_cap;
+                memcpy((uint8_t *)nbuf + i * sizeof(*eng->pubsub_queue),
+                       &eng->pubsub_queue[old_idx], sizeof(*eng->pubsub_queue));
+            }
+            free(eng->pubsub_queue);
+        }
+        eng->pubsub_queue = nbuf;
+        eng->pubsub_q_head = 0;
+        eng->pubsub_q_cap = new_cap;
+    }
+
+    char *ch = NULL, *pat = NULL, *pay = NULL;
+    if (msg->channel_len > 0 && msg->channel_ptr) {
+        ch = (char *)malloc(msg->channel_len);
+        if (!ch) goto oom;
+        memcpy(ch, msg->channel_ptr, msg->channel_len);
+    }
+    if (msg->pattern_len > 0 && msg->pattern_ptr) {
+        pat = (char *)malloc(msg->pattern_len);
+        if (!pat) goto oom;
+        memcpy(pat, msg->pattern_ptr, msg->pattern_len);
+    }
+    if (msg->payload_len > 0 && msg->payload_ptr) {
+        pay = (char *)malloc(msg->payload_len);
+        if (!pay) goto oom;
+        memcpy(pay, msg->payload_ptr, msg->payload_len);
+    }
+
+    size_t tail = (eng->pubsub_q_head + eng->pubsub_q_count) % eng->pubsub_q_cap;
+    eng->pubsub_queue[tail].kind = msg->kind;
+    eng->pubsub_queue[tail].channel = ch;
+    eng->pubsub_queue[tail].channel_len = msg->channel_len;
+    eng->pubsub_queue[tail].pattern = pat;
+    eng->pubsub_queue[tail].pattern_len = msg->pattern_len;
+    eng->pubsub_queue[tail].payload = pay;
+    eng->pubsub_queue[tail].payload_len = msg->payload_len;
+    eng->pubsub_queue[tail].sub_count = msg->sub_count;
+    eng->pubsub_q_count++;
+    return VALKEY_RDMA_FFM_OK;
+
+oom:
+    free(ch);
+    free(pat);
+    free(pay);
+    eng_set_error(eng, "pubsub: out of memory buffering message");
+    return VALKEY_RDMA_FFM_ERR;
+}
+
+/*
+ * valkey_rdma_engine_pubsub_dequeue
+ *      Pop the oldest queued pub/sub message into the engine arena and populate
+ *      out_msg. Returns 1 if a message was popped, 0 if empty, or < 0 on OOM.
+ */
+int32_t valkey_rdma_engine_pubsub_dequeue(valkey_rdma_engine_t *eng,
+                                          valkey_rdma_pubsub_msg_t *out_msg) {
+    if (!eng || !out_msg || eng->pubsub_q_count == 0) {
+        return 0;
+    }
+    size_t idx = eng->pubsub_q_head;
+    memset(out_msg, 0, sizeof(*out_msg));
+    out_msg->kind = eng->pubsub_queue[idx].kind;
+    out_msg->sub_count = eng->pubsub_queue[idx].sub_count;
+
+    if (eng->pubsub_queue[idx].channel) {
+        out_msg->channel_ptr = arena_copy_str(eng, (const uint8_t *)eng->pubsub_queue[idx].channel,
+                                              eng->pubsub_queue[idx].channel_len);
+        if (!out_msg->channel_ptr) return VALKEY_RDMA_FFM_ERR;
+        out_msg->channel_len = eng->pubsub_queue[idx].channel_len;
+    }
+    if (eng->pubsub_queue[idx].pattern) {
+        out_msg->pattern_ptr = arena_copy_str(eng, (const uint8_t *)eng->pubsub_queue[idx].pattern,
+                                              eng->pubsub_queue[idx].pattern_len);
+        if (!out_msg->pattern_ptr) return VALKEY_RDMA_FFM_ERR;
+        out_msg->pattern_len = eng->pubsub_queue[idx].pattern_len;
+    }
+    if (eng->pubsub_queue[idx].payload) {
+        out_msg->payload_ptr = arena_copy_str(eng, (const uint8_t *)eng->pubsub_queue[idx].payload,
+                                              eng->pubsub_queue[idx].payload_len);
+        if (!out_msg->payload_ptr) return VALKEY_RDMA_FFM_ERR;
+        out_msg->payload_len = eng->pubsub_queue[idx].payload_len;
+    }
+
+    free(eng->pubsub_queue[idx].channel);
+    free(eng->pubsub_queue[idx].pattern);
+    free(eng->pubsub_queue[idx].payload);
+    memset(&eng->pubsub_queue[idx], 0, sizeof(eng->pubsub_queue[idx]));
+    eng->pubsub_q_head = (eng->pubsub_q_head + 1U) % eng->pubsub_q_cap;
+    eng->pubsub_q_count--;
+    return 1;
+}
+
+/*
+ * valkey_rdma_engine_set_error_str
+ *      Set the engine's last_error diagnostic string from a non-NUL-terminated buffer.
+ */
+void valkey_rdma_engine_set_error_str(valkey_rdma_engine_t *eng,
+                                      const char *msg,
+                                      uint32_t len) {
+    if (!eng) return;
+    eng_set_error(eng, "%.*s", (int)len, msg ? msg : "");
+}
+
+/*
+ * valkey_rdma_engine_update_sub_state
+ *      Update the engine's subscription and session_changed flags from a decoded
+ *      pub/sub control acknowledgement.
+ */
+void valkey_rdma_engine_update_sub_state(valkey_rdma_engine_t *eng,
+                                         int32_t kind,
+                                         int64_t sub_count) {
+    if (!eng) return;
+    if (kind == VK_PUBSUB_SUBSCRIBE || kind == VK_PUBSUB_PSUBSCRIBE) {
+        eng->subscribed_std = 1;
+        eng->session_changed = 1;
+    } else if (kind == VK_PUBSUB_SSUBSCRIBE) {
+        eng->subscribed_shard = 1;
+        eng->session_changed = 1;
+    } else if (kind == VK_PUBSUB_UNSUBSCRIBE || kind == VK_PUBSUB_PUNSUBSCRIBE) {
+        eng->session_changed = 1;
+        if (sub_count == 0) eng->subscribed_std = 0;
+    } else if (kind == VK_PUBSUB_SUNSUBSCRIBE) {
+        eng->session_changed = 1;
+        if (sub_count == 0) eng->subscribed_shard = 0;
+    }
+}
+
+/*
+ * valkey_rdma_engine_dispatch_push
+ *      Deliver a non-pub/sub RESP3 push frame (e.g. CLIENT TRACKING invalidate)
+ *      to the engine's registered push callback, if any.
+ */
+void valkey_rdma_engine_dispatch_push(valkey_rdma_engine_t *eng,
+                                      const valkey_rdma_reply_t *rep) {
+    if (eng && eng->push_cb && rep) {
+        eng->push_cb(rep, eng->push_ctx);
+    }
+}
+
+/*
+ * valkey_rdma_engine_mark_disconnected
+ *      Mark the underlying transport disconnected to prevent stream desync
+ *      after a partial/timed-out/unexpected protocol state.
+ */
+void valkey_rdma_engine_mark_disconnected(valkey_rdma_engine_t *eng) {
+    if (eng && eng->conn) {
+        valkey_rdma_mark_disconnected(eng->conn);
+    }
+}
+
+/*
+ * read_command_reply
+ *      Read a command reply, automatically draining any unsolicited RESP3 Push
+ *      frames ('>', e.g. CLIENT TRACKING invalidate) unless `allow_push` is set
+ *      (used for *SUBSCRIBE / *UNSUBSCRIBE which reply with Push frames in RESP3).
  *
- * Also poisons the connection on VALKEY_RDMA_FFM_TIMEOUT so a delayed reply
- * from a timed-out blocking command (BLPOP, XREAD BLOCK, etc.) can never
- * desynchronize subsequent commands.
+ *      Also poisons the connection on VALKEY_RDMA_FFM_TIMEOUT so a delayed reply
+ *      from a timed-out blocking command (BLPOP, XREAD BLOCK, etc.) can never
+ *      desynchronize subsequent commands.
  */
 static int32_t read_command_reply(valkey_rdma_engine_t *eng,
                                   int32_t timeout_ms,
@@ -1789,13 +2093,35 @@ static int32_t read_command_reply(valkey_rdma_engine_t *eng,
         }
         if (UNLIKELY(!allow_push && dst->type == VK_REPLY_PUSH)) {
             if (eng->push_cb) {
+                /* Caller consumes pushes via push_cb; do not duplicate into pubsub_queue. */
                 eng->push_cb(dst, eng->push_ctx);
+            } else if (eng->subscribed_std || eng->subscribed_shard) {
+                /* CB-1: Preserve RESP3 Pub/Sub push messages arriving during commands on a subscribed connection. */
+                valkey_rdma_pubsub_msg_t pmsg;
+                if (valkey_rdma_decode_pubsub_reply(dst, &pmsg) == 1) {
+                    if (valkey_rdma_engine_pubsub_enqueue(eng, &pmsg) != VALKEY_RDMA_FFM_OK) {
+                        if (eng->conn) valkey_rdma_mark_disconnected(eng->conn);
+                        return VALKEY_RDMA_FFM_ERR;
+                    }
+                }
             }
             arena_restore(eng, saved);
             continue;
         }
         return VALKEY_RDMA_FFM_OK;
     }
+}
+
+/*
+ * valkey_rdma_engine_read_cmd_reply
+ *      Internal wrapper around read_command_reply() used by pub/sub control
+ *      loops so timeouts/errors poison the connection and populate last_error.
+ */
+int32_t valkey_rdma_engine_read_cmd_reply(valkey_rdma_engine_t *eng,
+                                          int32_t timeout_ms,
+                                          int allow_push,
+                                          valkey_rdma_reply_t *out) {
+    return read_command_reply(eng, timeout_ms, allow_push, out);
 }
 
 static int is_pubsub_control_cmd(int32_t argc, const void *const *argv, const uint32_t *argv_lens) {
@@ -2049,7 +2375,7 @@ int32_t valkey_rdma_cmd_ping(valkey_rdma_engine_t *eng) {
     if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;
     if (UNLIKELY(rep.type == VK_REPLY_ERROR)) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     if (UNLIKELY(eng->in_transaction)) {
         eng->tx_queued_count++;
@@ -2100,7 +2426,7 @@ int32_t valkey_rdma_cmd_get(valkey_rdma_engine_t *eng,
     }
     if (UNLIKELY(rep.type == VK_REPLY_ERROR)) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     if (UNLIKELY(eng->in_transaction)) eng->tx_queued_count++;
     if (out_ptr) *out_ptr = rep.ptr;
@@ -2156,7 +2482,7 @@ int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
         }
         if (UNLIKELY(rep.type == VK_REPLY_ERROR)) {
             eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-            return VALKEY_RDMA_FFM_ERR;
+            return VALKEY_RDMA_FFM_SERVER_ERR;
         }
         if (UNLIKELY(eng->in_transaction)) eng->tx_queued_count++;
         return 1;
@@ -2185,7 +2511,7 @@ int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
     if (rep.type == VK_REPLY_NIL) return 0;
     if (rep.type == VK_REPLY_ERROR) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     return 1;
 }
@@ -2198,7 +2524,7 @@ int32_t valkey_rdma_cmd_del(valkey_rdma_engine_t *eng, const void *key, uint32_t
     if (rc != VALKEY_RDMA_FFM_OK) return rc;
     if (rep.type == VK_REPLY_ERROR) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     return (int32_t)rep.integer;
 }
@@ -2219,7 +2545,7 @@ int32_t valkey_rdma_cmd_incrby(valkey_rdma_engine_t *eng,
         if (rc != VALKEY_RDMA_FFM_OK) return rc;
         if (rep.type == VK_REPLY_ERROR) {
             eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-            return VALKEY_RDMA_FFM_ERR;
+            return VALKEY_RDMA_FFM_SERVER_ERR;
         }
         if (out_val) *out_val = rep.integer;
         return VALKEY_RDMA_FFM_OK;
@@ -2229,7 +2555,7 @@ int32_t valkey_rdma_cmd_incrby(valkey_rdma_engine_t *eng,
     if (rc != VALKEY_RDMA_FFM_OK) return rc;
     if (rep.type == VK_REPLY_ERROR) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     if (out_val) *out_val = rep.integer;
     return VALKEY_RDMA_FFM_OK;
@@ -2254,7 +2580,7 @@ int32_t valkey_rdma_cmd_hget(valkey_rdma_engine_t *eng,
     }
     if (rep.type == VK_REPLY_ERROR) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     if (out_ptr) *out_ptr = rep.ptr;
     if (out_len) *out_len = rep.str_len;
@@ -2275,7 +2601,7 @@ int32_t valkey_rdma_cmd_hset(valkey_rdma_engine_t *eng,
     if (rc != VALKEY_RDMA_FFM_OK) return rc;
     if (rep.type == VK_REPLY_ERROR) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-        return VALKEY_RDMA_FFM_ERR;
+        return VALKEY_RDMA_FFM_SERVER_ERR;
     }
     return (int32_t)rep.integer;
 }

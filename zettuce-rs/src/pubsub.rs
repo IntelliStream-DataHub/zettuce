@@ -52,6 +52,14 @@ impl PubSub {
         })
     }
 
+    fn pubsub_err(&self, rc: i32, ctx: String) -> Error {
+        if rc == ffi::VALKEY_RDMA_FFM_SERVER_ERR {
+            Error::Server(self.conn.last_error())
+        } else {
+            Error::Rdma(format!("{ctx}: {}", self.conn.last_error()))
+        }
+    }
+
     pub fn subscribe(&mut self, channel: &str) -> Result<()> {
         let cb = channel.as_bytes();
         let clen = checked_arg_len(cb.len())?;
@@ -63,7 +71,7 @@ impl PubSub {
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("SUBSCRIBE({channel}) failed")));
+            return Err(self.pubsub_err(rc, format!("SUBSCRIBE({channel}) failed")));
         }
         Ok(())
     }
@@ -79,7 +87,7 @@ impl PubSub {
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("PSUBSCRIBE({pattern}) failed")));
+            return Err(self.pubsub_err(rc, format!("PSUBSCRIBE({pattern}) failed")));
         }
         Ok(())
     }
@@ -95,7 +103,7 @@ impl PubSub {
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("UNSUBSCRIBE({channel}) failed")));
+            return Err(self.pubsub_err(rc, format!("UNSUBSCRIBE({channel}) failed")));
         }
         Ok(())
     }
@@ -111,7 +119,7 @@ impl PubSub {
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("SSUBSCRIBE({shard_channel}) failed")));
+            return Err(self.pubsub_err(rc, format!("SSUBSCRIBE({shard_channel}) failed")));
         }
         Ok(())
     }
@@ -127,7 +135,7 @@ impl PubSub {
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("SUNSUBSCRIBE({shard_channel}) failed")));
+            return Err(self.pubsub_err(rc, format!("SUNSUBSCRIBE({shard_channel}) failed")));
         }
         Ok(())
     }
@@ -148,7 +156,7 @@ impl PubSub {
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("PUBLISH({channel}) failed")));
+            return Err(self.pubsub_err(rc, format!("PUBLISH({channel}) failed")));
         }
         Ok(receivers)
     }
@@ -169,7 +177,7 @@ impl PubSub {
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("SPUBLISH({shard_channel}) failed")));
+            return Err(self.pubsub_err(rc, format!("SPUBLISH({shard_channel}) failed")));
         }
         Ok(receivers)
     }

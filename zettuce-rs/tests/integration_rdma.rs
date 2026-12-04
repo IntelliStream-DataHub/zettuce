@@ -574,6 +574,107 @@ fn phase6_pool_session_eviction_pl1() {
 }
 
 #[test]
+fn phase7_client_bugs_cb1_cb2_cb3_cb4() {
+    let (_srv, port) = start_fake_resp_server();
+    let opts = RdmaOptions::tcp().io_timeout_ms(2000);
+
+    // CB-1 & CB-2: Pub/Sub pre-ack message is buffered and returned by poll(0);
+    // subsequent empty poll(0) returns Ok(None) promptly.
+    {
+        let mut ctl = Client::with_options("127.0.0.1", port, opts.clone())
+            .connect()
+            .unwrap();
+        ctl.execute(&["FAKE", "PUBSUB_MSG_BEFORE_ACK", "rcb1:ch", "rs-pre-ack"])
+            .unwrap();
+    }
+    {
+        let mut ps = PubSub::connect_with_options("127.0.0.1", port, opts.clone()).unwrap();
+        ps.subscribe("rcb1:ch").unwrap();
+        let msg = ps.poll(0).unwrap().expect("CB-1 buffered pre-ack message");
+        assert_eq!(msg.kind, PubSubKind::Message);
+        assert_eq!(msg.channel, "rcb1:ch");
+        assert_eq!(msg.payload, b"rs-pre-ack");
+
+        let t0 = std::time::Instant::now();
+        let empty = ps.poll(0).unwrap();
+        assert!(empty.is_none(), "CB-2 empty poll(0) must return None");
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "CB-2 poll(0) must not spin for io_timeout ({:?})",
+            t0.elapsed()
+        );
+    }
+
+    // CB-3 & CB-4: WRONGTYPE returns Error::Server on typed commands, and Value::Error inside Batch/EXEC.
+    let mut conn = Client::with_options("127.0.0.1", port, opts.clone())
+        .connect()
+        .unwrap();
+    conn.execute(&["LPUSH", "rcb3:list", "elem"]).unwrap();
+
+    match conn.get("rcb3:list") {
+        Err(Error::Server(m)) => assert!(m.contains("WRONGTYPE"), "got: {m}"),
+        other => panic!("CB-3 get(list) expected Error::Server, got {other:?}"),
+    }
+    match conn.incr("rcb3:list") {
+        Err(Error::Server(m)) => assert!(m.contains("WRONGTYPE"), "got: {m}"),
+        other => panic!("CB-3 incr(list) expected Error::Server, got {other:?}"),
+    }
+    match conn.hget("rcb3:list", "f") {
+        Err(Error::Server(m)) => assert!(m.contains("WRONGTYPE"), "got: {m}"),
+        other => panic!("CB-3 hget(list) expected Error::Server, got {other:?}"),
+    }
+    conn.ping().expect("CB-3 connection stays healthy after Error::Server");
+
+    // Cluster typed wrappers also return Error::Server on WRONGTYPE
+    let cluster = ClusterClient::connect_with_options("127.0.0.1", port, opts.clone()).unwrap();
+    match cluster.get("rcb3:list") {
+        Err(Error::Server(m)) => assert!(m.contains("WRONGTYPE"), "got: {m}"),
+        other => panic!("CB-3 cluster.get expected Error::Server, got {other:?}"),
+    }
+    match cluster.incr_by("rcb3:list", 1) {
+        Err(Error::Server(m)) => assert!(m.contains("WRONGTYPE"), "got: {m}"),
+        other => panic!("CB-3 cluster.incr_by expected Error::Server, got {other:?}"),
+    }
+
+    // CB-4: Batch preserves all sibling replies when one command fails with WRONGTYPE
+    let mut batch = conn.batch().unwrap();
+    batch
+        .set("rcb4:k1", "v1")
+        .unwrap()
+        .command(&["INCR", "rcb3:list"])
+        .unwrap()
+        .get("rcb4:k1")
+        .unwrap();
+    let res = batch.execute().unwrap();
+    assert_eq!(res.len(), 3);
+    assert_eq!(res[0], Value::Bytes(b"OK".to_vec()));
+    assert!(
+        res[1].as_error().map(|e| e.contains("WRONGTYPE")).unwrap_or(false),
+        "CB-4 batch[1] expected Value::Error(WRONGTYPE), got {:?}",
+        res[1]
+    );
+    assert_eq!(res[2], Value::Bytes(b"v1".to_vec()));
+
+    // CB-4: MULTI/EXEC preserves all sibling replies when one command fails with WRONGTYPE
+    conn.execute(&["MULTI"]).unwrap();
+    conn.execute(&["SET", "rcb4:txk", "txv"]).unwrap();
+    conn.execute(&["INCR", "rcb3:list"]).unwrap();
+    conn.execute(&["GET", "rcb4:txk"]).unwrap();
+    let exec_val = conn.execute(&["EXEC"]).unwrap();
+    let Value::Array(items) = exec_val else {
+        panic!("expected EXEC array, got {exec_val:?}");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0], Value::Bytes(b"OK".to_vec()));
+    assert!(
+        items[1].as_error().map(|e| e.contains("WRONGTYPE")).unwrap_or(false),
+        "CB-4 EXEC[1] expected Value::Error(WRONGTYPE), got {:?}",
+        items[1]
+    );
+    assert_eq!(items[2], Value::Bytes(b"txv".to_vec()));
+}
+
+#[test]
 fn end_to_end_rust_rdma_client_pool_reconnect_pubsub_sentinel_and_cluster() {
     if !zettuce::is_available() {
         eprintln!("SKIP: RDMA runtime not available");

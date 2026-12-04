@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::error::{checked_arg_len, checked_argc, Error, Result};
 use crate::ffi;
 use crate::options::{RdmaOptions, RetryPolicy, Transport};
-use crate::value::{decode_reply, Value};
+use crate::value::{decode_reply, decode_reply_value, Value};
 
 /// Observability metrics snapshot for a [`Connection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,7 +260,7 @@ impl Connection {
         self.eng
     }
 
-    fn last_error(&self) -> String {
+    pub(crate) fn last_error(&self) -> String {
         if self.eng.is_null() {
             return "connection is closed".into();
         }
@@ -274,6 +274,15 @@ impl Connection {
         }
     }
 
+    fn cmd_error(&self, rc: i32, op: &str) -> Error {
+        let msg = self.last_error();
+        if rc == ffi::VALKEY_RDMA_FFM_SERVER_ERR {
+            Error::Server(msg)
+        } else {
+            Error::Rdma(format!("{op} failed: {msg}"))
+        }
+    }
+
     /* =====================================================================
      * Strings & Keys (Fast C Single-Call Paths)
      * ===================================================================== */
@@ -281,12 +290,16 @@ impl Connection {
     pub fn ping(&mut self) -> Result<()> {
         self.ensure_connected()?;
         let mut rc = unsafe { ffi::valkey_rdma_cmd_ping(self.eng) };
-        if rc != ffi::VALKEY_RDMA_FFM_OK && self.can_retry_mid_flight(true) && !self.is_connected() {
+        if rc != ffi::VALKEY_RDMA_FFM_OK
+            && rc != ffi::VALKEY_RDMA_FFM_SERVER_ERR
+            && self.can_retry_mid_flight(true)
+            && !self.is_connected()
+        {
             self.reconnect()?;
             rc = unsafe { ffi::valkey_rdma_cmd_ping(self.eng) };
         }
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("PING failed: {}", self.last_error())));
+            return Err(self.cmd_error(rc, "PING"));
         }
         Ok(())
     }
@@ -309,7 +322,11 @@ impl Connection {
                 &mut out_len,
             )
         };
-        if rc < 0 && self.can_retry_mid_flight(true) && !self.is_connected() {
+        if rc < 0
+            && rc != ffi::VALKEY_RDMA_FFM_SERVER_ERR
+            && self.can_retry_mid_flight(true)
+            && !self.is_connected()
+        {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_get(
@@ -322,7 +339,7 @@ impl Connection {
             };
         }
         if rc < 0 {
-            return Err(Error::Rdma(format!("GET failed: {}", self.last_error())));
+            return Err(self.cmd_error(rc, "GET"));
         }
         if rc == 0 {
             return Ok(None);
@@ -416,7 +433,11 @@ impl Connection {
                 flags,
             )
         };
-        if rc < 0 && self.can_retry_mid_flight(false) && !self.is_connected() {
+        if rc < 0
+            && rc != ffi::VALKEY_RDMA_FFM_SERVER_ERR
+            && self.can_retry_mid_flight(false)
+            && !self.is_connected()
+        {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_set(
@@ -431,7 +452,7 @@ impl Connection {
             };
         }
         if rc < 0 {
-            return Err(Error::Rdma(format!("SET failed: {}", self.last_error())));
+            return Err(self.cmd_error(rc, "SET"));
         }
         Ok(rc == 1)
     }
@@ -442,14 +463,18 @@ impl Connection {
         self.ensure_connected()?;
         let mut rc =
             unsafe { ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb_len) };
-        if rc < 0 && self.can_retry_mid_flight(false) && !self.is_connected() {
+        if rc < 0
+            && rc != ffi::VALKEY_RDMA_FFM_SERVER_ERR
+            && self.can_retry_mid_flight(false)
+            && !self.is_connected()
+        {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb_len)
             };
         }
         if rc < 0 {
-            return Err(Error::Rdma(format!("DEL failed: {}", self.last_error())));
+            return Err(self.cmd_error(rc, "DEL"));
         }
         Ok(rc as i64)
     }
@@ -476,7 +501,11 @@ impl Connection {
                 &mut out_val,
             )
         };
-        if rc != ffi::VALKEY_RDMA_FFM_OK && self.can_retry_mid_flight(false) && !self.is_connected() {
+        if rc != ffi::VALKEY_RDMA_FFM_OK
+            && rc != ffi::VALKEY_RDMA_FFM_SERVER_ERR
+            && self.can_retry_mid_flight(false)
+            && !self.is_connected()
+        {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_incrby(
@@ -489,7 +518,7 @@ impl Connection {
             };
         }
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("INCRBY failed: {}", self.last_error())));
+            return Err(self.cmd_error(rc, "INCRBY"));
         }
         Ok(out_val)
     }
@@ -567,7 +596,11 @@ impl Connection {
                 vlen,
             )
         };
-        if rc < 0 && self.can_retry_mid_flight(false) && !self.is_connected() {
+        if rc < 0
+            && rc != ffi::VALKEY_RDMA_FFM_SERVER_ERR
+            && self.can_retry_mid_flight(false)
+            && !self.is_connected()
+        {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_hset(
@@ -582,7 +615,7 @@ impl Connection {
             };
         }
         if rc < 0 {
-            return Err(Error::Rdma(format!("HSET failed: {}", self.last_error())));
+            return Err(self.cmd_error(rc, "HSET"));
         }
         Ok(rc as i64)
     }
@@ -604,7 +637,11 @@ impl Connection {
                 &mut out_len,
             )
         };
-        if rc < 0 && self.can_retry_mid_flight(true) && !self.is_connected() {
+        if rc < 0
+            && rc != ffi::VALKEY_RDMA_FFM_SERVER_ERR
+            && self.can_retry_mid_flight(true)
+            && !self.is_connected()
+        {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_hget(
@@ -619,7 +656,7 @@ impl Connection {
             };
         }
         if rc < 0 {
-            return Err(Error::Rdma(format!("HGET failed: {}", self.last_error())));
+            return Err(self.cmd_error(rc, "HGET"));
         }
         if rc == 0 {
             return Ok(None);
@@ -1013,7 +1050,8 @@ impl<'a> Batch<'a> {
         }
         let mut out = Vec::with_capacity(n as usize);
         for r in &raw[..n as usize] {
-            out.push(unsafe { decode_reply(r)? });
+            // CB-4: Return per-command server errors as Value::Error so sibling results are preserved.
+            out.push(unsafe { decode_reply_value(r)? });
         }
         Ok(out)
     }

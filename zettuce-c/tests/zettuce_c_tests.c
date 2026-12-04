@@ -1861,6 +1861,133 @@ static void test_se4_se6_expiry_and_sentinel_auth(int port) {
     printf("  [PASS] test_se4_se6_expiry_and_sentinel_auth\n");
 }
 
+static void cb1_push_counter_cb(const valkey_rdma_reply_t *push, void *ctx) {
+    if (push && push->type == VK_REPLY_PUSH && ctx) {
+        (*(int *)ctx)++;
+    }
+}
+
+static void test_phase7_client_bugs_cb1_cb2_cb3(int port) {
+    char err[256] = {0};
+
+    /* CB-1 (RESP2): message arriving before subscribe ack is buffered and returned by pubsub_poll. */
+    valkey_rdma_engine_t *sub = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(sub != NULL, err);
+
+    const char *arm_pre[] = {"FAKE", "PUBSUB_MSG_BEFORE_ACK", "cb1:ch", "pre-ack-payload"};
+    fake_cmd(sub, 4, arm_pre);
+
+    int32_t rc = valkey_rdma_pubsub_subscribe(sub, "cb1:ch", 6);
+    CHECK(rc == VALKEY_RDMA_FFM_OK, "CB-1: subscribe succeeds when message precedes ack");
+
+    valkey_rdma_pubsub_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    rc = valkey_rdma_pubsub_poll(sub, 0, &msg);
+    CHECK(rc == 1, "CB-1: pubsub_poll(0) returns buffered pre-ack message");
+    CHECK(msg.kind == VK_PUBSUB_MESSAGE, "CB-1: kind == VK_PUBSUB_MESSAGE");
+    CHECK(msg.channel_len == 6 && memcmp(msg.channel_ptr, "cb1:ch", 6) == 0, "CB-1: channel matches");
+    CHECK(msg.payload_len == 15 && memcmp(msg.payload_ptr, "pre-ack-payload", 15) == 0, "CB-1: payload matches");
+
+    /* CB-2: second pubsub_poll(0) returns 0 promptly without waiting io_timeout_ms (2000 ms). */
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    rc = valkey_rdma_pubsub_poll(sub, 0, &msg);
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    int64_t dt = (int64_t)(ts1.tv_sec - ts0.tv_sec) * 1000LL + (ts1.tv_nsec - ts0.tv_nsec) / 1000000LL;
+    CHECK(rc == 0, "CB-2: empty pubsub_poll(0) returns 0");
+    CHECK(dt < 200, "CB-2: pubsub_poll(0) did not spin for io_timeout_ms");
+    valkey_rdma_engine_close(sub);
+
+    /* CB-1 (RESP3): push message arriving before PUBLISH integer reply is queued, not dropped. */
+    valkey_rdma_engine_t *sub3 = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(sub3 != NULL, err);
+    const char *hello3[] = {"HELLO", "3"};
+    fake_cmd(sub3, 2, hello3);
+    CHECK(valkey_rdma_pubsub_subscribe(sub3, "cb1:r3", 6) == VALKEY_RDMA_FFM_OK, "CB-1 RESP3 subscribe");
+
+    int64_t recvs = -1;
+    CHECK(valkey_rdma_pubsub_publish(sub3, "cb1:r3", 6, "r3-push-data", 12, &recvs) == VALKEY_RDMA_FFM_OK,
+          "CB-1 RESP3 publish succeeds while push arrives first");
+    CHECK(recvs == 1, "CB-1 RESP3 publish returned 1 receiver");
+
+    memset(&msg, 0, sizeof(msg));
+    rc = valkey_rdma_pubsub_poll(sub3, 0, &msg);
+    CHECK(rc == 1, "CB-1 RESP3: buffered push returned by pubsub_poll(0)");
+    CHECK(msg.kind == VK_PUBSUB_MESSAGE, "CB-1 RESP3: kind == VK_PUBSUB_MESSAGE");
+    CHECK(msg.channel_len == 6 && memcmp(msg.channel_ptr, "cb1:r3", 6) == 0, "CB-1 RESP3: channel matches");
+    CHECK(msg.payload_len == 12 && memcmp(msg.payload_ptr, "r3-push-data", 12) == 0, "CB-1 RESP3: payload matches");
+    valkey_rdma_engine_close(sub3);
+
+    /* CB-1 (delayed ack timeout): pre-ack message arrives, then ack exceeds io_timeout_ms.
+     * subscribe() must fail with TIMEOUT, set error text, and mark engine disconnected (no desync). */
+    valkey_rdma_engine_t *sub_tmo = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 150, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(sub_tmo != NULL, err);
+    const char *part1_msg = "*3\r\n$7\r\nmessage\r\n$5\r\ntmoch\r\n$3\r\npre\r\n";
+    const char *part2_ack = "*3\r\n$9\r\nsubscribe\r\n$5\r\ntmoch\r\n:1\r\n";
+    const char *arm_delay[] = {"FAKE", "PARTIAL_REPLY", part1_msg, "400", part2_ack, "SUBSCRIBE"};
+    fake_cmd(sub_tmo, 6, arm_delay);
+    rc = valkey_rdma_pubsub_subscribe(sub_tmo, "tmoch", 5);
+    CHECK(rc == VALKEY_RDMA_FFM_TIMEOUT, "CB-1 delayed ack: subscribe returns TIMEOUT");
+    CHECK(!valkey_rdma_engine_is_connected(sub_tmo), "CB-1 delayed ack: engine marked disconnected to prevent desync");
+    CHECK(valkey_rdma_engine_last_error(sub_tmo)[0] != '\0', "CB-1 delayed ack: last_error populated");
+    valkey_rdma_engine_close(sub_tmo);
+
+    /* CB-1 (RESP3 non-pubsub push before ack): 2-element invalidate push invokes push_cb and subscribe succeeds. */
+    valkey_rdma_engine_t *sub_inv = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(sub_inv != NULL, err);
+    int inv_pushes = 0;
+    valkey_rdma_engine_set_push_cb(sub_inv, cb1_push_counter_cb, &inv_pushes);
+    const char *inv_and_ack = ">2\r\n$10\r\ninvalidate\r\n*1\r\n$3\r\nfoo\r\n>3\r\n$9\r\nsubscribe\r\n$5\r\ninvch\r\n:1\r\n";
+    const char *arm_inv[] = {"FAKE", "RAW_REPLY", inv_and_ack, "SUBSCRIBE"};
+    fake_cmd(sub_inv, 4, arm_inv);
+    CHECK(valkey_rdma_pubsub_subscribe(sub_inv, "invch", 5) == VALKEY_RDMA_FFM_OK,
+          "CB-1 invalidate push before ack: subscribe succeeds");
+    CHECK(inv_pushes == 1, "CB-1 invalidate push before ack: push_cb received invalidate frame");
+    valkey_rdma_engine_close(sub_inv);
+
+    /* CB-3: typed wrappers return VALKEY_RDMA_FFM_SERVER_ERR (-6) on WRONGTYPE, keeping connection healthy. */
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    const char *lpush[] = {"LPUSH", "cb3:list", "elem1"};
+    fake_cmd(eng, 3, lpush);
+
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "cb3:list", 8, &gp, &gl) == VALKEY_RDMA_FFM_SERVER_ERR,
+          "CB-3: cmd_get returns SERVER_ERR on WRONGTYPE");
+    CHECK(strstr(valkey_rdma_engine_last_error(eng), "WRONGTYPE") != NULL,
+          "CB-3: cmd_get last_error contains WRONGTYPE");
+
+    int64_t iv = 0;
+    CHECK(valkey_rdma_cmd_incrby(eng, "cb3:list", 8, 1, &iv) == VALKEY_RDMA_FFM_SERVER_ERR,
+          "CB-3: cmd_incrby returns SERVER_ERR on WRONGTYPE");
+    CHECK(valkey_rdma_cmd_hget(eng, "cb3:list", 8, "f", 1, &gp, &gl) == VALKEY_RDMA_FFM_SERVER_ERR,
+          "CB-3: cmd_hget returns SERVER_ERR on WRONGTYPE");
+    CHECK(valkey_rdma_cmd_hset(eng, "cb3:list", 8, "f", 1, "v", 1) == VALKEY_RDMA_FFM_SERVER_ERR,
+          "CB-3: cmd_hset returns SERVER_ERR on WRONGTYPE");
+    CHECK(valkey_rdma_cmd_ping(eng) == VALKEY_RDMA_FFM_OK,
+          "CB-3: connection stays open and synchronized after SERVER_ERR");
+    valkey_rdma_engine_close(eng);
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_get(cl, "cb3:list", 8, &gp, &gl) == VALKEY_RDMA_FFM_SERVER_ERR,
+          "CB-3: cluster_get returns SERVER_ERR on WRONGTYPE");
+    CHECK(valkey_rdma_cluster_incrby(cl, "cb3:list", 8, 1, &iv) == VALKEY_RDMA_FFM_SERVER_ERR,
+          "CB-3: cluster_incrby returns SERVER_ERR on WRONGTYPE");
+    valkey_rdma_cluster_close(cl);
+
+    printf("  [PASS] test_phase7_client_bugs_cb1_cb2_cb3\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -1883,6 +2010,7 @@ int main(void) {
     test_cl1_cluster_thread_safety_stress(fake_port);
     test_lc1_interrupt_wakes_blocking_calls(fake_port);
     test_se4_se6_expiry_and_sentinel_auth(fake_port);
+    test_phase7_client_bugs_cb1_cb2_cb3(fake_port);
     kill(fake_srv, SIGTERM);
     waitpid(fake_srv, NULL, 0);
 

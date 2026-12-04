@@ -610,6 +610,114 @@ class Phase2RetriesAndTransactionsTests(unittest.TestCase):
                 self.assertEqual(result[0][0], "PONG")
                 self.assertLess(result[0][1], 1.5, f"PL-3 waiter did not wake promptly ({result[0][1]:.3f}s)")
 
+    def test_phase7_client_bugs_cb1_cb2_cb3_cb4_cb5(self) -> None:
+        import threading
+
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=2000)
+
+        # CB-1 & CB-2: pre-ack Pub/Sub message is buffered and returned by poll(0),
+        # and empty poll(0) returns None promptly without waiting io_timeout_ms.
+        with zt.ValkeyRdmaClient("127.0.0.1", self.port, opts).connect() as ctl:
+            ctl.execute("FAKE", "PUBSUB_MSG_BEFORE_ACK", "pcb1:ch", "py-pre-ack")
+        with zt.ValkeyRdmaPubSub("127.0.0.1", self.port, opts) as ps:
+            ps.subscribe("pcb1:ch")
+            msg = ps.poll(0)
+            self.assertIsNotNone(msg)
+            self.assertEqual(msg.kind, 1)  # VK_PUBSUB_MESSAGE
+            self.assertTrue(msg.is_message)
+            self.assertEqual(msg.channel, "pcb1:ch")
+            self.assertEqual(msg.payload, "py-pre-ack")
+            t0 = time.monotonic()
+            empty = ps.poll(0)
+            dt = time.monotonic() - t0
+            self.assertIsNone(empty)
+            self.assertLess(dt, 0.2, f"CB-2 poll(0) spun for {dt:.3f}s")
+
+        # CB-3 & CB-4: WRONGTYPE raises ValkeyCommandError on typed calls,
+        # and returns ValkeyCommandError instances inside batch and MULTI/EXEC.
+        with zt.ValkeyRdmaClient("127.0.0.1", self.port, opts).connect() as conn:
+            conn.execute("LPUSH", "pcb3:list", "elem")
+            for fn in (
+                lambda: conn.get("pcb3:list"),
+                lambda: conn.incr("pcb3:list"),
+                lambda: conn.hget("pcb3:list", "f"),
+            ):
+                with self.assertRaises(zt.ValkeyCommandError) as ctx:
+                    fn()
+                self.assertIn("WRONGTYPE", str(ctx.exception))
+            self.assertEqual(conn.ping(), "PONG")
+
+            batch = conn.batch()
+            batch.set("pcb4:k1", "v1").command("INCR", "pcb3:list").get("pcb4:k1")
+            bres = batch.execute()
+            self.assertEqual(len(bres), 3)
+            self.assertEqual(bres[0], "OK")
+            self.assertIsInstance(bres[1], zt.ValkeyCommandError)
+            self.assertIn("WRONGTYPE", str(bres[1]))
+            self.assertEqual(bres[2], "v1")
+
+            conn.execute("MULTI")
+            conn.execute("SET", "pcb4:txk", "txv")
+            conn.execute("INCR", "pcb3:list")
+            conn.execute("GET", "pcb4:txk")
+            eres = conn.execute("EXEC")
+            self.assertEqual(len(eres), 3)
+            self.assertEqual(eres[0], "OK")
+            self.assertIsInstance(eres[1], zt.ValkeyCommandError)
+            self.assertIn("WRONGTYPE", str(eres[1]))
+            self.assertEqual(eres[2], "txv")
+
+            # CB-5: Buffer protocol (memoryview / bytearray) stores exact bytes,
+            # rejects None / bool / arbitrary objects with TypeError,
+            # and pins bytearray so concurrent resize raises BufferError instead of UAF.
+            mv = memoryview(b"hello")[1:4]
+            self.assertTrue(conn.set("pcb5:mv", mv))
+            self.assertEqual(conn.get_bytes("pcb5:mv"), b"ell")
+
+            ba = bytearray(b"mutable-val")
+            self.assertTrue(conn.set("pcb5:ba", ba))
+            self.assertEqual(conn.get_bytes("pcb5:ba"), b"mutable-val")
+
+            for bad in (None, True, False, object(), [1, 2], {"a": 1}):
+                with self.assertRaises(TypeError, msg=f"CB-5 expected TypeError for {bad!r}"):
+                    conn.set("pcb5:bad", bad)  # type: ignore[arg-type]
+                with self.assertRaises(TypeError, msg=f"CB-5 execute expected TypeError for {bad!r}"):
+                    conn.execute("ECHO", bad)  # type: ignore[arg-type]
+
+            # Pinning test: while SET is delayed on the server (GIL released in C),
+            # another thread trying to resize the bytearray must hit BufferError.
+            conn.execute("FAKE", "DELAY_REPLY", "180", "SET")
+            pinned_buf = bytearray(b"X" * 4096)
+            resize_errors: list[BaseException] = []
+            started = threading.Event()
+
+            def _resizer() -> None:
+                started.wait(timeout=2.0)
+                time.sleep(0.03)
+                try:
+                    pinned_buf.extend(b"Y" * 65536)
+                except BaseException as exc:
+                    resize_errors.append(exc)
+
+            th = threading.Thread(target=_resizer)
+            th.start()
+            started.set()
+            self.assertTrue(conn.set("pcb5:pinned", pinned_buf))
+            th.join(timeout=2.0)
+            self.assertEqual(conn.get_bytes("pcb5:pinned"), b"X" * 4096)
+            self.assertTrue(
+                len(resize_errors) == 1 and isinstance(resize_errors[0], BufferError),
+                f"CB-5 expected BufferError while bytearray pinned across GIL release, got {resize_errors!r}",
+            )
+
+        with zt.ValkeyRdmaClusterClient("127.0.0.1", self.port, opts) as cl:
+            with self.assertRaises(zt.ValkeyCommandError) as ctx:
+                cl.get("pcb3:list")
+            self.assertIn("WRONGTYPE", str(ctx.exception))
+            with self.assertRaises(zt.ValkeyCommandError) as ctx:
+                cl.incrby("pcb3:list", 1)
+            self.assertIn("WRONGTYPE", str(ctx.exception))
+
 
 class LiveRdmaIntegrationTests(unittest.TestCase):
     host: str | None = None

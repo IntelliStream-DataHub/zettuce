@@ -25,7 +25,7 @@ RETRY_NONE = _ext.RETRY_NONE
 RETRY_SAFE_ONLY = _ext.RETRY_SAFE_ONLY
 RETRY_ALWAYS = _ext.RETRY_ALWAYS
 
-BytesOrStr = Union[str, bytes, bytearray]
+BytesOrStr = Union[str, bytes, bytearray, memoryview]
 
 
 def is_available() -> bool:
@@ -349,6 +349,8 @@ class ValkeyRdmaConnection:
         eng = self._ensure_connected()
         try:
             return _ext.cmd_ping(eng)
+        except ValkeyCommandError:
+            raise
         except RdmaError:
             if self._can_retry_mid_flight(True) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
                 self.reconnect()
@@ -367,6 +369,8 @@ class ValkeyRdmaConnection:
         eng = self._ensure_connected()
         try:
             return _ext.cmd_get(eng, key, dec)
+        except ValkeyCommandError:
+            raise
         except RdmaError:
             if self._can_retry_mid_flight(True) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
                 self.reconnect()
@@ -395,6 +399,8 @@ class ValkeyRdmaConnection:
         eng = self._ensure_connected()
         try:
             return bool(_ext.cmd_set(eng, key, value, px_ms, flags))
+        except ValkeyCommandError:
+            raise
         except RdmaError:
             if self._can_retry_mid_flight(False) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
                 self.reconnect()

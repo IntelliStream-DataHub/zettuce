@@ -225,7 +225,7 @@ impl ClusterClient {
             ffi::VK_REPLY_NIL => Ok(None),
             ffi::VK_REPLY_ERROR => {
                 let msg = guard.error_string().unwrap_or_default();
-                Err(Error::Rdma(format!("cluster GET failed: {msg}")))
+                Err(Error::Server(msg))
             }
             ffi::VK_REPLY_STRING => {
                 let slice = if guard.0.str_len == 0 || guard.0.ptr.is_null() {
@@ -260,7 +260,7 @@ impl ClusterClient {
         let guard = self.exec_reply(kb, &[b"SET", kb, vb], "cluster SET failed")?;
         if guard.0.r#type == ffi::VK_REPLY_ERROR {
             let msg = guard.error_string().unwrap_or_default();
-            return Err(Error::Rdma(format!("cluster SET failed: {msg}")));
+            return Err(Error::Server(msg));
         }
         Ok(())
     }
@@ -270,7 +270,7 @@ impl ClusterClient {
         let guard = self.exec_reply(kb, &[b"DEL", kb], "cluster DEL failed")?;
         if guard.0.r#type == ffi::VK_REPLY_ERROR {
             let msg = guard.error_string().unwrap_or_default();
-            return Err(Error::Rdma(format!("cluster DEL failed: {msg}")));
+            return Err(Error::Server(msg));
         }
         Ok(guard.0.integer)
     }
@@ -285,7 +285,7 @@ impl ClusterClient {
         )?;
         if guard.0.r#type == ffi::VK_REPLY_ERROR {
             let msg = guard.error_string().unwrap_or_default();
-            return Err(Error::Rdma(format!("cluster INCRBY failed: {msg}")));
+            return Err(Error::Server(msg));
         }
         Ok(guard.0.integer)
     }

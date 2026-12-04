@@ -61,6 +61,8 @@ public final class RdmaNative {
 
     public static final int UNAVAIL = -5;
 
+    public static final int SERVER_ERR = -6;
+
     /*
      * Byte offsets into the 64-byte valkey_rdma_state_t header at offset 0 of every native valkey_rdma_conn_t handle. Keep
      * strictly synchronized with native/include/valkey_rdma_ffm.h.

@@ -1058,9 +1058,19 @@ public final class RdmaEngineNative {
 
     /**
      * Materialize a C {@code valkey_rdma_reply_t} struct into a Java value ({@code String}, {@code byte[]}, {@code Long},
-     * {@code Double}, {@code Boolean}, {@code List}, {@code Map}, or {@code null}).
+     * {@code Double}, {@code Boolean}, {@code List}, {@code Map}, {@code ValkeyCommandException} for nested errors, or
+     * {@code null}).
      */
     public static Object decodeReply(MemorySegment replySeg, long baseOffset, boolean rawBytes) {
+        return decodeReply(replySeg, baseOffset, rawBytes, true);
+    }
+
+    /**
+     * Materialize a C {@code valkey_rdma_reply_t} struct into a Java value. When {@code throwOnError} is {@code false}
+     * (used for pipelined batch entries and nested array/map/EXEC elements, CB-4), server error replies are returned as
+     * {@link ValkeyCommandException} instances rather than thrown so sibling results are preserved.
+     */
+    public static Object decodeReply(MemorySegment replySeg, long baseOffset, boolean rawBytes, boolean throwOnError) {
         int type = replySeg.get(ValueLayout.JAVA_INT, baseOffset + REPLY_OFF_TYPE);
         switch (type) {
             case REPLY_NIL:
@@ -1079,7 +1089,11 @@ public final class RdmaEngineNative {
             case REPLY_ERROR: {
                 int len = replySeg.get(ValueLayout.JAVA_INT, baseOffset + REPLY_OFF_LEN);
                 MemorySegment ptr = replySeg.get(ValueLayout.ADDRESS, baseOffset + REPLY_OFF_PTR);
-                throw new ValkeyCommandException(readString(ptr, len));
+                ValkeyCommandException ex = new ValkeyCommandException(readString(ptr, len));
+                if (throwOnError) {
+                    throw ex;
+                }
+                return ex;
             }
             case REPLY_ARRAY:
             case REPLY_PUSH: {
@@ -1089,7 +1103,7 @@ public final class RdmaEngineNative {
                     MemorySegment arrPtr = replySeg.get(ValueLayout.ADDRESS, baseOffset + REPLY_OFF_PTR)
                             .reinterpret(count * REPLY_SIZE);
                     for (int i = 0; i < count; i++) {
-                        list.add(decodeReply(arrPtr, i * REPLY_SIZE, rawBytes));
+                        list.add(decodeReply(arrPtr, i * REPLY_SIZE, rawBytes, false));
                     }
                 }
                 return list;
@@ -1101,8 +1115,8 @@ public final class RdmaEngineNative {
                     MemorySegment arrPtr = replySeg.get(ValueLayout.ADDRESS, baseOffset + REPLY_OFF_PTR)
                             .reinterpret((long) pairs * 2L * REPLY_SIZE);
                     for (int i = 0; i < pairs; i++) {
-                        Object k = decodeReply(arrPtr, (long) (i * 2) * REPLY_SIZE, rawBytes);
-                        Object v = decodeReply(arrPtr, (long) (i * 2 + 1) * REPLY_SIZE, rawBytes);
+                        Object k = decodeReply(arrPtr, (long) (i * 2) * REPLY_SIZE, rawBytes, false);
+                        Object v = decodeReply(arrPtr, (long) (i * 2 + 1) * REPLY_SIZE, rawBytes, false);
                         map.put(k, v);
                     }
                 }

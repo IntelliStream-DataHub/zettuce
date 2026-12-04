@@ -199,17 +199,25 @@ void valkey_rdma_buffer_free(void *ptr);
 
 /*-------------------------------------------------------------------------
  * Single-Call Fast Commands (1 FFM call = encode + RDMA RTT + decode)
+ *
+ * Error convention (CB-3):
+ *   - Server RESP error replies (e.g. WRONGTYPE, NOAUTH) populate
+ *     valkey_rdma_engine_last_error() and return VALKEY_RDMA_FFM_SERVER_ERR
+ *     (-6) while leaving the connection open and synchronized.
+ *   - Transport / protocol / timeout failures return other negative codes
+ *     (VALKEY_RDMA_FFM_ERR, _EOF, _TIMEOUT) and mark the connection dead.
  *-------------------------------------------------------------------------
  */
 
-/* Returns 0 on PONG, negative error code on failure. */
+/* Returns 0 on PONG, VALKEY_RDMA_FFM_SERVER_ERR on server error, or < 0 on transport failure. */
 int32_t valkey_rdma_cmd_ping(valkey_rdma_engine_t *eng);
 
 /*
  * valkey_rdma_cmd_get
  *      Execute GET <key>.
  *      Returns 1 if key exists (writing *out_ptr and *out_len), 0 if nil,
- *      or negative error code on transport/server error.
+ *      VALKEY_RDMA_FFM_SERVER_ERR on server error (connection stays usable),
+ *      or other negative error code on transport failure.
  */
 int32_t valkey_rdma_cmd_get(valkey_rdma_engine_t *eng,
                             const void *key,
@@ -221,7 +229,9 @@ int32_t valkey_rdma_cmd_get(valkey_rdma_engine_t *eng,
  * valkey_rdma_cmd_set
  *      Execute SET <key> <val> [PX <px_ms>] [NX|XX].
  *      px_ms == 0 means no expiry; px_ms < 0 returns VALKEY_RDMA_FFM_ERR.
- *      Returns 1 on OK, 0 on nil (NX/XX condition not met), or < 0 on error.
+ *      Returns 1 on OK, 0 on nil (NX/XX condition not met),
+ *      VALKEY_RDMA_FFM_SERVER_ERR on server error (connection stays usable),
+ *      or other negative error code on transport failure.
  */
 int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
                             const void *key,
@@ -231,19 +241,19 @@ int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
                             int64_t px_ms,
                             int32_t set_flags);
 
-/* Returns deleted count (0 or 1), or < 0 on error. */
+/* Returns deleted count (0 or 1), VALKEY_RDMA_FFM_SERVER_ERR on server error, or < 0. */
 int32_t valkey_rdma_cmd_del(valkey_rdma_engine_t *eng,
                             const void *key,
                             uint32_t key_len);
 
-/* Execute INCRBY <key> <delta>. Returns 0 on success (*out_val set), or < 0. */
+/* Execute INCRBY <key> <delta>. Returns 0 on success (*out_val set), VALKEY_RDMA_FFM_SERVER_ERR on server error, or < 0. */
 int32_t valkey_rdma_cmd_incrby(valkey_rdma_engine_t *eng,
                                const void *key,
                                uint32_t key_len,
                                int64_t delta,
                                int64_t *out_val);
 
-/* Execute HGET <key> <field>. Returns 1 found, 0 nil, or < 0 on error. */
+/* Execute HGET <key> <field>. Returns 1 found, 0 nil, VALKEY_RDMA_FFM_SERVER_ERR on server error, or < 0. */
 int32_t valkey_rdma_cmd_hget(valkey_rdma_engine_t *eng,
                              const void *key,
                              uint32_t key_len,
@@ -252,7 +262,7 @@ int32_t valkey_rdma_cmd_hget(valkey_rdma_engine_t *eng,
                              const void **out_ptr,
                              uint32_t *out_len);
 
-/* Execute HSET <key> <field> <val>. Returns added count (0/1), or < 0. */
+/* Execute HSET <key> <field> <val>. Returns added count (0/1), VALKEY_RDMA_FFM_SERVER_ERR on server error, or < 0. */
 int32_t valkey_rdma_cmd_hset(valkey_rdma_engine_t *eng,
                              const void *key,
                              uint32_t key_len,

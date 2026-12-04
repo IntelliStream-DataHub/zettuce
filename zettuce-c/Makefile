@@ -31,7 +31,7 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 LIB_SRCS := src/valkey_rdma_ffm.c src/valkey_rdma_resp.c src/valkey_rdma_cluster.c src/valkey_rdma_pubsub.c
-LIB_HDRS := include/zettuce.h include/valkey_rdma_ffm.h include/valkey_rdma_resp.h include/valkey_rdma_cluster.h include/valkey_rdma_pubsub.h include/rdma_cma_compat.h
+LIB_HDRS := include/zettuce.h include/valkey_rdma_ffm.h include/valkey_rdma_resp.h include/valkey_rdma_cluster.h include/valkey_rdma_pubsub.h include/rdma_cma_compat.h src/valkey_rdma_internal.h
 
 $(LIB_TARGET): $(LIB_SRCS) $(LIB_HDRS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(LIB_SRCS) $(LDFLAGS)

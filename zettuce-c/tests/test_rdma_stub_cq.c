@@ -260,6 +260,25 @@ static void test_stub_cq_interrupt_wakes_rx_wait_lc1(void) {
     printf("  [PASS] test_stub_cq_interrupt_wakes_rx_wait_lc1 (%lld ms)\n", (long long)elapsed);
 }
 
+static void test_stub_cq_poll_zero_timeout_cb2(void) {
+    /*
+     * CB-2 regression: timeout_ms == 0 must perform a single non-blocking poll
+     * and return 0 immediately without spinning for io_timeout_ms.
+     */
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 64, 5000) == 0, "rdma_stub_init");
+
+    int64_t t0 = monotonic_ms();
+    int64_t rc = wait_rx_bytes(ctx.eng, 0, 0);
+    int64_t elapsed = monotonic_ms() - t0;
+
+    CHECK(rc == 0, "CB-2 wait_rx_bytes(0, 0) must return 0");
+    CHECK(elapsed < 100, "CB-2 wait_rx_bytes(0, 0) must not spin for io_timeout_ms");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_poll_zero_timeout_cb2 (%lld ms)\n", (long long)elapsed);
+}
+
 int main(void) {
     printf("=== Zettuce RDMA Stub CQ Read-Path Test Suite (TH-2) ===\n");
     test_stub_cq_tiny_chunks_and_wraps();
@@ -270,6 +289,7 @@ int main(void) {
     test_stub_cq_exact_wrap_nested_array_ce10();
     test_stub_cq_reject_oversized_remote_tx_ce10();
     test_stub_cq_interrupt_wakes_rx_wait_lc1();
+    test_stub_cq_poll_zero_timeout_cb2();
     printf("=== RDMA STUB CQ SUITE PASSED ===\n");
     return 0;
 }

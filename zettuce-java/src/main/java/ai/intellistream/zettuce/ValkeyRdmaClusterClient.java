@@ -152,7 +152,7 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
                     return null;
                 }
                 if (type == RdmaEngineNative.REPLY_ERROR) {
-                    throw new RdmaException("Cluster GET failed: " + RdmaEngineNative.readReplyError(replySlot));
+                    throw new ValkeyCommandException(RdmaEngineNative.readReplyError(replySlot));
                 }
                 if (type != RdmaEngineNative.REPLY_STRING) {
                     throw new RdmaException("Cluster GET failed: unexpected reply type " + type);
@@ -200,7 +200,7 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
                     return false;
                 }
                 if (type == RdmaEngineNative.REPLY_ERROR) {
-                    throw new RdmaException("Cluster SET failed: " + RdmaEngineNative.readReplyError(replySlot));
+                    throw new ValkeyCommandException(RdmaEngineNative.readReplyError(replySlot));
                 }
                 return true;
             } finally {
@@ -219,7 +219,7 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             try {
                 int type = replySlot.get(ValueLayout.JAVA_INT, RdmaEngineNative.REPLY_OFF_TYPE);
                 if (type == RdmaEngineNative.REPLY_ERROR) {
-                    throw new RdmaException("Cluster DEL failed: " + RdmaEngineNative.readReplyError(replySlot));
+                    throw new ValkeyCommandException(RdmaEngineNative.readReplyError(replySlot));
                 }
                 return replySlot.get(ValueLayout.JAVA_LONG, RdmaEngineNative.REPLY_OFF_INT);
             } finally {
@@ -239,7 +239,7 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             try {
                 int type = replySlot.get(ValueLayout.JAVA_INT, RdmaEngineNative.REPLY_OFF_TYPE);
                 if (type == RdmaEngineNative.REPLY_ERROR) {
-                    throw new RdmaException("Cluster INCRBY failed: " + RdmaEngineNative.readReplyError(replySlot));
+                    throw new ValkeyCommandException(RdmaEngineNative.readReplyError(replySlot));
                 }
                 return replySlot.get(ValueLayout.JAVA_LONG, RdmaEngineNative.REPLY_OFF_INT);
             } finally {

@@ -49,6 +49,7 @@ public class ZettuceAccuracyTests {
         testPhase4LifecycleAndBatches();
         testPhase5Security();
         testPhase6Pools();
+        testPhase7ClientBugs();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -1178,6 +1179,270 @@ public class ZettuceAccuracyTests {
             stopServer(fakeSrv);
         }
         System.out.println("  [PASS] testPhase6Pools (PL-1, PL-2, PL-4)");
+    }
+
+    private static void testPhase7ClientBugs() throws Exception {
+        int[] portBox = new int[1];
+        Process fakeSrv = startFakeRespServer(portBox);
+        int port = portBox[0];
+        try {
+            // CB-1 & CB-2: Native Pub/Sub pre-ack message buffering + zero-timeout poll
+            if (Zettuce.isNativeAvailable()) {
+                RdmaConnectionOptions tcpOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .build();
+                try (ValkeyRdmaConnection ctl = Zettuce.connect("127.0.0.1", port, tcpOpts)) {
+                    ctl.execute("FAKE", "PUBSUB_MSG_BEFORE_ACK", "jcb1:ch", "j-pre-ack");
+                }
+                try (ValkeyRdmaPubSub ps = ValkeyRdmaPubSub.connect("127.0.0.1", port, tcpOpts)) {
+                    ps.subscribe("jcb1:ch");
+                    ValkeyRdmaPubSub.PubSubMessage msg = ps.poll(0);
+                    check("CB-1 Java poll(0) returned buffered pre-ack message",
+                            msg != null && msg.kind() == RdmaEngineNative.PUBSUB_MESSAGE
+                                    && "jcb1:ch".equals(msg.channel()) && "j-pre-ack".equals(msg.payload()));
+                    long t0 = System.nanoTime();
+                    ValkeyRdmaPubSub.PubSubMessage empty = ps.poll(0);
+                    long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+                    check("CB-2 Java empty poll(0) returned null", empty == null);
+                    check("CB-2 Java poll(0) returned promptly (" + elapsedMs + "ms)", elapsedMs < 200);
+                }
+
+                // Run shared contract test on native C engine first
+                runPhase7BackendContractTest(port, false);
+            }
+
+            // Always run identical contract test on pure-Java fallback (CB-3, CB-4, CB-6)
+            runPhase7BackendContractTest(port, true);
+        } finally {
+            stopServer(fakeSrv);
+        }
+        System.out.println("  [PASS] testPhase7ClientBugs (CB-1, CB-2, CB-3, CB-4, CB-6 native + Java fallback)");
+    }
+
+    private static void runPhase7BackendContractTest(int port, boolean forceJavaFallback) throws Exception {
+        String tag = forceJavaFallback ? "java-fallback" : "native";
+        String prev = System.getProperty("zettuce.force.java.fallback");
+        if (forceJavaFallback) {
+            System.setProperty("zettuce.force.java.fallback", "true");
+        } else {
+            System.clearProperty("zettuce.force.java.fallback");
+        }
+        try {
+            RdmaConnectionOptions tcpOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(2))
+                    .build();
+
+            // CB-3 & CB-4: WRONGTYPE throws ValkeyCommandException on typed commands,
+            // and returns ValkeyCommandException entries in batch & MULTI/EXEC without aborting sibling replies.
+            try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", port, tcpOpts)) {
+                String listKey = "cb3:" + tag + ":list";
+                c.del(listKey);
+                c.execute("LPUSH", listKey, "v1");
+
+                boolean getWrongType = false;
+                try {
+                    c.get(listKey);
+                } catch (ValkeyCommandException expected) {
+                    getWrongType = expected.getMessage().contains("WRONGTYPE");
+                }
+                check("CB-3 [" + tag + "] get(list) throws ValkeyCommandException", getWrongType);
+
+                boolean incrWrongType = false;
+                try {
+                    c.incrBy(listKey, 1);
+                } catch (ValkeyCommandException expected) {
+                    incrWrongType = expected.getMessage().contains("WRONGTYPE");
+                }
+                check("CB-3 [" + tag + "] incrBy(list) throws ValkeyCommandException", incrWrongType);
+
+                boolean hgetWrongType = false;
+                try {
+                    c.hget(listKey, "f");
+                } catch (ValkeyCommandException expected) {
+                    hgetWrongType = expected.getMessage().contains("WRONGTYPE");
+                }
+                check("CB-3 [" + tag + "] hget(list) throws ValkeyCommandException", hgetWrongType);
+                check("CB-3 [" + tag + "] connection remains healthy after WRONGTYPE", "PONG".equals(c.ping()));
+
+                // CB-4: Batch with embedded WRONGTYPE preserves all sibling replies
+                ValkeyRdmaBatch b = c.batch();
+                b.set("cb4:" + tag + ":k1", "val1")
+                        .command("INCR", listKey)
+                        .get("cb4:" + tag + ":k1");
+                List<Object> batchRes = b.execute();
+                check("CB-4 [" + tag + "] batch returned all 3 replies", batchRes.size() == 3);
+                check("CB-4 [" + tag + "] batch[0] == OK", "OK".equals(batchRes.get(0)));
+                check("CB-4 [" + tag + "] batch[1] is ValkeyCommandException",
+                        batchRes.get(1) instanceof ValkeyCommandException ex
+                                && ex.getMessage().contains("WRONGTYPE"));
+                check("CB-4 [" + tag + "] batch[2] == val1", "val1".equals(batchRes.get(2)));
+
+                // CB-4: MULTI/EXEC with embedded WRONGTYPE preserves all sibling replies
+                c.multi();
+                c.execute("SET", "cb4:" + tag + ":txk", "txv");
+                c.execute("INCR", listKey);
+                c.execute("GET", "cb4:" + tag + ":txk");
+                List<Object> execRes = c.exec();
+                check("CB-4 [" + tag + "] EXEC returned all 3 replies", execRes.size() == 3);
+                check("CB-4 [" + tag + "] EXEC[0] == OK", "OK".equals(execRes.get(0)));
+                check("CB-4 [" + tag + "] EXEC[1] is ValkeyCommandException",
+                        execRes.get(1) instanceof ValkeyCommandException ex
+                                && ex.getMessage().contains("WRONGTYPE"));
+                check("CB-4 [" + tag + "] EXEC[2] == txv", "txv".equals(execRes.get(2)));
+
+                // CB-6 (1): Dynamic SELECT DB is remembered across reconnect, while DISCARDed
+                // or WATCH-aborted MULTI SELECTs must NOT leak into reconnect replay.
+                c.set("cb6:" + tag + ":db0key", "in-db-0");
+
+                c.multi();
+                c.execute("SELECT", "5");
+                c.discard();
+                c.reconnect();
+                check("CB-6 [" + tag + "] DISCARDed MULTI SELECT 5 did not pollute reconnect DB",
+                        "in-db-0".equals(c.get("cb6:" + tag + ":db0key")));
+
+                c.execute("WATCH", "cb6:" + tag + ":db0key");
+                try (ValkeyRdmaConnection other = Zettuce.connect("127.0.0.1", port, tcpOpts)) {
+                    other.set("cb6:" + tag + ":db0key", "modified-by-other");
+                }
+                c.multi();
+                c.execute("SELECT", "5");
+                List<Object> abortedExec = c.exec();
+                check("CB-6 [" + tag + "] WATCH-aborted EXEC returned null", abortedExec == null);
+                c.reconnect();
+                check("CB-6 [" + tag + "] WATCH-aborted MULTI SELECT 5 did not pollute reconnect DB",
+                        "modified-by-other".equals(c.get("cb6:" + tag + ":db0key")));
+
+                c.multi();
+                c.execute("SELECT", "2");
+                List<Object> committedSel = c.exec();
+                check("CB-6 [" + tag + "] committed MULTI SELECT 2 succeeded",
+                        committedSel != null && committedSel.size() == 1 && "OK".equals(committedSel.get(0)));
+                c.set("cb6:" + tag + ":db2key", "in-db-2");
+                c.reconnect();
+                check("CB-6 [" + tag + "] committed MULTI SELECT 2 replayed after reconnect",
+                        "in-db-2".equals(c.get("cb6:" + tag + ":db2key")));
+
+                c.execute("HELLO", "3", "SETNAME", "cb6-hello-" + tag);
+                c.reconnect();
+                check("CB-6 [" + tag + "] HELLO SETNAME replayed after reconnect",
+                        ("cb6-hello-" + tag).equals(c.execute("CLIENT", "GETNAME")));
+            }
+
+            if (!forceJavaFallback) {
+                try (ValkeyRdmaClusterClient cl = ValkeyRdmaClusterClient.connect("127.0.0.1", port, tcpOpts)) {
+                    boolean clGetErr = false;
+                    try {
+                        cl.get("cb3:native:list");
+                    } catch (ValkeyCommandException expected) {
+                        clGetErr = expected.getMessage().contains("WRONGTYPE");
+                    }
+                    check("CB-3 [cluster] get(list) throws ValkeyCommandException", clGetErr);
+
+                    boolean clIncrErr = false;
+                    try {
+                        cl.incrBy("cb3:native:list", 1);
+                    } catch (ValkeyCommandException expected) {
+                        clIncrErr = expected.getMessage().contains("WRONGTYPE");
+                    }
+                    check("CB-3 [cluster] incrBy(list) throws ValkeyCommandException", clIncrErr);
+                }
+            }
+
+            // CB-6 (2): Hostile RESP replies (huge array, huge bulk, bad int, deep nesting) never OOM
+            // or leak raw NumberFormatException and always close the connection.
+            StringBuilder deepNested = new StringBuilder();
+            for (int d = 0; d < 72; d++) {
+                deepNested.append("*1\r\n");
+            }
+            deepNested.append("+leaf\r\n");
+            String[][] hostileCases = new String[][] {
+                    // Truncated headers need server CLOSE so we verify no OOM without waiting ioTimeout;
+                    // syntax/depth errors keep the socket open so !c.isOpen() proves client-side close.
+                    { "*2000000000\r\n", "CLOSE" },
+                    { "$536870912\r\n", "CLOSE" },
+                    { ":notanint\r\n", "" },
+                    { deepNested.toString(), "" }
+            };
+            RdmaConnectionOptions noRetryOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(1))
+                    .build();
+            for (int i = 0; i < hostileCases.length; i++) {
+                try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", port, noRetryOpts)) {
+                    c.setAutoReconnect(false);
+                    if (hostileCases[i][1].isEmpty()) {
+                        c.execute("FAKE", "RAW_REPLY", hostileCases[i][0], "PING");
+                    } else {
+                        c.execute("FAKE", "RAW_REPLY", hostileCases[i][0], "PING", hostileCases[i][1]);
+                    }
+                    boolean gotRdmaEx = false;
+                    try {
+                        c.ping();
+                    } catch (ValkeyCommandException unexpected) {
+                        throw new AssertionError("Hostile reply #" + i + " should throw RdmaException, not ValkeyCommandException", unexpected);
+                    } catch (RdmaException expected) {
+                        gotRdmaEx = true;
+                    }
+                    check("CB-6 [" + tag + "] hostile payload #" + i + " threw RdmaException", gotRdmaEx);
+                    check("CB-6 [" + tag + "] hostile payload #" + i + " closed connection", !c.isOpen());
+                }
+            }
+
+            // CB-6 (3): AF_UNIX socket honors ioTimeout instead of hanging forever
+            Path sockPath = Files.createTempDirectory("zettuce-cb6-uds").resolve("silent.sock");
+            java.net.UnixDomainSocketAddress udsAddr = java.net.UnixDomainSocketAddress.of(sockPath);
+            try (java.nio.channels.ServerSocketChannel ssc =
+                    java.nio.channels.ServerSocketChannel.open(java.net.StandardProtocolFamily.UNIX)) {
+                ssc.bind(udsAddr);
+                List<java.nio.channels.SocketChannel> accepted = Collections.synchronizedList(new ArrayList<>());
+                Thread acceptor = new Thread(() -> {
+                    try {
+                        accepted.add(ssc.accept());
+                    } catch (Exception ignored) {
+                    }
+                });
+                acceptor.setDaemon(true);
+                acceptor.start();
+
+                RdmaConnectionOptions udsOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.UNIX)
+                        .ioTimeout(Duration.ofMillis(200))
+                        .connectTimeout(Duration.ofSeconds(1))
+                        .build();
+                try (ValkeyRdmaConnection uds = Zettuce.connect(sockPath.toString(), 0, udsOpts)) {
+                    uds.setAutoReconnect(false);
+                    long t0 = System.nanoTime();
+                    boolean timedOut = false;
+                    try {
+                        uds.ping();
+                    } catch (RdmaException expected) {
+                        timedOut = true;
+                    }
+                    long dtMs = (System.nanoTime() - t0) / 1_000_000L;
+                    check("CB-6 [" + tag + "] AF_UNIX silent peer timed out with RdmaException", timedOut);
+                    check("CB-6 [" + tag + "] AF_UNIX timeout bounded (" + dtMs + "ms)", dtMs >= 100 && dtMs < 1500);
+                } finally {
+                    for (java.nio.channels.SocketChannel ch : accepted) {
+                        try {
+                            ch.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            } finally {
+                Files.deleteIfExists(sockPath);
+                Files.deleteIfExists(sockPath.getParent());
+            }
+        } finally {
+            if (prev == null) {
+                System.clearProperty("zettuce.force.java.fallback");
+            } else {
+                System.setProperty("zettuce.force.java.fallback", prev);
+            }
+        }
     }
 
     private static long readVmRssKb() {

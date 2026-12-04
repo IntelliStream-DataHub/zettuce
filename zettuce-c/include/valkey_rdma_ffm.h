@@ -82,6 +82,7 @@ extern "C" {
 #define VALKEY_RDMA_FFM_TIMEOUT    -3
 #define VALKEY_RDMA_FFM_AGAIN      -4
 #define VALKEY_RDMA_FFM_UNAVAIL    -5
+#define VALKEY_RDMA_FFM_SERVER_ERR -6
 
 /* Default local RX Memory Region size (1 MiB, matching Valkey's rdma.c). */
 #define VALKEY_RDMA_DEFAULT_RX_LEN (1024U * 1024U)
