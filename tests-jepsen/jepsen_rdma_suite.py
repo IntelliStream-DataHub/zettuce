@@ -451,7 +451,13 @@ def scenario_cross_language_shared_state(host: str, port: int) -> None:
             py_conn.delete("xlang:cnt")
 
         # 2. Compile & run tiny Java & Rust cross-language worker programs concurrently with Python!
-        java_jar = ROOT / "zettuce-java" / "target" / "zettuce-java-0.9.2.jar"
+        import xml.etree.ElementTree as ET
+        pom_root = ET.parse(ROOT / "zettuce-java" / "pom.xml").getroot()
+        pom_ns = pom_root.tag.split("}")[0] + "}" if pom_root.tag.startswith("{") else ""
+        java_ver = (pom_root.findtext(f"{pom_ns}version") or "").strip()
+        assert java_ver, "Could not parse <version> from zettuce-java/pom.xml"
+        java_jar = ROOT / "zettuce-java" / "target" / f"zettuce-java-{java_ver}.jar"
+        assert java_jar.is_file(), f"Missing Java JAR {java_jar}; run `make java` first"
         java_src = Path("/tmp/ZettuceXlangWorker.java")
         java_src.write_text(
             """

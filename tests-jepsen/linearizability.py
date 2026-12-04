@@ -81,11 +81,13 @@ def verify_linearizability(
 
     for w_idx, win in enumerate(windows):
         n = len(win)
-        if n > max_window_ops:
-            # For huge concurrent windows, fall back to greedy minimal-end-time check with backtracking cap
-            ok, next_states = _check_window_large(win, reachable_states, step_fn)
-        else:
-            ok, next_states = _check_window_exact(win, reachable_states, step_fn)
+        ok, next_states, complete = _check_window_exact(win, reachable_states, step_fn)
+        if not complete:
+            # Exact search hit its state cap; fall back to bounded heuristic search
+            ok_lg, next_lg = _check_window_large(win, reachable_states, step_fn)
+            if ok_lg:
+                next_states = next_states | next_lg
+                ok = True
         if not ok or not next_states:
             return (
                 False,
@@ -100,7 +102,8 @@ def _check_window_exact(
     win: List[HistoryOp],
     start_states: Set[Any],
     step_fn: Callable[[Any, HistoryOp], Tuple[bool, Any]],
-) -> Tuple[bool, Set[Any]]:
+    max_states: int = 200_000,
+) -> Tuple[bool, Set[Any], bool]:
     n = len(win)
     # Precompute for each op i the bitmask of ops j that strictly precede i (j.complete_ns < i.invoke_ns)
     prereq = [0] * n
@@ -116,8 +119,12 @@ def _check_window_exact(
 
     end_states: Set[Any] = set()
     visited: Set[Tuple[int, Any]] = set()
+    budget = [max_states]
+    exhausted = [False]
 
     def dfs(done_mask: int, state: Any) -> None:
+        if exhausted[0]:
+            return
         if (done_mask & must_complete_mask) == must_complete_mask:
             end_states.add(state)
             # If all ops (including info) are done, stop expanding this branch
@@ -126,6 +133,10 @@ def _check_window_exact(
         key = (done_mask, state)
         if key in visited:
             return
+        if budget[0] <= 0:
+            exhausted[0] = True
+            return
+        budget[0] -= 1
         visited.add(key)
 
         # Real-time pruning: any remaining 'ok' op whose complete_ns is earlier than
@@ -156,7 +167,7 @@ def _check_window_exact(
     for st in start_states:
         dfs(0, st)
 
-    return bool(end_states), end_states
+    return bool(end_states), end_states, not exhausted[0]
 
 
 def _check_window_large(
@@ -294,6 +305,15 @@ def _self_test() -> None:
     assert ok
     ok, _ = verify_mutex_mutual_exclusion([(1, 10, 25), (2, 20, 30)])
     assert not ok, "Mutex verifier MUST detect overlapping leases!"
+
+    # 6. Wide (>24 op) chained window ending in two concurrent writes: BOTH end states must propagate!
+    wide_base = [HistoryOp(i % 2, i * 10, i * 10 + 15, "read", result=None) for i in range(28)]
+    wide_base.append(HistoryOp(2, 275, 300, "write", arg="A", result="OK"))
+    wide_base.append(HistoryOp(3, 280, 305, "write", arg="B", result="OK"))
+    for expected_end in ("A", "B"):
+        hist = wide_base + [HistoryOp(0, 400, 410, "read", result=expected_end)]
+        ok, msg = verify_linearizability(hist, None, register_step)
+        assert ok, f"Checker must propagate reachable end state {expected_end!r} across >24-op window: {msg}"
 
 
 if __name__ == "__main__":

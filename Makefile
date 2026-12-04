@@ -31,15 +31,15 @@ test-c:
 
 test-java: java
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
-		-cp zettuce-java/target/zettuce-java-0.9.2.jar:zettuce-java/target/test-classes \
+		-cp zettuce-java/target/zettuce-java-0.9.3.jar:zettuce-java/target/test-classes \
 		ai.intellistream.zettuce.ZettuceAccuracyTests
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
 		-Dzettuce.disable.rdma=true \
-		-cp zettuce-java/target/zettuce-java-0.9.2.jar:zettuce-java/target/test-classes \
+		-cp zettuce-java/target/zettuce-java-0.9.3.jar:zettuce-java/target/test-classes \
 		ai.intellistream.zettuce.ZettuceAccuracyTests
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
 		-Dos.name="Mac OS X" \
-		-cp zettuce-java/target/zettuce-java-0.9.2.jar:zettuce-java/target/test-classes \
+		-cp zettuce-java/target/zettuce-java-0.9.3.jar:zettuce-java/target/test-classes \
 		ai.intellistream.zettuce.ZettuceAccuracyTests
 
 test-rust: c
@@ -59,3 +59,4 @@ clean:
 	rm -rf zettuce-java/target zettuce-java/src/main/resources/META-INF
 	$(CARGO) clean --manifest-path zettuce-rs/Cargo.toml 2>/dev/null || rm -rf zettuce-rs/target
 	$(MAKE) -C py-zettuce clean
+	$(PYTHON) scripts/sync_c_sources.py --clean

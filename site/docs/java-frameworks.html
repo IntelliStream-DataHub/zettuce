@@ -62,7 +62,7 @@
 </ul>
 
 <div class="note">
-<p><strong>Required JVM flag (least-privilege JPMS vs. fat JAR):</strong> <code>zettuce-java</code> ships an explicit <code>module-info.java</code> (<code>ai.intellistream.zettuce</code>). For least privilege, keep <code>zettuce-java-0.9.2.jar</code> on <code>--module-path</code> (<code>-p</code>) and pass <code>--add-modules ai.intellistream.zettuce --enable-native-access=ai.intellistream.zettuce</code> so <em>only</em> Zettuce gets native FFM access (no other JAR on <code>-cp</code>). For single fat/shadow JARs, use <code>--enable-native-access=ALL-UNNAMED</code>. On RDMA hosts, also set <code>LimitMEMLOCK=infinity</code> (<code>ulimit -l unlimited</code>).</p>
+<p><strong>Required JVM flag (least-privilege JPMS vs. fat JAR):</strong> <code>zettuce-java</code> ships an explicit <code>module-info.java</code> (<code>ai.intellistream.zettuce</code>). For least privilege, keep <code>zettuce-java-0.9.3.jar</code> on <code>--module-path</code> (<code>-p</code>) and pass <code>--add-modules ai.intellistream.zettuce --enable-native-access=ai.intellistream.zettuce</code> so <em>only</em> Zettuce gets native FFM access (no other JAR on <code>-cp</code>). For single fat/shadow JARs, use <code>--enable-native-access=ALL-UNNAMED</code>. On RDMA hosts, also set <code>LimitMEMLOCK=infinity</code> (<code>ulimit -l unlimited</code>).</p>
 </div>
 
 <h2 id="sync-vs-async">Sync pool vs. async <code>CompletableFuture</code> overhead</h2>
@@ -600,10 +600,10 @@ RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
 
 ValkeyRdmaClusterClient cluster = ValkeyRdmaClusterClient.connect("10.99.99.41", 7001, opts);</code></pre>
 
-<p>Recommended production JVM flags for Spring Boot, Micronaut, and Quarkus on Linux (JDK 25). Placing <code>zettuce-java-0.9.2.jar</code> on <code>-p</code> restricts Panama FFM native access exclusively to <code>ai.intellistream.zettuce</code>:</p>
+<p>Recommended production JVM flags for Spring Boot, Micronaut, and Quarkus on Linux (JDK 25). Placing <code>zettuce-java-0.9.3.jar</code> on <code>-p</code> restricts Panama FFM native access exclusively to <code>ai.intellistream.zettuce</code>:</p>
 <pre><code class="language-sh"># Least-privilege JPMS launch (recommended: only ai.intellistream.zettuce gets native FFM access)
 java \
-  -p /opt/orders/mods/zettuce-java-0.9.2.jar \
+  -p /opt/orders/mods/zettuce-java-0.9.3.jar \
   --add-modules ai.intellistream.zettuce \
   --enable-native-access=ai.intellistream.zettuce \
   -XX:+UseZGC \
@@ -672,7 +672,7 @@ EnvironmentFile=-/etc/orders-svc/env
 # Least-privilege JPMS launch: only ai.intellistream.zettuce receives native FFM access.
 # -XX:+AlwaysPreTouch faults the entire Java heap onto NUMA node 1 during startup.
 ExecStart=/usr/lib/jvm/java-25/bin/java \
-  -p /opt/orders/mods/zettuce-java-0.9.2.jar \
+  -p /opt/orders/mods/zettuce-java-0.9.3.jar \
   --add-modules ai.intellistream.zettuce \
   --enable-native-access=ai.intellistream.zettuce \
   -XX:+UseZGC \

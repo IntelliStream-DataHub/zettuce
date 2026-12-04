@@ -49,8 +49,13 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     rm -rf "$TMP_DIR"
-    if [[ "$HAD_RS_VENDOR" -eq 0 && "$HAD_PY_VENDOR" -eq 0 ]]; then
-        python3 "$REPO_ROOT/scripts/sync_c_sources.py" --clean >/dev/null 2>&1 || true
+    if [[ "$HAD_RS_VENDOR" -eq 0 ]]; then
+        rm -rf "$REPO_ROOT/zettuce-rs/vendor/zettuce-c"
+        rmdir "$REPO_ROOT/zettuce-rs/vendor" 2>/dev/null || true
+    fi
+    if [[ "$HAD_PY_VENDOR" -eq 0 ]]; then
+        rm -rf "$REPO_ROOT/py-zettuce/vendor/zettuce-c"
+        rmdir "$REPO_ROOT/py-zettuce/vendor" 2>/dev/null || true
     fi
     rm -rf "$REPO_ROOT/py-zettuce/build" "$REPO_ROOT/py-zettuce"/*.egg-info
 }
@@ -175,6 +180,14 @@ mkdir -p "$TMP_DIR/py-dist"
 )
 SDIST_FILE="$(ls "$TMP_DIR"/py-dist/py*zettuce-*.tar.gz | head -n 1)"
 WHEEL_FILE="$(ls "$TMP_DIR"/py-dist/py*zettuce-*.whl | head -n 1)"
+
+python3 - "$WHEEL_FILE" <<'PYEOF'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    lic = [n for n in zf.namelist() if ".dist-info/" in n and n.endswith("/LICENSE")]
+    if not lic:
+        raise SystemExit(f"ERROR: wheel {sys.argv[1]} is missing Apache-2.0 LICENSE in .dist-info/: {zf.namelist()}")
+PYEOF
 
 verify_py_pkg() {
     local label="$1"

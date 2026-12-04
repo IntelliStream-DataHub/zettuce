@@ -55,12 +55,19 @@ fn main() {
     if let Ok(dir) = env::var("ZETTUCE_LIB_DIR").or_else(|_| env::var("VALKEY_RDMA_LIB_DIR")) {
         let lib_dir = PathBuf::from(&dir);
         let canon = lib_dir.canonicalize().unwrap_or(lib_dir);
+        println!("cargo:rerun-if-changed={}", canon.display());
         println!("cargo:rustc-link-search=native={}", canon.display());
-        if canon.join("libvalkey_rdma_ffm.a").is_file() {
+        let static_lib = canon.join("libvalkey_rdma_ffm.a");
+        if static_lib.is_file() {
+            println!("cargo:rerun-if-changed={}", static_lib.display());
             println!("cargo:rustc-link-lib=static=valkey_rdma_ffm");
             println!("cargo:rustc-link-lib=dl");
             println!("cargo:rustc-link-lib=pthread");
         } else {
+            let dylib = canon.join("libvalkey_rdma_ffm.so");
+            if dylib.is_file() {
+                println!("cargo:rerun-if-changed={}", dylib.display());
+            }
             println!("cargo:rustc-link-lib=dylib=valkey_rdma_ffm");
         }
         return;

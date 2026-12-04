@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (Hardening, Performance & Packaging Release)
+## 0.9.3 — Hardening, Performance & Packaging Release
 
 ### Behaviour & API Changes
 

@@ -85,7 +85,9 @@ print("PYTHON_CI_LIVE_OK")
 PY
 
 echo "=== 2/3 Java 22+ FFM live TCP (RESP2/3 + AUTO) & AF_UNIX ==="
-JAR="$(ls "$ROOT"/zettuce-java/target/zettuce-java-*.jar | grep -vE -- '-(sources|javadoc)\.jar$' | head -n 1)"
+JAVA_VER="$(python3 -c 'import xml.etree.ElementTree as ET, sys; r = ET.parse(sys.argv[1]).getroot(); ns = r.tag.split("}")[0] + "}" if r.tag.startswith("{") else ""; print((r.findtext(f"{ns}version") or "").strip())' "$ROOT/zettuce-java/pom.xml")"
+JAR="$ROOT/zettuce-java/target/zettuce-java-${JAVA_VER}.jar"
+test -f "$JAR"
 cat > "$TMPDIR_TEST/CiLiveTest.java" <<'JAVA'
 import ai.intellistream.zettuce.*;
 public class CiLiveTest {

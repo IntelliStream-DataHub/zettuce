@@ -66,9 +66,9 @@
 <pre><code class="language-xml">&lt;dependency&gt;
   &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
   &lt;artifactId&gt;zettuce-java&lt;/artifactId&gt;
-  &lt;version&gt;0.9.2&lt;/version&gt;
+  &lt;version&gt;0.9.3&lt;/version&gt;
 &lt;/dependency&gt;</code></pre>
-<p>Restrict Panama FFM native access exclusively to Zettuce by placing it on the module path (<code>-p zettuce-java-0.9.2.jar --add-modules ai.intellistream.zettuce --enable-native-access=ai.intellistream.zettuce</code>), or pass <code>--enable-native-access=ALL-UNNAMED</code> for classpath / fat-JAR launches.</p>
+<p>Restrict Panama FFM native access exclusively to Zettuce by placing it on the module path (<code>-p zettuce-java-0.9.3.jar --add-modules ai.intellistream.zettuce --enable-native-access=ai.intellistream.zettuce</code>), or pass <code>--enable-native-access=ALL-UNNAMED</code> for classpath / fat-JAR launches.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">
 <p>Requires Rust 1.75+. Zero runtime crate dependencies—<code>build.rs</code> compiles and statically links the bundled C11 <code>zettuce-c</code> engine with hidden symbol visibility (no external <code>.so</code> or rpath required). Add the dependency to <code>Cargo.toml</code>:</p>
