@@ -944,5 +944,156 @@ class LiveRdmaIntegrationTests(unittest.TestCase):
             self.assertEqual(conn.get("py:after_drop"), "alive")
 
 
+class TestTlsAndCredentialRotation(unittest.TestCase):
+    def test_tls_mtls_and_credential_rotation(self) -> None:
+        self.assertTrue(zt.is_tls_available())
+        import shutil
+        import tempfile
+        from fake_resp_server import FakeRespServer
+        from gen_test_certs import generate_certs
+
+        cert_dir = tempfile.mkdtemp(prefix="zettuce_py_tls_")
+        try:
+            certs = generate_certs(cert_dir)
+            with FakeRespServer(
+                tls_cert=certs["server_cert"],
+                tls_key=certs["server_key"],
+            ) as tls_srv, FakeRespServer(
+                tls_cert=certs["server_cert"],
+                tls_key=certs["server_key"],
+                tls_ca=certs["ca_cert"],
+            ) as mtls_srv:
+                mtls_srv.set_require_auth(b"py-pw-1", b"pyrot")
+                full_tls = zt.TlsOptions(
+                    ca_cert_file=certs["ca_cert"],
+                    verify_mode=zt.TLS_VERIFY_FULL,
+                    min_version=zt.TLS_VERSION_1_2,
+                )
+
+                # 1. Refuse cleartext RDMA when TLS is enabled
+                with self.assertRaises(zt.RdmaError):
+                    zt.ValkeyRdmaConnection("127.0.0.1", tls_srv.port, zt.RdmaOptions(transport=zt.TRANSPORT_RDMA, tls=full_tls))
+
+                # 2. IP SAN + AUTO -> TLS-TCP on tcp_fallback_port (even when primary port is closed)
+                import socket as _sock
+                with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _s:
+                    _s.bind(("127.0.0.1", 0))
+                    dead_port = _s.getsockname()[1]
+                with zt.ValkeyRdmaConnection(
+                    "127.0.0.1",
+                    dead_port,
+                    zt.RdmaOptions(transport=zt.TRANSPORT_AUTO, tcp_fallback_port=tls_srv.port, tls=full_tls),
+                ) as conn:
+                    self.assertTrue(conn.is_tls)
+                    self.assertTrue(conn.set("pytls:k", "v-tls"))
+                    conn.reconnect()
+                    self.assertEqual(conn.get("pytls:k"), "v-tls")
+
+                # 3. TLS 1.3 + DNS SNI ("localhost")
+                sni_tls = zt.TlsOptions(
+                    ca_cert_file=certs["ca_cert"],
+                    sni_host="localhost",
+                    min_version=zt.TLS_VERSION_1_3,
+                )
+                with zt.ValkeyRdmaConnection(
+                    "127.0.0.1", tls_srv.port, zt.RdmaOptions(transport=zt.TRANSPORT_TCP, tls=sni_tls)
+                ) as conn:
+                    self.assertEqual(conn.ping(), "PONG")
+
+                # 4. Wrong SNI fails FULL, passes CA
+                wrong_sni = zt.TlsOptions(ca_cert_file=certs["ca_cert"], sni_host="wrong.example.com")
+                with self.assertRaises(zt.RdmaError):
+                    zt.ValkeyRdmaConnection("127.0.0.1", tls_srv.port, zt.RdmaOptions(transport=zt.TRANSPORT_TCP, tls=wrong_sni))
+                with zt.ValkeyRdmaConnection(
+                    "127.0.0.1",
+                    tls_srv.port,
+                    zt.RdmaOptions(
+                        transport=zt.TRANSPORT_TCP,
+                        tls=zt.TlsOptions(ca_cert_file=certs["ca_cert"], sni_host="wrong.example.com", verify_mode=zt.TLS_VERIFY_CA),
+                    ),
+                ) as conn:
+                    self.assertEqual(conn.ping(), "PONG")
+
+                # 5. Untrusted CA fails FULL, passes NONE
+                with self.assertRaises(zt.RdmaError):
+                    zt.ValkeyRdmaConnection(
+                        "127.0.0.1",
+                        tls_srv.port,
+                        zt.RdmaOptions(transport=zt.TRANSPORT_TCP, tls=zt.TlsOptions(ca_cert_file=certs["other_ca_cert"])),
+                    )
+                with zt.ValkeyRdmaConnection(
+                    "127.0.0.1",
+                    tls_srv.port,
+                    zt.RdmaOptions(
+                        transport=zt.TRANSPORT_TCP,
+                        tls=zt.TlsOptions(ca_cert_file=certs["other_ca_cert"], verify_mode=zt.TLS_VERIFY_NONE),
+                    ),
+                ) as conn:
+                    self.assertEqual(conn.ping(), "PONG")
+
+                # 6. mTLS + dynamic credentials_provider rotation across reconnect, Cluster, Sentinel, and asyncio
+                mtls = zt.TlsOptions(
+                    ca_cert_file=certs["ca_cert"],
+                    client_cert_file=certs["client_cert"],
+                    client_key_file=certs["client_key"],
+                )
+                state = {"pw": "py-pw-1", "calls": 0}
+
+                def provider() -> zt.Credentials:
+                    state["calls"] += 1
+                    return zt.Credentials(username="pyrot", password=state["pw"])
+
+                rot_opts = zt.RdmaOptions(
+                    transport=zt.TRANSPORT_TCP,
+                    tls=mtls,
+                    credentials_provider=provider,
+                )
+                with zt.ValkeyRdmaConnection("127.0.0.1", mtls_srv.port, rot_opts) as mc:
+                    self.assertEqual(state["calls"], 1)
+                    self.assertTrue(mc.set("pyrot:k", "v1"))
+                    mtls_srv.set_require_auth(b"py-pw-2", b"pyrot")
+                    state["pw"] = "py-pw-2"
+                    mc.reconnect()
+                    self.assertEqual(state["calls"], 2)
+                    self.assertEqual(mc.get("pyrot:k"), "v1")
+
+                # Cluster & Sentinel over mTLS + credentials_provider
+                mtls_srv.set_cluster_slots([(0, 16383, b"127.0.0.1", mtls_srv.port)])
+                mtls_srv.set_sentinel_master(b"py-tls-m", b"127.0.0.1", mtls_srv.port)
+                with zt.ValkeyRdmaClusterClient("127.0.0.1", mtls_srv.port, rot_opts) as cl:
+                    self.assertTrue(cl.set("pycl:tls", "ok-cl"))
+                    self.assertEqual(cl.get("pycl:tls"), "ok-cl")
+
+                mhost, mport = zt.ValkeyRdmaSentinel.resolve_master(
+                    "127.0.0.1",
+                    mtls_srv.port,
+                    "py-tls-m",
+                    transport=zt.TRANSPORT_TCP,
+                    tls=mtls,
+                    credentials_provider=provider,
+                )
+                self.assertEqual((mhost, mport), ("127.0.0.1", mtls_srv.port))
+
+                # Asyncio connection over mTLS + credentials_provider
+                async def _run_async() -> None:
+                    async with await zt.AsyncValkeyRdmaConnection.connect("127.0.0.1", mtls_srv.port, rot_opts) as ac:
+                        self.assertEqual(await ac.get("pyrot:k"), "v1")
+
+                asyncio.run(_run_async())
+
+                # Exception in credentials_provider must fail cleanly as RdmaError
+                def bad_provider() -> zt.Credentials:
+                    raise RuntimeError("vault unreachable")
+
+                with self.assertRaises(zt.RdmaError):
+                    zt.ValkeyRdmaConnection(
+                        "127.0.0.1",
+                        mtls_srv.port,
+                        zt.RdmaOptions(transport=zt.TRANSPORT_TCP, tls=mtls, credentials_provider=bad_provider),
+                    )
+        finally:
+            shutil.rmtree(cert_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

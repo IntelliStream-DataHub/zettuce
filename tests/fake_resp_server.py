@@ -28,6 +28,7 @@ import os
 import selectors
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -104,6 +105,9 @@ class _ConnState:
         self.delayed_replies: List[Tuple[float, bytes, bool]] = []
         self.close_after_flush = False
         self.closed = False
+        self.tls_handshaking = False
+        self.tls_want_read = False
+        self.tls_want_write = False
 
     def queue_out(self, data: bytes) -> None:
         if not data:
@@ -215,11 +219,27 @@ class FakeRespServer:
         port: int = 0,
         unix_path: Optional[str] = None,
         backlog: int = 128,
+        tls_cert: Optional[str] = None,
+        tls_key: Optional[str] = None,
+        tls_ca: Optional[str] = None,
+        tls_min_version: Optional[str] = None,
     ):
         self.host = host
         self.port = port
         self.unix_path = unix_path
         self.backlog = backlog
+        self._ssl_ctx: Optional[ssl.SSLContext] = None
+        if tls_cert and tls_key:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+            if tls_ca:
+                ctx.load_verify_locations(cafile=tls_ca)
+                ctx.verify_mode = ssl.CERT_REQUIRED
+            if tls_min_version == "1.3":
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            elif tls_min_version == "1.2":
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            self._ssl_ctx = ctx
 
         self._sel = selectors.DefaultSelector()
         self._listen_sock: Optional[socket.socket] = None
@@ -403,10 +423,18 @@ class FakeRespServer:
         if st.closed:
             return
         events = 0
-        if now >= st.stall_read_until and not st.close_after_flush:
-            events |= selectors.EVENT_READ
-        if st.has_pending_out():
-            events |= selectors.EVENT_WRITE
+        if st.tls_handshaking:
+            if st.tls_want_write:
+                events |= selectors.EVENT_WRITE
+            if st.tls_want_read or events == 0:
+                events |= selectors.EVENT_READ
+        else:
+            if now >= st.stall_read_until and not st.close_after_flush:
+                events |= selectors.EVENT_READ
+            if st.has_pending_out() or st.tls_want_write:
+                events |= selectors.EVENT_WRITE
+            if st.tls_want_read:
+                events |= selectors.EVENT_READ
         try:
             key = self._sel.get_key(st.sock)
             if events == 0:
@@ -416,6 +444,24 @@ class FakeRespServer:
         except KeyError:
             if events != 0:
                 self._sel.register(st.sock, events, data=("conn", st))
+
+    def _drive_tls_handshake(self, st: _ConnState) -> bool:
+        st.tls_want_read = False
+        st.tls_want_write = False
+        try:
+            assert isinstance(st.sock, ssl.SSLSocket)
+            st.sock.do_handshake()
+            st.tls_handshaking = False
+            return True
+        except ssl.SSLWantReadError:
+            st.tls_want_read = True
+            return False
+        except ssl.SSLWantWriteError:
+            st.tls_want_write = True
+            return False
+        except (ssl.SSLError, OSError):
+            self._close_conn(st)
+            return False
 
     def _close_conn(self, st: _ConnState) -> None:
         if st.closed:
@@ -496,9 +542,14 @@ class FakeRespServer:
                     with self._lock:
                         if st.closed:
                             continue
+                        if st.tls_handshaking:
+                            if not self._drive_tls_handshake(st):
+                                if not st.closed:
+                                    self._update_interest(st, now)
+                                continue
                         if mask & selectors.EVENT_READ:
                             self._handle_read(st, now)
-                        if not st.closed and (mask & selectors.EVENT_WRITE):
+                        if not st.closed and ((mask & selectors.EVENT_WRITE) or st.has_pending_out()):
                             self._handle_write(st, now)
                         if not st.closed:
                             self._update_interest(st, now)
@@ -521,12 +572,28 @@ class FakeRespServer:
             with self._lock:
                 cid = self._next_conn_id
                 self._next_conn_id += 1
+                if self._ssl_ctx is not None:
+                    try:
+                        csock = self._ssl_ctx.wrap_socket(
+                            csock, server_side=True, do_handshake_on_connect=False
+                        )
+                    except (ssl.SSLError, OSError):
+                        try:
+                            csock.close()
+                        except OSError:
+                            pass
+                        continue
                 st = _ConnState(cid, csock)
+                if self._ssl_ctx is not None:
+                    st.tls_handshaking = True
                 if self.next_conn_stall_ms > 0:
                     st.stall_read_until = now + (self.next_conn_stall_ms / 1000.0)
                     self.next_conn_stall_ms = 0
                 self._conns[cid] = st
-                self._update_interest(st, now)
+                if st.tls_handshaking:
+                    self._drive_tls_handshake(st)
+                if not st.closed:
+                    self._update_interest(st, now)
 
     def _parse_buffered_commands(self, st: _ConnState, now: float) -> None:
         while not st.closed and not st.close_after_flush and now >= st.stall_read_until and st.stall_after_flush_ms == 0:
@@ -540,12 +607,18 @@ class FakeRespServer:
         st.compact_in()
 
     def _handle_read(self, st: _ConnState, now: float) -> None:
+        st.tls_want_write = False
         while now >= st.stall_read_until and st.stall_after_flush_ms == 0 and not st.closed and not st.close_after_flush:
             try:
                 chunk = st.sock.recv(262144)
+            except ssl.SSLWantReadError:
+                break
+            except ssl.SSLWantWriteError:
+                st.tls_want_write = True
+                break
             except BlockingIOError:
                 break
-            except OSError:
+            except (ssl.SSLError, OSError):
                 self._close_conn(st)
                 return
             if not chunk:
@@ -559,16 +632,26 @@ class FakeRespServer:
                 break
 
     def _handle_write(self, st: _ConnState, now: float) -> None:
+        st.tls_want_read = False
         while st.has_pending_out() and not st.closed:
             mv = memoryview(st.out_buf)
             view = mv[st.out_pos :]
             try:
                 sent = st.sock.send(view)
+            except ssl.SSLWantWriteError:
+                view.release()
+                mv.release()
+                break
+            except ssl.SSLWantReadError:
+                st.tls_want_read = True
+                view.release()
+                mv.release()
+                break
             except BlockingIOError:
                 view.release()
                 mv.release()
                 break
-            except OSError:
+            except (ssl.SSLError, OSError):
                 view.release()
                 mv.release()
                 self._close_conn(st)
@@ -1373,9 +1456,22 @@ def main() -> int:
     parser.add_argument("--unix", default=None)
     parser.add_argument("--backlog", type=int, default=128)
     parser.add_argument("--require-auth", default=None, help="password or user:password")
+    parser.add_argument("--tls-cert", default=None, help="server TLS certificate PEM")
+    parser.add_argument("--tls-key", default=None, help="server TLS private key PEM")
+    parser.add_argument("--tls-ca", default=None, help="CA cert PEM to require mTLS client certs")
+    parser.add_argument("--tls-min-version", default=None, choices=["1.2", "1.3"])
     args = parser.parse_args()
 
-    srv = FakeRespServer(host=args.host, port=args.port, unix_path=args.unix, backlog=args.backlog)
+    srv = FakeRespServer(
+        host=args.host,
+        port=args.port,
+        unix_path=args.unix,
+        backlog=args.backlog,
+        tls_cert=args.tls_cert,
+        tls_key=args.tls_key,
+        tls_ca=args.tls_ca,
+        tls_min_version=args.tls_min_version,
+    )
     if args.require_auth is not None:
         if ":" in args.require_auth:
             u, p = args.require_auth.split(":", 1)

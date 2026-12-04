@@ -62,6 +62,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -276,6 +277,194 @@ int32_t valkey_rdma_is_available(void) {
 }
 
 /*-------------------------------------------------------------------------
+ * Runtime OpenSSL dlopen Loader for TCP TLS/mTLS (TLS-1)
+ *
+ * Loads libssl.so.3 / libcrypto.so.3 (falling back to .so.1.1) lazily only
+ * when TLS is requested, keeping zero link-time OpenSSL dependency.
+ *-------------------------------------------------------------------------
+ */
+
+typedef struct vk_ssl_ctx_st vk_ssl_ctx_t;
+typedef struct vk_ssl_st vk_ssl_t;
+typedef struct vk_ssl_method_st vk_ssl_method_t;
+typedef struct vk_x509_verify_param_st vk_x509_verify_param_t;
+
+#define VK_SSL_FILETYPE_PEM                    1
+#define VK_SSL_VERIFY_NONE                     0x00
+#define VK_SSL_VERIFY_PEER                     0x01
+#define VK_SSL_CTRL_MODE                       33
+#define VK_SSL_CTRL_SET_TLSEXT_HOSTNAME        55
+#define VK_SSL_CTRL_SET_MIN_PROTO_VERSION      123
+#define VK_SSL_MODE_ENABLE_PARTIAL_WRITE       0x00000001L
+#define VK_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER 0x00000002L
+#define VK_TLSEXT_NAMETYPE_HOST_NAME           0L
+#define VK_SSL_ERROR_NONE                      0
+#define VK_SSL_ERROR_SSL                       1
+#define VK_SSL_ERROR_WANT_READ                 2
+#define VK_SSL_ERROR_WANT_WRITE                3
+#define VK_SSL_ERROR_SYSCALL                   5
+#define VK_SSL_ERROR_ZERO_RETURN               6
+
+typedef struct vk_tls_syms {
+    const vk_ssl_method_t *(*TLS_client_method)(void);
+    vk_ssl_ctx_t *(*SSL_CTX_new)(const vk_ssl_method_t *meth);
+    void (*SSL_CTX_free)(vk_ssl_ctx_t *ctx);
+    long (*SSL_CTX_ctrl)(vk_ssl_ctx_t *ctx, int cmd, long larg, void *parg);
+    void (*SSL_CTX_set_verify)(vk_ssl_ctx_t *ctx, int mode, int (*cb)(int, void *));
+    int (*SSL_CTX_set_default_verify_paths)(vk_ssl_ctx_t *ctx);
+    int (*SSL_CTX_load_verify_locations)(vk_ssl_ctx_t *ctx, const char *ca_file, const char *ca_path);
+    int (*SSL_CTX_use_certificate_chain_file)(vk_ssl_ctx_t *ctx, const char *file);
+    int (*SSL_CTX_use_PrivateKey_file)(vk_ssl_ctx_t *ctx, const char *file, int type);
+    void (*SSL_CTX_set_default_passwd_cb)(vk_ssl_ctx_t *ctx, int (*cb)(char *, int, int, void *));
+    int (*SSL_CTX_check_private_key)(const vk_ssl_ctx_t *ctx);
+    vk_ssl_t *(*SSL_new)(vk_ssl_ctx_t *ctx);
+    void (*SSL_free)(vk_ssl_t *ssl);
+    int (*SSL_set_fd)(vk_ssl_t *ssl, int fd);
+    long (*SSL_ctrl)(vk_ssl_t *ssl, int cmd, long larg, void *parg);
+    int (*SSL_set1_host)(vk_ssl_t *ssl, const char *hostname);
+    vk_x509_verify_param_t *(*SSL_get0_param)(vk_ssl_t *ssl);
+    int (*SSL_connect)(vk_ssl_t *ssl);
+    int (*SSL_read)(vk_ssl_t *ssl, void *buf, int num);
+    int (*SSL_write)(vk_ssl_t *ssl, const void *buf, int num);
+    int (*SSL_shutdown)(vk_ssl_t *ssl);
+    int (*SSL_get_error)(const vk_ssl_t *ssl, int ret_code);
+    int (*X509_VERIFY_PARAM_set1_ip_asc)(vk_x509_verify_param_t *param, const char *ipasc);
+    unsigned long (*ERR_get_error)(void);
+    void (*ERR_error_string_n)(unsigned long e, char *buf, size_t len);
+    void (*ERR_clear_error)(void);
+} vk_tls_syms_t;
+
+static pthread_mutex_t g_tls_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_tls_init_state = 0; /* 0 = uninitialized, 1 = loaded, -1 = unavailable */
+static void *g_libssl_handle = NULL;
+static void *g_libcrypto_handle = NULL;
+static vk_tls_syms_t g_tls;
+
+#define LOAD_TLS_SYM(handle, name)                                     \
+    do {                                                               \
+        void *sym__ = dlsym((handle), #name);                          \
+        if (!sym__) {                                                  \
+            goto fail;                                                 \
+        }                                                              \
+        memcpy(&g_tls.name, &sym__, sizeof(sym__));                    \
+    } while (0)
+
+static int32_t load_tls_libs_locked(void) {
+    if (g_tls_init_state == 1) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    if (g_tls_init_state == -1) {
+        return VALKEY_RDMA_FFM_UNAVAIL;
+    }
+
+    /* Always pair libssl and libcrypto from the same SONAME major version so
+     * structs (X509_VERIFY_PARAM*) and thread error queues never cross versions. */
+    static const struct {
+        const char *ssl;
+        const char *crypto;
+    } pairs[] = {
+        { "libssl.so.3", "libcrypto.so.3" },
+        { "libssl.so.1.1", "libcrypto.so.1.1" },
+        { "libssl.so", "libcrypto.so" },
+    };
+
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        void *hc = dlopen(pairs[i].crypto, RTLD_NOW | RTLD_LOCAL);
+        if (!hc) {
+            continue;
+        }
+        void *hs = dlopen(pairs[i].ssl, RTLD_NOW | RTLD_LOCAL);
+        if (!hs) {
+            dlclose(hc);
+            continue;
+        }
+        g_libcrypto_handle = hc;
+        g_libssl_handle = hs;
+        break;
+    }
+    if (!g_libssl_handle || !g_libcrypto_handle) {
+        goto fail;
+    }
+
+    LOAD_TLS_SYM(g_libssl_handle, TLS_client_method);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_new);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_free);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_ctrl);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_set_verify);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_set_default_verify_paths);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_load_verify_locations);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_use_certificate_chain_file);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_use_PrivateKey_file);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_set_default_passwd_cb);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_CTX_check_private_key);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_new);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_free);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_set_fd);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_ctrl);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_set1_host);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_get0_param);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_connect);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_read);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_write);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_shutdown);
+    LOAD_TLS_SYM(g_libssl_handle, SSL_get_error);
+    LOAD_TLS_SYM(g_libcrypto_handle, X509_VERIFY_PARAM_set1_ip_asc);
+    LOAD_TLS_SYM(g_libcrypto_handle, ERR_get_error);
+    LOAD_TLS_SYM(g_libcrypto_handle, ERR_error_string_n);
+    LOAD_TLS_SYM(g_libcrypto_handle, ERR_clear_error);
+
+    g_tls_init_state = 1;
+    return VALKEY_RDMA_FFM_OK;
+
+fail:
+    if (g_libssl_handle) {
+        dlclose(g_libssl_handle);
+        g_libssl_handle = NULL;
+    }
+    if (g_libcrypto_handle) {
+        dlclose(g_libcrypto_handle);
+        g_libcrypto_handle = NULL;
+    }
+    memset(&g_tls, 0, sizeof(g_tls));
+    g_tls_init_state = -1;
+    return VALKEY_RDMA_FFM_UNAVAIL;
+}
+
+#undef LOAD_TLS_SYM
+
+static int32_t ensure_tls_loaded(void) {
+    pthread_mutex_lock(&g_tls_init_mu);
+    int32_t rc = load_tls_libs_locked();
+    pthread_mutex_unlock(&g_tls_init_mu);
+    return rc;
+}
+
+int32_t valkey_rdma_tls_is_available(void) {
+    return ensure_tls_loaded() == VALKEY_RDMA_FFM_OK ? 1 : 0;
+}
+
+static void format_tls_error(char *out, size_t out_len, const char *prefix) {
+    unsigned long err = (g_tls_init_state == 1 && g_tls.ERR_get_error) ? g_tls.ERR_get_error() : 0UL;
+    if (err != 0UL && g_tls.ERR_error_string_n) {
+        char ossl_buf[192];
+        memset(ossl_buf, 0, sizeof(ossl_buf));
+        g_tls.ERR_error_string_n(err, ossl_buf, sizeof(ossl_buf));
+        snprintf(out, out_len, "%s: %s", prefix, ossl_buf);
+    } else {
+        snprintf(out, out_len, "%s", prefix);
+    }
+}
+
+static int is_ip_literal(const char *host) {
+    if (!host || host[0] == '\0') {
+        return 0;
+    }
+    struct in_addr a4;
+    struct in6_addr a6;
+    return inet_pton(AF_INET, host, &a4) == 1 || inet_pton(AF_INET6, host, &a6) == 1;
+}
+
+/*-------------------------------------------------------------------------
  * Per-Connection State (Hot/Cold Cache-Line Partitioned)
  *-------------------------------------------------------------------------
  */
@@ -328,6 +517,11 @@ struct valkey_rdma_conn {
     struct ibv_mr *recv_mr;
     valkey_rdma_cmd_t *cmd_buf;
     struct ibv_mr *cmd_mr;
+
+    /* Optional OpenSSL TLS state when connected over TLS-TCP (TLS-1). */
+    vk_ssl_ctx_t *ssl_ctx;
+    vk_ssl_t *ssl;
+    int tls_want_write;
 
     /* Pre-built receive WRs/SGEs indexed 0..VK_RDMA_MAX_WQE-1 (zero per-packet init). */
     struct ibv_recv_wr *recv_wrs;
@@ -1380,6 +1574,227 @@ static int is_unix_socket_host(const char *host, const char **out_path) {
     return 0;
 }
 
+/*
+ * Per-thread SIGPIPE suppression around OpenSSL BIO_s_socket calls.
+ * OpenSSL's socket BIO uses write(2) rather than send(..., MSG_NOSIGNAL), so a
+ * peer reset during SSL_connect/SSL_write/SSL_read/SSL_shutdown would otherwise
+ * kill host processes that have not globally ignored SIGPIPE. Blocking SIGPIPE
+ * per-thread and draining only a newly generated signal preserves host signal
+ * handlers and errno.
+ */
+typedef struct {
+    sigset_t old_mask;
+    int pending_before;
+    int active;
+} vk_sigpipe_guard_t;
+
+static void vk_sigpipe_suppress(vk_sigpipe_guard_t *g) {
+    g->active = 0;
+    g->pending_before = 0;
+    sigset_t pending;
+    if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) {
+        g->pending_before = 1;
+        return;
+    }
+    sigset_t block;
+    sigemptyset(&block);
+    sigaddset(&block, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &block, &g->old_mask) == 0) {
+        g->active = 1;
+    }
+}
+
+static void vk_sigpipe_restore(vk_sigpipe_guard_t *g) {
+    if (!g->active) return;
+    int saved_errno = errno;
+    if (!g->pending_before) {
+        sigset_t pending;
+        if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) {
+            sigset_t pipe_set;
+            sigemptyset(&pipe_set);
+            sigaddset(&pipe_set, SIGPIPE);
+            struct timespec zero = {0, 0};
+            (void)sigtimedwait(&pipe_set, NULL, &zero);
+        }
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &g->old_mask, NULL);
+    errno = saved_errno;
+}
+
+static int vk_tls_no_passphrase_cb(char *buf, int size, int rwflag, void *userdata) {
+    (void)buf;
+    (void)size;
+    (void)rwflag;
+    (void)userdata;
+    /* Never block on a controlling TTY prompt for encrypted client private keys. */
+    return -1;
+}
+
+static int32_t tls_setup_and_handshake(valkey_rdma_conn_t *conn,
+                                       const char *host,
+                                       const valkey_rdma_tls_config_t *tls_cfg,
+                                       int64_t deadline) {
+    if (ensure_tls_loaded() != VALKEY_RDMA_FFM_OK) {
+        conn_set_error(conn, "TLS: OpenSSL runtime (libssl.so.3 / libcrypto.so.3) not available");
+        return VALKEY_RDMA_FFM_UNAVAIL;
+    }
+
+    g_tls.ERR_clear_error();
+    const vk_ssl_method_t *meth = g_tls.TLS_client_method();
+    if (!meth) {
+        format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: TLS_client_method failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    vk_ssl_ctx_t *ctx = g_tls.SSL_CTX_new(meth);
+    if (!ctx) {
+        format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: SSL_CTX_new failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    conn->ssl_ctx = ctx;
+
+    int32_t min_ver = (tls_cfg->min_version > 0) ? tls_cfg->min_version : VK_TLS_VERSION_1_2;
+    if (min_ver != VK_TLS_VERSION_1_2 && min_ver != VK_TLS_VERSION_1_3) {
+        conn_set_error(conn, "TLS: unsupported min_version 0x%x (expected TLS 1.2 or 1.3)", min_ver);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (g_tls.SSL_CTX_ctrl(ctx, VK_SSL_CTRL_SET_MIN_PROTO_VERSION, (long)min_ver, NULL) != 1L) {
+        format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: set min protocol version failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    (void)g_tls.SSL_CTX_ctrl(
+        ctx, VK_SSL_CTRL_MODE,
+        VK_SSL_MODE_ENABLE_PARTIAL_WRITE | VK_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
+        NULL);
+
+    int32_t vmode = tls_cfg->verify_mode;
+    if (vmode != VK_TLS_VERIFY_FULL && vmode != VK_TLS_VERIFY_CA && vmode != VK_TLS_VERIFY_NONE) {
+        conn_set_error(conn, "TLS: invalid verify_mode %d", vmode);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (vmode == VK_TLS_VERIFY_NONE) {
+        g_tls.SSL_CTX_set_verify(ctx, VK_SSL_VERIFY_NONE, NULL);
+    } else {
+        g_tls.SSL_CTX_set_verify(ctx, VK_SSL_VERIFY_PEER, NULL);
+        const char *ca_file = (tls_cfg->ca_cert_file && tls_cfg->ca_cert_file[0]) ? tls_cfg->ca_cert_file : NULL;
+        const char *ca_dir = (tls_cfg->ca_cert_dir && tls_cfg->ca_cert_dir[0]) ? tls_cfg->ca_cert_dir : NULL;
+        if (ca_file || ca_dir) {
+            if (g_tls.SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) != 1) {
+                format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: failed to load CA certificates");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+        } else {
+            if (g_tls.SSL_CTX_set_default_verify_paths(ctx) != 1) {
+                format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: failed to load default CA store");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+        }
+    }
+
+    const char *cli_cert = (tls_cfg->client_cert_file && tls_cfg->client_cert_file[0]) ? tls_cfg->client_cert_file : NULL;
+    const char *cli_key = (tls_cfg->client_key_file && tls_cfg->client_key_file[0]) ? tls_cfg->client_key_file : NULL;
+    if (cli_cert || cli_key) {
+        if (!cli_cert || !cli_key) {
+            conn_set_error(conn, "TLS: mTLS requires both client_cert_file and client_key_file");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        if (g_tls.SSL_CTX_use_certificate_chain_file(ctx, cli_cert) != 1) {
+            format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: failed to load client certificate");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        g_tls.SSL_CTX_set_default_passwd_cb(ctx, vk_tls_no_passphrase_cb);
+        if (g_tls.SSL_CTX_use_PrivateKey_file(ctx, cli_key, VK_SSL_FILETYPE_PEM) != 1) {
+            format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: failed to load client private key");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        if (g_tls.SSL_CTX_check_private_key(ctx) != 1) {
+            format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: client private key does not match certificate");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+    }
+
+    vk_ssl_t *ssl = g_tls.SSL_new(ctx);
+    if (!ssl) {
+        format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: SSL_new failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    conn->ssl = ssl;
+
+    if (g_tls.SSL_set_fd(ssl, conn->tcp_fd) != 1) {
+        format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: SSL_set_fd failed");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+
+    const char *peer_name = (tls_cfg->sni_host && tls_cfg->sni_host[0]) ? tls_cfg->sni_host : host;
+    if (peer_name && peer_name[0]) {
+        int peer_is_ip = is_ip_literal(peer_name);
+        /* RFC 6066: SNI host_name extension must be a DNS hostname, not an IP literal. */
+        if (!peer_is_ip) {
+            if (g_tls.SSL_ctrl(ssl, VK_SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                               VK_TLSEXT_NAMETYPE_HOST_NAME, (void *)(uintptr_t)peer_name) != 1L) {
+                format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: failed to set SNI hostname");
+                return VALKEY_RDMA_FFM_ERR;
+            }
+        }
+        if (vmode == VK_TLS_VERIFY_FULL) {
+            if (peer_is_ip) {
+                vk_x509_verify_param_t *param = g_tls.SSL_get0_param(ssl);
+                if (!param || g_tls.X509_VERIFY_PARAM_set1_ip_asc(param, peer_name) != 1) {
+                    format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: failed to set IP verification target");
+                    return VALKEY_RDMA_FFM_ERR;
+                }
+            } else {
+                if (g_tls.SSL_set1_host(ssl, peer_name) != 1) {
+                    format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: failed to set hostname verification target");
+                    return VALKEY_RDMA_FFM_ERR;
+                }
+            }
+        }
+    }
+
+    for (;;) {
+        if (UNLIKELY(conn_is_interrupted(conn))) {
+            conn_set_error(conn, "TLS: handshake interrupted");
+            return VALKEY_RDMA_FFM_EOF;
+        }
+        g_tls.ERR_clear_error();
+        vk_sigpipe_guard_t spg;
+        vk_sigpipe_suppress(&spg);
+        int rc = g_tls.SSL_connect(ssl);
+        vk_sigpipe_restore(&spg);
+        if (rc == 1) {
+            return VALKEY_RDMA_FFM_OK;
+        }
+        int serr = g_tls.SSL_get_error(ssl, rc);
+        if (serr == VK_SSL_ERROR_WANT_READ || serr == VK_SSL_ERROR_WANT_WRITE) {
+            int64_t rem = deadline - monotonic_ms();
+            if (rem <= 0) {
+                conn_set_error(conn, "TLS: handshake timeout");
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            struct pollfd pfd;
+            pfd.fd = conn->tcp_fd;
+            pfd.events = (serr == VK_SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, (int)rem);
+            if (pr > 0 || (pr < 0 && errno == EINTR)) {
+                continue;
+            }
+            if (pr == 0) {
+                conn_set_error(conn, "TLS: handshake timeout");
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            conn_set_error(conn, "TLS: poll during handshake failed: %s", strerror(errno));
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        if (serr == VK_SSL_ERROR_SYSCALL && errno != 0) {
+            conn_set_error(conn, "TLS: handshake syscall failed: %s", strerror(errno));
+        } else {
+            format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: handshake failed");
+        }
+        return VALKEY_RDMA_FFM_ERR;
+    }
+}
+
 static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
                                                 int32_t port,
                                                 const char *src_addr,
@@ -1387,6 +1802,7 @@ static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
                                                 int32_t timeout_ms,
                                                 int32_t busy_poll,
                                                 int is_unix,
+                                                const valkey_rdma_tls_config_t *tls_cfg,
                                                 char *err_buf,
                                                 uint32_t err_buf_len) {
     const char *unix_path = NULL;
@@ -1605,6 +2021,16 @@ static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
     }
     conn->tcp_fd = fd;
 
+    if (tls_cfg && tls_cfg->enabled) {
+        if (is_unix) {
+            conn_set_error(conn, "TLS: not supported over UNIX domain sockets");
+            goto fail;
+        }
+        if (tls_setup_and_handshake(conn, host, tls_cfg, deadline) != VALKEY_RDMA_FFM_OK) {
+            goto fail;
+        }
+    }
+
     uint32_t rx_len = rx_buf_size > 0 ? rx_buf_size : VALKEY_RDMA_DEFAULT_RX_LEN;
     uint32_t tx_len = rx_len < (256U * 1024U) ? (256U * 1024U) : rx_len;
     if (posix_memalign((void **)&conn->send_buf, 64, tx_len) != 0 ||
@@ -1638,7 +2064,9 @@ static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
     }
 
 #if VK_HAVE_IO_URING
-    tcp_uring_init(conn);
+    if (!conn->ssl) {
+        tcp_uring_init(conn);
+    }
 #endif
 
     conn->state.connected = 1;
@@ -1671,6 +2099,76 @@ static int32_t tcp_tx_commit_timeout(valkey_rdma_conn_t *conn, uint32_t length, 
 
     const uint8_t *p = conn->send_buf + conn->state.tx_offset;
     uint32_t rem = length;
+    if (conn->ssl) {
+        while (rem > 0) {
+            if (UNLIKELY(conn_is_interrupted(conn))) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "connection interrupted");
+                return VALKEY_RDMA_FFM_EOF;
+            }
+            int chunk = (rem > (uint32_t)INT_MAX) ? INT_MAX : (int)rem;
+            g_tls.ERR_clear_error();
+            vk_sigpipe_guard_t spg;
+            vk_sigpipe_suppress(&spg);
+            int n = g_tls.SSL_write(conn->ssl, p, chunk);
+            vk_sigpipe_restore(&spg);
+            if (n > 0) {
+                p += (size_t)n;
+                rem -= (uint32_t)n;
+                continue;
+            }
+            int serr = g_tls.SSL_get_error(conn->ssl, n);
+            if (serr == VK_SSL_ERROR_WANT_WRITE || serr == VK_SSL_ERROR_WANT_READ) {
+                int64_t rem_ms = deadline - monotonic_ms();
+                if (rem_ms <= 0) {
+                    conn->state.connected = 0;
+                    conn_set_error(conn, "TLS: send timeout");
+                    return VALKEY_RDMA_FFM_TIMEOUT;
+                }
+                struct pollfd pfds[2];
+                pfds[0].fd = conn->tcp_fd;
+                pfds[0].events = (serr == VK_SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN;
+                pfds[0].revents = 0;
+                pfds[1].fd = conn->evfd;
+                pfds[1].events = POLLIN;
+                pfds[1].revents = 0;
+                int nfds = (conn->evfd >= 0) ? 2 : 1;
+                int pr = poll(pfds, (nfds_t)nfds, (int)rem_ms);
+                if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+                    eventfd_ack(conn->evfd);
+                }
+                if (UNLIKELY(conn_is_interrupted(conn))) {
+                    conn->state.connected = 0;
+                    conn_set_error(conn, "connection interrupted");
+                    return VALKEY_RDMA_FFM_EOF;
+                }
+                if (pr > 0 || (pr < 0 && errno == EINTR)) {
+                    continue;
+                }
+                if (pr == 0) {
+                    conn->state.connected = 0;
+                    conn_set_error(conn, "TLS: send timeout");
+                    return VALKEY_RDMA_FFM_TIMEOUT;
+                }
+            } else if (serr == VK_SSL_ERROR_SYSCALL && errno == EINTR) {
+                continue;
+            }
+            conn->state.connected = 0;
+            if (serr == VK_SSL_ERROR_ZERO_RETURN) {
+                conn_set_error(conn, "TLS: peer closed connection");
+            } else if (serr == VK_SSL_ERROR_SYSCALL && errno != 0) {
+                conn_set_error(conn, "TLS: send failed: %s", strerror(errno));
+            } else {
+                format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: send failed");
+            }
+            return VALKEY_RDMA_FFM_EOF;
+        }
+        conn->state.tx_offset = 0;
+        conn->m_tx_bytes += length;
+        conn->m_tx_ops++;
+        return VALKEY_RDMA_FFM_OK;
+    }
+
     while (rem > 0) {
         ssize_t n = send(conn->tcp_fd, p, rem, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) {
@@ -1744,27 +2242,71 @@ static int64_t tcp_rx_poll(valkey_rdma_conn_t *conn) {
     }
     uint32_t space = conn->state.recv_length - conn->state.rx_offset;
     if (space > 0 && conn->state.connected) {
-        for (;;) {
-            ssize_t n = recv(conn->tcp_fd, conn->recv_buf + conn->state.rx_offset, space, MSG_DONTWAIT);
-            if (n > 0) {
-                conn->state.rx_offset += (uint32_t)n;
-                conn->m_rx_bytes += (uint64_t)n;
-                break;
-            }
-            if (n == 0) {
+        if (conn->ssl) {
+            for (;;) {
+                int chunk = (space > (uint32_t)INT_MAX) ? INT_MAX : (int)space;
+                g_tls.ERR_clear_error();
+                vk_sigpipe_guard_t spg;
+                vk_sigpipe_suppress(&spg);
+                int n = g_tls.SSL_read(conn->ssl, conn->recv_buf + conn->state.rx_offset, chunk);
+                vk_sigpipe_restore(&spg);
+                if (n > 0) {
+                    conn->state.rx_offset += (uint32_t)n;
+                    conn->m_rx_bytes += (uint64_t)n;
+                    conn->tls_want_write = 0;
+                    break;
+                }
+                int serr = g_tls.SSL_get_error(conn->ssl, n);
+                if (serr == VK_SSL_ERROR_WANT_READ) {
+                    conn->tls_want_write = 0;
+                    break;
+                }
+                if (serr == VK_SSL_ERROR_WANT_WRITE) {
+                    conn->tls_want_write = 1;
+                    break;
+                }
+                if (serr == VK_SSL_ERROR_ZERO_RETURN) {
+                    conn->state.connected = 0;
+                    conn_set_error(conn, "TLS: peer closed connection");
+                    break;
+                }
+                if (serr == VK_SSL_ERROR_SYSCALL && errno == EINTR) {
+                    continue;
+                }
+                if (serr == VK_SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                }
                 conn->state.connected = 0;
-                conn_set_error(conn, "TCP: peer closed connection");
-                break;
+                if (serr == VK_SSL_ERROR_SYSCALL && errno != 0) {
+                    conn_set_error(conn, "TLS: recv failed: %s", strerror(errno));
+                } else {
+                    format_tls_error(conn->last_error, sizeof(conn->last_error), "TLS: recv failed");
+                }
+                return VALKEY_RDMA_FFM_EOF;
             }
-            if (errno == EINTR) {
-                continue;
+        } else {
+            for (;;) {
+                ssize_t n = recv(conn->tcp_fd, conn->recv_buf + conn->state.rx_offset, space, MSG_DONTWAIT);
+                if (n > 0) {
+                    conn->state.rx_offset += (uint32_t)n;
+                    conn->m_rx_bytes += (uint64_t)n;
+                    break;
+                }
+                if (n == 0) {
+                    conn->state.connected = 0;
+                    conn_set_error(conn, "TCP: peer closed connection");
+                    break;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                conn->state.connected = 0;
+                conn_set_error(conn, "TCP: recv failed: %s", strerror(errno));
+                return VALKEY_RDMA_FFM_EOF;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            }
-            conn->state.connected = 0;
-            conn_set_error(conn, "TCP: recv failed: %s", strerror(errno));
-            return VALKEY_RDMA_FFM_EOF;
         }
     }
     if (conn->state.recv_offset < conn->state.rx_offset) {
@@ -1864,27 +2406,63 @@ static int64_t tcp_rx_wait_more(valkey_rdma_conn_t *conn, uint32_t previous_avai
 #endif
 
     int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 30000);
+    if (conn->ssl) {
+        /* Drain any decrypted bytes already buffered in OpenSSL (SSL_pending) before sleeping. */
+        int64_t pre = tcp_rx_poll(conn);
+        if (pre < 0 || pre > (int64_t)previous_avail) {
+            return pre;
+        }
+        if (!conn->state.connected) {
+            return VALKEY_RDMA_FFM_EOF;
+        }
+    }
     for (;;) {
         int64_t rem = deadline - monotonic_ms();
         if (rem <= 0) {
             return VALKEY_RDMA_FFM_TIMEOUT;
         }
-        struct epoll_event evs[2];
-        int n = epoll_wait(conn->epoll_fd, evs, 2, (int)rem);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
+        if (conn->ssl && conn->tls_want_write) {
+            struct pollfd pfds[2];
+            pfds[0].fd = conn->tcp_fd;
+            pfds[0].events = POLLOUT | POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = conn->evfd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            int nfds = (conn->evfd >= 0) ? 2 : 1;
+            int pr = poll(pfds, (nfds_t)nfds, (int)rem);
+            if (pr < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                conn->state.connected = 0;
+                conn_set_error(conn, "TLS: poll failed: %s", strerror(errno));
+                return VALKEY_RDMA_FFM_ERR;
             }
-            conn->state.connected = 0;
-            conn_set_error(conn, "TCP: epoll_wait failed: %s", strerror(errno));
-            return VALKEY_RDMA_FFM_ERR;
-        }
-        if (n == 0) {
-            return VALKEY_RDMA_FFM_TIMEOUT;
-        }
-        for (int i = 0; i < n; i++) {
-            if (evs[i].data.fd == conn->evfd) {
+            if (pr == 0) {
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            if (nfds == 2 && (pfds[1].revents & POLLIN)) {
                 eventfd_ack(conn->evfd);
+            }
+        } else {
+            struct epoll_event evs[2];
+            int n = epoll_wait(conn->epoll_fd, evs, 2, (int)rem);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                conn->state.connected = 0;
+                conn_set_error(conn, "TCP: epoll_wait failed: %s", strerror(errno));
+                return VALKEY_RDMA_FFM_ERR;
+            }
+            if (n == 0) {
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            for (int i = 0; i < n; i++) {
+                if (evs[i].data.fd == conn->evfd) {
+                    eventfd_ack(conn->evfd);
+                }
             }
         }
         if (UNLIKELY(conn_is_interrupted(conn))) {
@@ -2258,24 +2836,36 @@ fail:
     return NULL;
 }
 
-valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
-                                           int32_t port,
-                                           const char *src_addr,
-                                           uint32_t rx_buf_size,
-                                           int32_t timeout_ms,
-                                           int32_t busy_poll,
-                                           int32_t transport,
-                                           int32_t tcp_fallback_port,
-                                           char *err_buf,
-                                           uint32_t err_buf_len) {
+valkey_rdma_conn_t *valkey_rdma_connect_tls(const char *host,
+                                            int32_t port,
+                                            const char *src_addr,
+                                            uint32_t rx_buf_size,
+                                            int32_t timeout_ms,
+                                            int32_t busy_poll,
+                                            int32_t transport,
+                                            int32_t tcp_fallback_port,
+                                            const valkey_rdma_tls_config_t *tls_cfg,
+                                            char *err_buf,
+                                            uint32_t err_buf_len) {
+    int want_tls = (tls_cfg != NULL && tls_cfg->enabled != 0);
     if (transport == VALKEY_TRANSPORT_UNIX || is_unix_socket_host(host, NULL)) {
-        return tcp_connect_internal(host, 0, src_addr, rx_buf_size, timeout_ms, busy_poll, 1, err_buf, err_buf_len);
+        if (want_tls) {
+            copy_err_buf(err_buf, err_buf_len, "TLS: not supported over UNIX domain sockets");
+            return NULL;
+        }
+        return tcp_connect_internal(host, 0, src_addr, rx_buf_size, timeout_ms, busy_poll, 1, NULL, err_buf, err_buf_len);
     }
     if (transport == VALKEY_TRANSPORT_TCP) {
         int32_t target_port = (port > 0) ? port : tcp_fallback_port;
-        return tcp_connect_internal(host, target_port, src_addr, rx_buf_size, timeout_ms, busy_poll, 0, err_buf, err_buf_len);
+        return tcp_connect_internal(host, target_port, src_addr, rx_buf_size, timeout_ms, busy_poll, 0, tls_cfg, err_buf, err_buf_len);
     }
     if (transport == VALKEY_TRANSPORT_AUTO) {
+        if (want_tls) {
+            /* Never silently downgrade an explicit TLS requirement to cleartext RDMA.
+             * Honor tcp_fallback_port first (matching the cleartext AUTO TCP path). */
+            int32_t target_port = (tcp_fallback_port > 0) ? tcp_fallback_port : port;
+            return tcp_connect_internal(host, target_port, src_addr, rx_buf_size, timeout_ms, busy_poll, 0, tls_cfg, err_buf, err_buf_len);
+        }
         char rdma_err[256] = {0};
         if (valkey_rdma_is_available()) {
             valkey_rdma_conn_t *c = valkey_rdma_connect(
@@ -2287,14 +2877,32 @@ valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
         int32_t fb_port = (tcp_fallback_port > 0) ? tcp_fallback_port : port;
         char tcp_err[256] = {0};
         valkey_rdma_conn_t *tc = tcp_connect_internal(
-            host, fb_port, src_addr, rx_buf_size, timeout_ms, busy_poll, 0, tcp_err, sizeof(tcp_err));
+            host, fb_port, src_addr, rx_buf_size, timeout_ms, busy_poll, 0, NULL, tcp_err, sizeof(tcp_err));
         if (!tc && err_buf && err_buf_len > 0) {
             snprintf(err_buf, err_buf_len, "AUTO connect failed (RDMA: %s; TCP:%d: %s)",
                      rdma_err[0] ? rdma_err : "unavailable", fb_port, tcp_err);
         }
         return tc;
     }
+    if (want_tls) {
+        copy_err_buf(err_buf, err_buf_len, "TLS: only supported over TCP transport, not RDMA");
+        return NULL;
+    }
     return valkey_rdma_connect(host, port, src_addr, rx_buf_size, timeout_ms, busy_poll, err_buf, err_buf_len);
+}
+
+valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
+                                           int32_t port,
+                                           const char *src_addr,
+                                           uint32_t rx_buf_size,
+                                           int32_t timeout_ms,
+                                           int32_t busy_poll,
+                                           int32_t transport,
+                                           int32_t tcp_fallback_port,
+                                           char *err_buf,
+                                           uint32_t err_buf_len) {
+    return valkey_rdma_connect_tls(host, port, src_addr, rx_buf_size, timeout_ms, busy_poll,
+                                   transport, tcp_fallback_port, NULL, err_buf, err_buf_len);
 }
 
 void valkey_rdma_close(valkey_rdma_conn_t *conn) {
@@ -2307,6 +2915,23 @@ void valkey_rdma_close(valkey_rdma_conn_t *conn) {
 #if VK_HAVE_IO_URING
         tcp_uring_destroy(conn);
 #endif
+        if (conn->ssl) {
+            if (g_tls_init_state == 1) {
+                vk_sigpipe_guard_t spg;
+                vk_sigpipe_suppress(&spg);
+                (void)g_tls.SSL_shutdown(conn->ssl);
+                vk_sigpipe_restore(&spg);
+                g_tls.ERR_clear_error();
+                g_tls.SSL_free(conn->ssl);
+            }
+            conn->ssl = NULL;
+        }
+        if (conn->ssl_ctx) {
+            if (g_tls_init_state == 1) {
+                g_tls.SSL_CTX_free(conn->ssl_ctx);
+            }
+            conn->ssl_ctx = NULL;
+        }
         if (conn->tcp_fd >= 0) {
             close(conn->tcp_fd);
             conn->tcp_fd = -1;
@@ -2409,6 +3034,10 @@ int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn) {
 
 int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn) {
     return conn ? conn->transport : VALKEY_RDMA_FFM_ERR;
+}
+
+int32_t valkey_rdma_conn_is_tls(valkey_rdma_conn_t *conn) {
+    return (conn && conn->ssl != NULL) ? 1 : 0;
 }
 
 int32_t valkey_rdma_conn_uses_iouring(valkey_rdma_conn_t *conn) {

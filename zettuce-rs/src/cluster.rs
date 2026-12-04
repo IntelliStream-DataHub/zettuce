@@ -2,10 +2,11 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
+use std::sync::Arc;
 
 use crate::error::{checked_arg_len, checked_argc, Error, Result};
 use crate::ffi;
-use crate::options::RdmaOptions;
+use crate::options::{rust_cred_trampoline, CredentialsProvider, OwnedCTlsConfig, RdmaOptions};
 use crate::value::{decode_reply, Value};
 
 /// Compute the Valkey Cluster CRC-16/XMODEM hash slot (0..16383), honoring `{hash-tag}` semantics.
@@ -75,6 +76,7 @@ impl Drop for ReplyGuard {
 /// shared across threads without external synchronization.
 pub struct ClusterClient {
     handle: *mut ffi::valkey_rdma_cluster_t,
+    _cred_box: Option<Box<CredentialsProvider>>,
 }
 
 unsafe impl Send for ClusterClient {}
@@ -86,6 +88,7 @@ impl Drop for ClusterClient {
             unsafe { ffi::valkey_rdma_cluster_close(self.handle) };
             self.handle = ptr::null_mut();
         }
+        self._cred_box = None;
     }
 }
 
@@ -119,22 +122,57 @@ impl ClusterClient {
             ),
             None => None,
         };
+        let c_tls = match &options.tls {
+            Some(t) if t.enabled => Some(OwnedCTlsConfig::from_options(t)?),
+            _ => None,
+        };
+        let mut cred_box = options
+            .credentials_provider
+            .as_ref()
+            .map(|p| Box::new(Arc::clone(p)));
+        let (cred_cb, cred_ctx) = match cred_box.as_mut() {
+            Some(b) => (
+                Some(rust_cred_trampoline as ffi::ValkeyRdmaCredCb),
+                &mut **b as *mut CredentialsProvider as *mut c_void,
+            ),
+            None => (None, ptr::null_mut()),
+        };
         let mut err_buf = [0u8; 256];
         let handle = unsafe {
-            ffi::valkey_rdma_cluster_connect_ex(
-                c_seeds.as_ptr(),
-                options.rx_buffer_size,
-                options.connect_timeout_ms,
-                options.io_timeout_ms,
-                if options.busy_poll { 1 } else { 0 },
-                options.spin_micros,
-                options.transport.as_c_int(),
-                options.rdma_port_offset,
-                c_user.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
-                c_pass.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len() as u32,
-            )
+            if c_tls.is_some() || cred_cb.is_some() {
+                ffi::valkey_rdma_cluster_connect_tls(
+                    c_seeds.as_ptr(),
+                    options.rx_buffer_size,
+                    options.connect_timeout_ms,
+                    options.io_timeout_ms,
+                    if options.busy_poll { 1 } else { 0 },
+                    options.spin_micros,
+                    options.transport.as_c_int(),
+                    options.rdma_port_offset,
+                    c_user.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
+                    c_pass.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+                    c_tls.as_ref().map_or(ptr::null(), |t| t.as_ptr()),
+                    cred_cb,
+                    cred_ctx,
+                    err_buf.as_mut_ptr() as *mut c_char,
+                    err_buf.len() as u32,
+                )
+            } else {
+                ffi::valkey_rdma_cluster_connect_ex(
+                    c_seeds.as_ptr(),
+                    options.rx_buffer_size,
+                    options.connect_timeout_ms,
+                    options.io_timeout_ms,
+                    if options.busy_poll { 1 } else { 0 },
+                    options.spin_micros,
+                    options.transport.as_c_int(),
+                    options.rdma_port_offset,
+                    c_user.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
+                    c_pass.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+                    err_buf.as_mut_ptr() as *mut c_char,
+                    err_buf.len() as u32,
+                )
+            }
         };
         if handle.is_null() {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char) }
@@ -151,7 +189,10 @@ impl ClusterClient {
             unsafe { ffi::valkey_rdma_cluster_close(handle) };
             return Err(Error::Rdma("cluster set_retry_policy failed".into()));
         }
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            _cred_box: cred_box,
+        })
     }
 
     pub fn node_count(&self) -> usize {

@@ -95,6 +95,46 @@ extern "C" {
 #define VALKEY_TRANSPORT_AUTO 2 /* Try RDMA first, fall back cleanly to TCP */
 #define VALKEY_TRANSPORT_UNIX 3 /* Linux Unix domain socket (AF_UNIX, io_uring / epoll) */
 
+/* TLS peer verification modes for valkey_rdma_tls_config_t.verify_mode. */
+#define VK_TLS_VERIFY_FULL 0 /* Verify peer certificate chain and hostname/IP SAN (default) */
+#define VK_TLS_VERIFY_CA   1 /* Verify peer certificate chain only (skip hostname check) */
+#define VK_TLS_VERIFY_NONE 2 /* Disable peer verification (testing/dev only) */
+
+/* Minimum TLS protocol version constants (0 -> default TLS 1.2). */
+#define VK_TLS_VERSION_DEFAULT 0
+#define VK_TLS_VERSION_1_2     0x0303
+#define VK_TLS_VERSION_1_3     0x0304
+
+/*
+ * Flat 56-byte TLS/mTLS configuration descriptor for TCP connections.
+ * OpenSSL (libssl.so.3 / libcrypto.so.3) is loaded dynamically via dlopen()
+ * only when enabled != 0, keeping zero link-time OpenSSL dependency.
+ *
+ * Byte layout (x86_64 / aarch64 LP64):
+ *   offset  0: int32_t     enabled
+ *   offset  4: int32_t     verify_mode
+ *   offset  8: int32_t     min_version
+ *   offset 12: int32_t     reserved (must be 0)
+ *   offset 16: const char *ca_cert_file
+ *   offset 24: const char *ca_cert_dir
+ *   offset 32: const char *client_cert_file
+ *   offset 40: const char *client_key_file
+ *   offset 48: const char *sni_host
+ */
+typedef struct valkey_rdma_tls_config {
+    int32_t enabled;
+    int32_t verify_mode;
+    int32_t min_version;
+    int32_t reserved;
+    const char *ca_cert_file;
+    const char *ca_cert_dir;
+    const char *client_cert_file;
+    const char *client_key_file;
+    const char *sni_host;
+} valkey_rdma_tls_config_t;
+
+_Static_assert(sizeof(valkey_rdma_tls_config_t) == 56, "valkey_rdma_tls_config_t must be 56 bytes");
+
 /*
  * Flat 80-byte transport + command observability metrics struct.
  * Layout (LP64):
@@ -165,6 +205,7 @@ typedef struct valkey_rdma_selector valkey_rdma_selector_t;
 
 int32_t valkey_rdma_init(void);
 int32_t valkey_rdma_is_available(void);
+int32_t valkey_rdma_tls_is_available(void);
 
 /*
  * -------------------------------------------------------------------------
@@ -198,6 +239,25 @@ valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
                                            char *err_buf,
                                            uint32_t err_buf_len);
 
+/*
+ * valkey_rdma_connect_tls
+ *      Extended connect supporting optional TLS/mTLS over TCP via runtime
+ *      dlopen() of OpenSSL. When tls_cfg != NULL && tls_cfg->enabled != 0,
+ *      RDMA and UNIX transports are rejected (never silently downgraded to
+ *      cleartext) and VALKEY_TRANSPORT_AUTO connects directly over TLS-TCP.
+ */
+valkey_rdma_conn_t *valkey_rdma_connect_tls(const char *host,
+                                            int32_t port,
+                                            const char *src_addr,
+                                            uint32_t rx_buf_size,
+                                            int32_t timeout_ms,
+                                            int32_t busy_poll,
+                                            int32_t transport,
+                                            int32_t tcp_fallback_port,
+                                            const valkey_rdma_tls_config_t *tls_cfg,
+                                            char *err_buf,
+                                            uint32_t err_buf_len);
+
 void valkey_rdma_close(valkey_rdma_conn_t *conn);
 
 /*
@@ -212,6 +272,7 @@ void valkey_rdma_conn_interrupt(valkey_rdma_conn_t *conn);
 void valkey_rdma_mark_disconnected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn);
+int32_t valkey_rdma_conn_is_tls(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_uses_iouring(valkey_rdma_conn_t *conn);
 void valkey_rdma_conn_set_io_timeout(valkey_rdma_conn_t *conn, int32_t timeout_ms);
 int32_t valkey_rdma_conn_get_metrics(valkey_rdma_conn_t *conn, valkey_rdma_metrics_t *out);

@@ -51,6 +51,7 @@ public class ZettuceAccuracyTests {
         testPhase6Pools();
         testPhase7ClientBugs();
         testPhase8Performance();
+        testPhase1TlsAndCredentialRotation();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -260,11 +261,37 @@ public class ZettuceAccuracyTests {
     }
 
     private static Process startFakeRespServer(int[] outPort) throws Exception {
+        return startFakeRespServerTls(outPort, null, null, null, null);
+    }
+
+    private static Process startFakeRespServerTls(int[] outPort, String tlsCert, String tlsKey, String tlsCa,
+            String requireAuth) throws Exception {
         Path script = Path.of("tests/fake_resp_server.py");
         if (!Files.exists(script)) {
             script = Path.of("../tests/fake_resp_server.py");
         }
-        ProcessBuilder pb = new ProcessBuilder("python3", script.toAbsolutePath().toString(), "--host", "127.0.0.1", "--port", "0");
+        List<String> cmd = new ArrayList<>();
+        cmd.add("python3");
+        cmd.add(script.toAbsolutePath().toString());
+        cmd.add("--host");
+        cmd.add("127.0.0.1");
+        cmd.add("--port");
+        cmd.add("0");
+        if (tlsCert != null && tlsKey != null) {
+            cmd.add("--tls-cert");
+            cmd.add(tlsCert);
+            cmd.add("--tls-key");
+            cmd.add(tlsKey);
+        }
+        if (tlsCa != null) {
+            cmd.add("--tls-ca");
+            cmd.add(tlsCa);
+        }
+        if (requireAuth != null) {
+            cmd.add("--require-auth");
+            cmd.add(requireAuth);
+        }
+        ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         Process p = pb.start();
         BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
@@ -1669,6 +1696,192 @@ public class ZettuceAccuracyTests {
             }
         }
         System.out.println("  [PASS] testConcurrentPoolAtomicIncrUnderDropAll (" + seen.size() + " unique INCRs)");
+    }
+
+    private static void testPhase1TlsAndCredentialRotation() throws Exception {
+        check("TLS available in Java", ValkeyRdmaClient.isTlsAvailable());
+        String redactedStr = Credentials.of("audit-user", "super-secret-token").toString();
+        check("Credentials.toString redacts secret",
+                redactedStr.contains("[REDACTED]") && !redactedStr.contains("super-secret-token"));
+        Path certDir = Files.createTempDirectory("zettuce_java_tls_");
+        Path genScript = Path.of("tests/gen_test_certs.py");
+        if (!Files.exists(genScript)) {
+            genScript = Path.of("../tests/gen_test_certs.py");
+        }
+        Process genProc = new ProcessBuilder("python3", genScript.toAbsolutePath().toString(), certDir.toString())
+                .redirectErrorStream(true).start();
+        String genOut = new String(genProc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        check("gen_test_certs.py exited 0: " + genOut, genProc.waitFor() == 0);
+
+        String caCrt = certDir.resolve("ca.crt").toString();
+        String otherCa = certDir.resolve("other_ca.crt").toString();
+        String srvCrt = certDir.resolve("server.crt").toString();
+        String srvKey = certDir.resolve("server.key").toString();
+        String cliCrt = certDir.resolve("client.crt").toString();
+        String cliKey = certDir.resolve("client.key").toString();
+
+        int[] tlsPortBox = new int[1];
+        int[] mtlsPortBox = new int[1];
+        Process tlsSrv = startFakeRespServerTls(tlsPortBox, srvCrt, srvKey, null, null);
+        Process mtlsSrv = startFakeRespServerTls(mtlsPortBox, srvCrt, srvKey, caCrt, "jrot:pw-v1");
+        int tlsPort = tlsPortBox[0];
+        int mtlsPort = mtlsPortBox[0];
+        String prevFallback = System.getProperty("zettuce.force.java.fallback");
+        String[] activePass = new String[] { "pw-v1" };
+        int passSeq = 1;
+        try {
+            // Run the exact same TLS/mTLS + CredentialsProvider rotation matrix on BOTH native OpenSSL and pure-Java JSSE!
+            for (boolean forceJava : new boolean[] { false, true }) {
+                if (!forceJava && !Zettuce.isNativeAvailable()) {
+                    continue;
+                }
+                if (forceJava) {
+                    System.setProperty("zettuce.force.java.fallback", "true");
+                } else {
+                    System.clearProperty("zettuce.force.java.fallback");
+                }
+                String tag = forceJava ? "JSSE" : "Native-OpenSSL";
+
+                TlsOptions fullTls = TlsOptions.builder()
+                        .caCertFile(caCrt)
+                        .verifyMode(TlsOptions.VerifyMode.FULL)
+                        .minVersion(TlsOptions.TlsVersion.TLS_1_2)
+                        .build();
+
+                // 1. Refuse cleartext RDMA / UNIX when TLS enabled
+                boolean rdmaRejected = false;
+                try (ValkeyRdmaConnection ignored = Zettuce.connect("127.0.0.1", tlsPort,
+                        RdmaConnectionOptions.builder().transport(RdmaConnectionOptions.Transport.RDMA).tls(fullTls).build())) {
+                    // should fail
+                } catch (RdmaException expected) {
+                    rdmaRejected = true;
+                }
+                check(tag + " TLS rejects RDMA transport", rdmaRejected);
+
+                // 2. IP SAN + AUTO -> TLS-TCP on tcpFallbackPort (even when primary RDMA port is closed)
+                int nonTlsPort;
+                try (java.net.ServerSocket ss = new java.net.ServerSocket(0)) {
+                    nonTlsPort = ss.getLocalPort();
+                }
+                RdmaConnectionOptions autoTlsOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.AUTO)
+                        .tcpFallbackPort(tlsPort)
+                        .tls(fullTls)
+                        .ioTimeout(Duration.ofSeconds(3))
+                        .build();
+                try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", nonTlsPort, autoTlsOpts)) {
+                    check(tag + " isTls()==true", c.isTls());
+                    check(tag + " SET", "OK".equals(c.set("jtls:" + tag, "ok-val")));
+                    c.reconnect();
+                    check(tag + " GET after AUTO+TLS reconnect", "ok-val".equals(c.get("jtls:" + tag)));
+                }
+
+                // 3. DNS SNI + TLS 1.3
+                TlsOptions sniTls = TlsOptions.builder()
+                        .caCertFile(caCrt)
+                        .sniHost("localhost")
+                        .minVersion(TlsOptions.TlsVersion.TLS_1_3)
+                        .build();
+                try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", tlsPort,
+                        RdmaConnectionOptions.builder().transport(RdmaConnectionOptions.Transport.TCP).tls(sniTls).build())) {
+                    check(tag + " TLS 1.3 + SNI PING", "PONG".equals(c.ping()));
+                }
+
+                // 4. Wrong SNI fails FULL, succeeds CA_ONLY
+                boolean wrongSniFailed = false;
+                try (ValkeyRdmaConnection ignored = Zettuce.connect("127.0.0.1", tlsPort,
+                        RdmaConnectionOptions.builder().transport(RdmaConnectionOptions.Transport.TCP)
+                                .tls(TlsOptions.builder().caCertFile(caCrt).sniHost("wrong.example.com").build())
+                                .connectTimeout(Duration.ofSeconds(2)).build())) {
+                    // should fail
+                } catch (RdmaException expected) {
+                    wrongSniFailed = true;
+                }
+                check(tag + " wrong SNI fails VERIFY_FULL", wrongSniFailed);
+
+                try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", tlsPort,
+                        RdmaConnectionOptions.builder().transport(RdmaConnectionOptions.Transport.TCP)
+                                .tls(TlsOptions.builder().caCertFile(caCrt).sniHost("wrong.example.com")
+                                        .verifyMode(TlsOptions.VerifyMode.CA_ONLY).build())
+                                .build())) {
+                    check(tag + " wrong SNI passes CA_ONLY", "PONG".equals(c.ping()));
+                }
+
+                // 5. Untrusted CA fails FULL, succeeds NONE
+                boolean badCaFailed = false;
+                try (ValkeyRdmaConnection ignored = Zettuce.connect("127.0.0.1", tlsPort,
+                        RdmaConnectionOptions.builder().transport(RdmaConnectionOptions.Transport.TCP)
+                                .tls(TlsOptions.builder().caCertFile(otherCa).build())
+                                .connectTimeout(Duration.ofSeconds(2)).build())) {
+                    // should fail
+                } catch (RdmaException expected) {
+                    badCaFailed = true;
+                }
+                check(tag + " untrusted CA fails VERIFY_FULL", badCaFailed);
+
+                try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", tlsPort,
+                        RdmaConnectionOptions.builder().transport(RdmaConnectionOptions.Transport.TCP)
+                                .tls(TlsOptions.builder().caCertFile(otherCa).verifyMode(TlsOptions.VerifyMode.NONE).build())
+                                .build())) {
+                    check(tag + " untrusted CA passes VERIFY_NONE", "PONG".equals(c.ping()));
+                }
+
+                // 6. mTLS + dynamic CredentialsProvider rotation across reconnect
+                TlsOptions mtlsOpts = TlsOptions.builder()
+                        .caCertFile(caCrt)
+                        .clientCert(cliCrt, cliKey)
+                        .build();
+                AtomicInteger credCalls = new AtomicInteger(0);
+                CredentialsProvider provider = () -> {
+                    credCalls.incrementAndGet();
+                    return Credentials.of("jrot", activePass[0]);
+                };
+                RdmaConnectionOptions rotOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .tls(mtlsOpts)
+                        .credentialsProvider(provider)
+                        .ioTimeout(Duration.ofSeconds(3))
+                        .build();
+                try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", mtlsPort, rotOpts)) {
+                    check(tag + " mTLS initial credCalls==1", credCalls.get() == 1);
+                    check(tag + " mTLS SET", "OK".equals(c.set("jmtls:" + tag, "v1")));
+                    String nextPass = "pw-v" + (++passSeq);
+                    c.execute("FAKE", "REQUIRE_AUTH", "jrot", nextPass);
+                    activePass[0] = nextPass;
+                    c.reconnect();
+                    check(tag + " mTLS reconnect invoked provider", credCalls.get() == 2);
+                    check(tag + " mTLS GET after cred rotation", "v1".equals(c.get("jmtls:" + tag)));
+
+                    // Native-only Cluster & Sentinel over mTLS + CredentialsProvider
+                    if (!forceJava) {
+                        c.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", Integer.toString(mtlsPort));
+                        c.execute("FAKE", "SET_SENTINEL_MASTER", "j-tls-m", "127.0.0.1", Integer.toString(mtlsPort));
+                        try (ValkeyRdmaClusterClient cl = ValkeyRdmaClusterClient.connect("127.0.0.1", mtlsPort, rotOpts)) {
+                            check("Native Cluster mTLS SET", "OK".equals(cl.set("jcl:tls", "ok-cl")));
+                            check("Native Cluster mTLS GET", "ok-cl".equals(cl.get("jcl:tls")));
+                        }
+                        ValkeyRdmaSentinel.HostPort hp = ValkeyRdmaSentinel.resolveMaster(
+                                "127.0.0.1", mtlsPort, "j-tls-m", Duration.ofSeconds(3),
+                                RdmaConnectionOptions.Transport.TCP, null, null, mtlsOpts, provider);
+                        check("Native Sentinel mTLS master", "127.0.0.1".equals(hp.host()) && hp.port() == mtlsPort);
+                    }
+                }
+            }
+        } finally {
+            if (prevFallback == null) {
+                System.clearProperty("zettuce.force.java.fallback");
+            } else {
+                System.setProperty("zettuce.force.java.fallback", prevFallback);
+            }
+            stopServer(tlsSrv);
+            stopServer(mtlsSrv);
+            try (var s = Files.walk(certDir)) {
+                s.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+        System.out.println("  [PASS] testPhase1TlsAndCredentialRotation (Native OpenSSL + JSSE TLS/mTLS, Cluster, Sentinel, CredentialsProvider)");
     }
 
     private static void check(String name, boolean cond) {

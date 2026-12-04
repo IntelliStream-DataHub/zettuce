@@ -44,4 +44,20 @@ void valkey_rdma_engine_dispatch_push(valkey_rdma_engine_t *eng,
 
 void valkey_rdma_engine_mark_disconnected(valkey_rdma_engine_t *eng);
 
+/* Owned heap copy of valkey_rdma_tls_config_t shared across engine & cluster. */
+typedef struct vk_tls_owned {
+    int32_t enabled;
+    int32_t verify_mode;
+    int32_t min_version;
+    char *ca_cert_file;
+    char *ca_cert_dir;
+    char *client_cert_file;
+    char *client_key_file;
+    char *sni_host;
+} vk_tls_owned_t;
+
+int32_t vk_tls_owned_copy(vk_tls_owned_t *dst, const valkey_rdma_tls_config_t *src);
+void vk_tls_owned_free(vk_tls_owned_t *owned);
+void vk_tls_owned_to_cfg(const vk_tls_owned_t *owned, valkey_rdma_tls_config_t *out);
+
 #endif /* VALKEY_RDMA_INTERNAL_H */

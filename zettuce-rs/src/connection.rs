@@ -8,7 +8,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::error::{checked_arg_len, checked_argc, Error, Result};
 use crate::ffi;
-use crate::options::{RdmaOptions, RetryPolicy, Transport};
+use crate::options::{
+    rust_cred_trampoline, CredentialsProvider, OwnedCTlsConfig, RdmaOptions, RetryPolicy, Transport,
+};
 use crate::value::{decode_reply, decode_reply_value, Value};
 
 /// Observability metrics snapshot for a [`Connection`].
@@ -97,6 +99,7 @@ pub struct Connection {
     port: u16,
     options: RdmaOptions,
     eng: *mut ffi::valkey_rdma_engine_t,
+    _cred_box: Option<Box<CredentialsProvider>>,
 }
 
 // SAFETY: A `valkey_rdma_engine_t` has no thread-local affinity; transferring exclusive
@@ -110,17 +113,19 @@ impl Drop for Connection {
             unsafe { ffi::valkey_rdma_engine_close(self.eng) };
             self.eng = ptr::null_mut();
         }
+        self._cred_box = None;
     }
 }
 
 impl Connection {
     pub fn connect(host: &str, port: u16, options: RdmaOptions) -> Result<Self> {
-        let eng = open_engine(host, port, &options)?;
+        let (eng, cred_box) = open_engine(host, port, &options)?;
         Ok(Self {
             host: host.to_owned(),
             port,
             options,
             eng,
+            _cred_box: cred_box,
         })
     }
 
@@ -136,6 +141,10 @@ impl Connection {
         !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_is_connected(self.eng) != 0 }
     }
 
+    pub fn is_tls(&self) -> bool {
+        !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_is_tls(self.eng) != 0 }
+    }
+
     pub fn is_auto_reconnect(&self) -> bool {
         self.options.auto_reconnect
     }
@@ -147,7 +156,9 @@ impl Connection {
     /// Reconnect with exponential backoff + jitter and replay HELLO/AUTH/SELECT/CLIENT SETNAME.
     pub fn reconnect(&mut self) -> Result<()> {
         if self.eng.is_null() {
-            self.eng = open_engine(&self.host, self.port, &self.options)?;
+            let (eng, cred_box) = open_engine(&self.host, self.port, &self.options)?;
+            self.eng = eng;
+            self._cred_box = cred_box;
             return Ok(());
         }
         let rc = unsafe { ffi::valkey_rdma_engine_reconnect(self.eng) };
@@ -1276,7 +1287,7 @@ pub(crate) fn open_engine(
     host: &str,
     port: u16,
     options: &RdmaOptions,
-) -> Result<*mut ffi::valkey_rdma_engine_t> {
+) -> Result<(*mut ffi::valkey_rdma_engine_t, Option<Box<CredentialsProvider>>)> {
     let c_host = CString::new(host).map_err(|_| Error::InvalidArg("host contains NUL byte".into()))?;
     let c_src = match &options.src_addr {
         Some(s) => Some(
@@ -1306,22 +1317,44 @@ pub(crate) fn open_engine(
         ),
         None => None,
     };
+    let c_tls = match &options.tls {
+        Some(t) if t.enabled => Some(OwnedCTlsConfig::from_options(t)?),
+        _ => None,
+    };
     let mut err_buf = [0u8; 256];
     let eng = unsafe {
-        ffi::valkey_rdma_engine_connect_ex(
-            c_host.as_ptr(),
-            port as i32,
-            c_src.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-            options.rx_buffer_size,
-            options.connect_timeout_ms,
-            options.io_timeout_ms,
-            if options.busy_poll { 1 } else { 0 },
-            options.spin_micros,
-            options.transport.as_c_int(),
-            options.tcp_fallback_port as i32,
-            err_buf.as_mut_ptr() as *mut std::ffi::c_char,
-            err_buf.len() as u32,
-        )
+        if let Some(ref tls) = c_tls {
+            ffi::valkey_rdma_engine_connect_tls(
+                c_host.as_ptr(),
+                port as i32,
+                c_src.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                options.rx_buffer_size,
+                options.connect_timeout_ms,
+                options.io_timeout_ms,
+                if options.busy_poll { 1 } else { 0 },
+                options.spin_micros,
+                options.transport.as_c_int(),
+                options.tcp_fallback_port as i32,
+                tls.as_ptr(),
+                err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                err_buf.len() as u32,
+            )
+        } else {
+            ffi::valkey_rdma_engine_connect_ex(
+                c_host.as_ptr(),
+                port as i32,
+                c_src.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                options.rx_buffer_size,
+                options.connect_timeout_ms,
+                options.io_timeout_ms,
+                if options.busy_poll { 1 } else { 0 },
+                options.spin_micros,
+                options.transport.as_c_int(),
+                options.tcp_fallback_port as i32,
+                err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                err_buf.len() as u32,
+            )
+        }
     };
     if eng.is_null() {
         let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const std::ffi::c_char) }
@@ -1330,6 +1363,7 @@ pub(crate) fn open_engine(
         return Err(Error::Rdma(format!("Zettuce connect({host}:{port}) failed: {msg}")));
     }
 
+    let mut cred_box: Option<Box<CredentialsProvider>> = None;
     unsafe {
         ffi::valkey_rdma_engine_set_retry_policy(
             eng,
@@ -1340,7 +1374,12 @@ pub(crate) fn open_engine(
         if options.resp_version == 3 {
             ffi::valkey_rdma_engine_set_resp_version(eng, 3);
         }
-        if let Some(ref c_pass) = c_pass {
+        if let Some(ref provider) = options.credentials_provider {
+            let mut boxed = Box::new(Arc::clone(provider));
+            let ctx_ptr = &mut *boxed as *mut CredentialsProvider as *mut c_void;
+            ffi::valkey_rdma_engine_set_cred_cb(eng, Some(rust_cred_trampoline), ctx_ptr);
+            cred_box = Some(boxed);
+        } else if let Some(ref c_pass) = c_pass {
             ffi::valkey_rdma_engine_set_auth(
                 eng,
                 c_user.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
@@ -1355,50 +1394,70 @@ pub(crate) fn open_engine(
         }
     }
 
-    // Apply initial session handshake commands if configured.
-    let need_handshake = options.resp_version == 3
-        || options.password.is_some()
-        || options.database > 0
-        || options.client_name.is_some();
-    if need_handshake {
-        let mut tmp_conn = Connection {
-            host: host.to_owned(),
-            port,
-            options: options.clone(),
-            eng,
-        };
-        let init_res: Result<()> = (|| {
-            if let Some(ref pass) = options.password {
-                if let Some(ref user) = options.username {
-                    tmp_conn.execute(&["AUTH", user.as_str(), pass.as_str()])?;
+    if cred_box.is_some() {
+        let rc = unsafe { ffi::valkey_rdma_engine_replay_session(eng) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            let msg = unsafe {
+                let p = ffi::valkey_rdma_engine_last_error(eng);
+                if p.is_null() {
+                    "dynamic AUTH / session replay failed".to_owned()
                 } else {
-                    tmp_conn.execute(&["AUTH", pass.as_str()])?;
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
                 }
+            };
+            unsafe { ffi::valkey_rdma_engine_close(eng) };
+            drop(cred_box);
+            return Err(Error::Rdma(format!(
+                "Zettuce connect({host}:{port}) session replay failed: {msg}"
+            )));
+        }
+    } else {
+        // Apply initial session handshake commands if configured.
+        let need_handshake = options.resp_version == 3
+            || options.password.is_some()
+            || options.database > 0
+            || options.client_name.is_some();
+        if need_handshake {
+            let mut tmp_conn = Connection {
+                host: host.to_owned(),
+                port,
+                options: options.clone(),
+                eng,
+                _cred_box: None,
+            };
+            let init_res: Result<()> = (|| {
+                if let Some(ref pass) = options.password {
+                    if let Some(ref user) = options.username {
+                        tmp_conn.execute(&["AUTH", user.as_str(), pass.as_str()])?;
+                    } else {
+                        tmp_conn.execute(&["AUTH", pass.as_str()])?;
+                    }
+                }
+                if options.resp_version == 3 {
+                    tmp_conn.execute(&["HELLO", "3"])?;
+                }
+                if options.database > 0 {
+                    let db_s = options.database.to_string();
+                    tmp_conn.execute(&["SELECT", db_s.as_str()])?;
+                }
+                if let Some(ref cn) = options.client_name {
+                    tmp_conn.execute(&["CLIENT", "SETNAME", cn.as_str()])?;
+                }
+                Ok(())
+            })();
+            // Disarm tmp_conn's native handle before dropping so host/options/password
+            // are properly freed instead of leaked via mem::forget (SE-6).
+            let raw = tmp_conn.eng;
+            tmp_conn.eng = ptr::null_mut();
+            drop(tmp_conn);
+            if let Err(e) = init_res {
+                unsafe { ffi::valkey_rdma_engine_close(raw) };
+                return Err(e);
             }
-            if options.resp_version == 3 {
-                tmp_conn.execute(&["HELLO", "3"])?;
-            }
-            if options.database > 0 {
-                let db_s = options.database.to_string();
-                tmp_conn.execute(&["SELECT", db_s.as_str()])?;
-            }
-            if let Some(ref cn) = options.client_name {
-                tmp_conn.execute(&["CLIENT", "SETNAME", cn.as_str()])?;
-            }
-            Ok(())
-        })();
-        // Disarm tmp_conn's native handle before dropping so host/options/password
-        // are properly freed instead of leaked via mem::forget (SE-6).
-        let raw = tmp_conn.eng;
-        tmp_conn.eng = ptr::null_mut();
-        drop(tmp_conn);
-        if let Err(e) = init_res {
-            unsafe { ffi::valkey_rdma_engine_close(raw) };
-            return Err(e);
         }
     }
     // PL-1: Mark configured initial session state as the clean pool baseline.
     unsafe { ffi::valkey_rdma_engine_clear_session_changed(eng) };
 
-    Ok(eng)
+    Ok((eng, cred_box))
 }

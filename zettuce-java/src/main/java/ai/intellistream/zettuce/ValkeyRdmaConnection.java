@@ -120,7 +120,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 this.replySlot = arena.allocate(RdmaEngineNative.REPLY_SIZE);
                 this.batchReplyCap = 256;
                 this.batchReplyBuf = arena.allocate(RdmaEngineNative.REPLY_SIZE * batchReplyCap);
-                this.engHandle = RdmaEngineNative.engineConnect(host, port, options);
+                this.engHandle = RdmaEngineNative.engineConnect(host, port, options, arena);
             } catch (Throwable t) {
                 arena.close();
                 throw t;
@@ -129,21 +129,29 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         }
         /* Replay configured initial session state (AUTH -> HELLO 3 -> SELECT -> CLIENT SETNAME). */
         try {
-            if (options.getPassword() != null && !options.getPassword().isEmpty()) {
-                if (options.getUsername() != null && !options.getUsername().isEmpty()) {
-                    auth(options.getUsername(), options.getPassword());
+            if (options.getCredentialsProvider() != null) {
+                if (javaBackend != null) {
+                    javaBackend.replayInitialSession();
                 } else {
-                    auth(options.getPassword());
+                    RdmaEngineNative.engineReplaySession(engHandle);
                 }
-            }
-            if (options.getRespVersion() == 3) {
-                hello(3);
-            }
-            if (options.getDatabase() > 0) {
-                select(options.getDatabase());
-            }
-            if (options.getClientName() != null && !options.getClientName().isEmpty()) {
-                execute("CLIENT", "SETNAME", options.getClientName());
+            } else {
+                if (options.getPassword() != null && !options.getPassword().isEmpty()) {
+                    if (options.getUsername() != null && !options.getUsername().isEmpty()) {
+                        auth(options.getUsername(), options.getPassword());
+                    } else {
+                        auth(options.getPassword());
+                    }
+                }
+                if (options.getRespVersion() == 3) {
+                    hello(3);
+                }
+                if (options.getDatabase() > 0) {
+                    select(options.getDatabase());
+                }
+                if (options.getClientName() != null && !options.getClientName().isEmpty()) {
+                    execute("CLIENT", "SETNAME", options.getClientName());
+                }
             }
             // PL-1: Mark configured initial session state as the clean pool baseline.
             clearSessionChanged();
@@ -245,6 +253,20 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 return javaBackend.isOpen();
             }
             return engHandle != null && RdmaEngineNative.engineIsConnected(engHandle);
+        } finally {
+            endCall();
+        }
+    }
+
+    public boolean isTls() {
+        if (!tryBeginCall()) {
+            return false;
+        }
+        try {
+            if (javaBackend != null) {
+                return javaBackend.isTls();
+            }
+            return engHandle != null && RdmaEngineNative.engineIsTls(engHandle);
         } finally {
             endCall();
         }
@@ -384,7 +406,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 return;
             }
             if (this.engHandle == null) {
-                this.engHandle = RdmaEngineNative.engineConnect(host, port, options);
+                this.engHandle = RdmaEngineNative.engineConnect(host, port, options, this.scratchArena);
                 return;
             }
             RdmaEngineNative.engineReconnect(this.engHandle);

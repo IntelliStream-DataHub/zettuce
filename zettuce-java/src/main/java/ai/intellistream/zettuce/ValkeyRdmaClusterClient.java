@@ -46,6 +46,8 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
     private MemorySegment clusterHandle;
 
+    private Arena upcallArena;
+
     private int inFlight;
 
     private boolean closing;
@@ -55,7 +57,16 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     private ValkeyRdmaClusterClient(String seedEndpoints, RdmaConnectionOptions options) {
         Preconditions.notEmpty(seedEndpoints, "Seed endpoints must not be empty");
         Preconditions.notNull(options, "Options must not be null");
-        this.clusterHandle = RdmaEngineNative.clusterConnectSeeds(seedEndpoints, options);
+        Arena arena = options.getCredentialsProvider() != null ? Arena.ofShared() : null;
+        try {
+            this.clusterHandle = RdmaEngineNative.clusterConnectSeeds(seedEndpoints, options, arena);
+            this.upcallArena = arena;
+        } catch (Throwable t) {
+            if (arena != null) {
+                arena.close();
+            }
+            throw t;
+        }
     }
 
     public static ValkeyRdmaClusterClient connect(String seedHost, int seedPort) {
@@ -331,22 +342,29 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
     private void endCall() {
         MemorySegment toClose = null;
+        Arena arenaToClose = null;
         synchronized (lifecycleLock) {
             inFlight--;
             if (closing && inFlight == 0 && !destroyed) {
                 destroyed = true;
                 toClose = clusterHandle;
                 clusterHandle = null;
+                arenaToClose = upcallArena;
+                upcallArena = null;
             }
         }
         if (toClose != null) {
             RdmaEngineNative.clusterClose(toClose);
+        }
+        if (arenaToClose != null) {
+            arenaToClose.close();
         }
     }
 
     @Override
     public void close() {
         MemorySegment toClose = null;
+        Arena arenaToClose = null;
         synchronized (lifecycleLock) {
             if (closing) {
                 return;
@@ -356,6 +374,8 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
                 destroyed = true;
                 toClose = clusterHandle;
                 clusterHandle = null;
+                arenaToClose = upcallArena;
+                upcallArena = null;
             } else if (!destroyed && clusterHandle != null) {
                 /* Interrupt while holding lifecycleLock so endCall() cannot free clusterHandle concurrently. */
                 RdmaEngineNative.clusterInterrupt(clusterHandle);
@@ -363,6 +383,9 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         }
         if (toClose != null) {
             RdmaEngineNative.clusterClose(toClose);
+        }
+        if (arenaToClose != null) {
+            arenaToClose.close();
         }
     }
 

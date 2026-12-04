@@ -80,6 +80,28 @@ valkey_rdma_cluster_t *valkey_rdma_cluster_connect_ex(const char *seed_endpoints
                                                       char *err_buf,
                                                       uint32_t err_buf_len);
 
+/*
+ * valkey_rdma_cluster_connect_tls
+ *      Production cluster bootstrap supporting optional TLS/mTLS over TCP and
+ *      optional dynamic credential rotation callback (`cred_cb`, invoked on
+ *      every node connect and reconnect).
+ */
+valkey_rdma_cluster_t *valkey_rdma_cluster_connect_tls(const char *seed_endpoints,
+                                                       uint32_t rx_buf_size,
+                                                       int32_t connect_timeout_ms,
+                                                       int32_t io_timeout_ms,
+                                                       int32_t busy_poll,
+                                                       int32_t spin_us,
+                                                       int32_t transport,
+                                                       int32_t rdma_port_offset,
+                                                       const char *username,
+                                                       const char *password,
+                                                       const valkey_rdma_tls_config_t *tls_cfg,
+                                                       valkey_rdma_cred_cb_t cred_cb,
+                                                       void *cred_ctx,
+                                                       char *err_buf,
+                                                       uint32_t err_buf_len);
+
 void valkey_rdma_cluster_close(valkey_rdma_cluster_t *cluster);
 
 /*

@@ -38,6 +38,8 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -128,8 +130,43 @@ public final class RdmaEngineNative {
 
     public static final long METRICS_SIZE = 80L;
 
+    /* valkey_rdma_tls_config_t layout (56 bytes, verified by _Static_assert in C) */
+    public static final long TLS_CONFIG_SIZE = 56L;
+
+    public static final long TLS_OFF_ENABLED = 0L;
+
+    public static final long TLS_OFF_VERIFY_MODE = 4L;
+
+    public static final long TLS_OFF_MIN_VERSION = 8L;
+
+    public static final long TLS_OFF_CA_FILE = 16L;
+
+    public static final long TLS_OFF_CA_DIR = 24L;
+
+    public static final long TLS_OFF_CLIENT_CERT = 32L;
+
+    public static final long TLS_OFF_CLIENT_KEY = 40L;
+
+    public static final long TLS_OFF_SNI_HOST = 48L;
+
+    private static final FunctionDescriptor CRED_CB_DESC = FunctionDescriptor.of(ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
+
+    private static final MethodHandle MH_CRED_TRAMPOLINE;
+
     /* Engine lifecycle */
+    private static final MethodHandle MH_TLS_IS_AVAILABLE;
+
     private static final MethodHandle MH_ENG_CONNECT_EX;
+
+    private static final MethodHandle MH_ENG_CONNECT_TLS;
+
+    private static final MethodHandle MH_ENG_IS_TLS;
+
+    private static final MethodHandle MH_ENG_SET_CRED_CB;
+
+    private static final MethodHandle MH_ENG_REPLAY_SESSION;
 
     private static final MethodHandle MH_ENG_RECONNECT;
 
@@ -208,6 +245,8 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_CLUSTER_CONNECT_EX;
 
+    private static final MethodHandle MH_CLUSTER_CONNECT_TLS;
+
     private static final MethodHandle MH_CLUSTER_CLOSE;
 
     private static final MethodHandle MH_CLUSTER_INTERRUPT;
@@ -253,16 +292,39 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_SENTINEL_GET_MASTER_EX;
 
+    private static final MethodHandle MH_SENTINEL_GET_MASTER_TLS;
+
     static {
         SymbolLookup lookup = RdmaNative.symbolLookup();
         Linker linker = Linker.nativeLinker();
         Linker.Option critical = Linker.Option.critical(false);
 
+        try {
+            MH_CRED_TRAMPOLINE = MethodHandles.lookup().findStatic(RdmaEngineNative.class, "invokeCredentialsProvider",
+                    MethodType.methodType(int.class, CredentialsProvider.class, MemorySegment.class, MemorySegment.class,
+                            int.class, MemorySegment.class, MemorySegment.class, int.class, MemorySegment.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+
+        MH_TLS_IS_AVAILABLE = bind(linker, lookup, "valkey_rdma_tls_is_available",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT));
         MH_ENG_CONNECT_EX = bind(linker, lookup, "valkey_rdma_engine_connect_ex",
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.JAVA_INT));
+        MH_ENG_CONNECT_TLS = bind(linker, lookup, "valkey_rdma_engine_connect_tls",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_ENG_IS_TLS = bind(linker, lookup, "valkey_rdma_engine_is_tls",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_ENG_SET_CRED_CB = bind(linker, lookup, "valkey_rdma_engine_set_cred_cb",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_ENG_REPLAY_SESSION = bind(linker, lookup, "valkey_rdma_engine_replay_session",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_ENG_RECONNECT = bind(linker, lookup, "valkey_rdma_engine_reconnect",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_ENG_TRANSPORT = bind(linker, lookup, "valkey_rdma_engine_transport",
@@ -345,6 +407,11 @@ public final class RdmaEngineNative {
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
                         ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                         ValueLayout.JAVA_INT));
+        MH_CLUSTER_CONNECT_TLS = bind(linker, lookup, "valkey_rdma_cluster_connect_tls",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CLUSTER_CLOSE = bind(linker, lookup, "valkey_rdma_cluster_close", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_CLUSTER_INTERRUPT = bind(linker, lookup, "valkey_rdma_cluster_interrupt",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
@@ -398,6 +465,12 @@ public final class RdmaEngineNative {
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_SENTINEL_GET_MASTER_TLS = bind(linker, lookup, "valkey_rdma_sentinel_get_master_tls",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     }
 
     private RdmaEngineNative() {
@@ -416,10 +489,107 @@ public final class RdmaEngineNative {
         return arena.allocateFrom(value);
     }
 
+    private static int invokeCredentialsProvider(CredentialsProvider provider, MemorySegment ctx, MemorySegment userBuf,
+            int userCap, MemorySegment userLenPtr, MemorySegment passBuf, int passCap, MemorySegment passLenPtr) {
+        try {
+            Credentials creds = provider.resolve();
+            if (creds == null) {
+                return -1;
+            }
+            String user = creds.username();
+            String pass = creds.password();
+            if (user != null && !user.isEmpty()) {
+                byte[] ub = user.getBytes(StandardCharsets.UTF_8);
+                if (ub.length >= userCap) {
+                    return -1;
+                }
+                MemorySegment dst = userBuf.reinterpret(userCap);
+                MemorySegment.copy(ub, 0, dst, ValueLayout.JAVA_BYTE, 0, ub.length);
+                dst.set(ValueLayout.JAVA_BYTE, ub.length, (byte) 0);
+                userLenPtr.reinterpret(4).set(ValueLayout.JAVA_INT, 0, ub.length);
+            } else {
+                userLenPtr.reinterpret(4).set(ValueLayout.JAVA_INT, 0, 0);
+            }
+            if (pass != null && !pass.isEmpty()) {
+                byte[] pb = pass.getBytes(StandardCharsets.UTF_8);
+                if (pb.length >= passCap) {
+                    return -1;
+                }
+                MemorySegment dst = passBuf.reinterpret(passCap);
+                MemorySegment.copy(pb, 0, dst, ValueLayout.JAVA_BYTE, 0, pb.length);
+                dst.set(ValueLayout.JAVA_BYTE, pb.length, (byte) 0);
+                passLenPtr.reinterpret(4).set(ValueLayout.JAVA_INT, 0, pb.length);
+            } else {
+                passLenPtr.reinterpret(4).set(ValueLayout.JAVA_INT, 0, 0);
+            }
+            return 0;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    public static MemorySegment createCredUpcall(Arena arena, CredentialsProvider provider) {
+        if (provider == null) {
+            return MemorySegment.NULL;
+        }
+        MethodHandle bound = MH_CRED_TRAMPOLINE.bindTo(provider);
+        return Linker.nativeLinker().upcallStub(bound, CRED_CB_DESC, arena);
+    }
+
+    private static MemorySegment allocateTlsConfig(Arena arena, TlsOptions tls) {
+        if (tls == null || !tls.isEnabled()) {
+            return MemorySegment.NULL;
+        }
+        MemorySegment seg = arena.allocate(TLS_CONFIG_SIZE, 8L);
+        seg.fill((byte) 0);
+        seg.set(ValueLayout.JAVA_INT, TLS_OFF_ENABLED, 1);
+        seg.set(ValueLayout.JAVA_INT, TLS_OFF_VERIFY_MODE, tls.getVerifyMode().code());
+        seg.set(ValueLayout.JAVA_INT, TLS_OFF_MIN_VERSION, tls.getMinVersion().code());
+        seg.set(ValueLayout.ADDRESS, TLS_OFF_CA_FILE, tls.getCaCertFile() != null
+                ? allocateCStringNoNul(arena, tls.getCaCertFile(), "caCertFile")
+                : MemorySegment.NULL);
+        seg.set(ValueLayout.ADDRESS, TLS_OFF_CA_DIR, tls.getCaCertDir() != null
+                ? allocateCStringNoNul(arena, tls.getCaCertDir(), "caCertDir")
+                : MemorySegment.NULL);
+        seg.set(ValueLayout.ADDRESS, TLS_OFF_CLIENT_CERT, tls.getClientCertFile() != null
+                ? allocateCStringNoNul(arena, tls.getClientCertFile(), "clientCertFile")
+                : MemorySegment.NULL);
+        seg.set(ValueLayout.ADDRESS, TLS_OFF_CLIENT_KEY, tls.getClientKeyFile() != null
+                ? allocateCStringNoNul(arena, tls.getClientKeyFile(), "clientKeyFile")
+                : MemorySegment.NULL);
+        seg.set(ValueLayout.ADDRESS, TLS_OFF_SNI_HOST, tls.getSniHost() != null
+                ? allocateCStringNoNul(arena, tls.getSniHost(), "sniHost")
+                : MemorySegment.NULL);
+        return seg;
+    }
+
+    public static boolean tlsIsAvailable() {
+        try {
+            return ((int) MH_TLS_IS_AVAILABLE.invokeExact()) != 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     public static MemorySegment engineConnect(String host, int port, RdmaConnectionOptions opts) {
+        return engineConnect(host, port, opts, null);
+    }
+
+    public static MemorySegment engineConnect(String host, int port, RdmaConnectionOptions opts, Arena upcallArena) {
+        TlsOptions tls = opts.getTlsOptions();
+        boolean tlsEnabled = tls != null && tls.isEnabled();
         RdmaConnectionOptions.Transport effectiveTransport = opts.getTransport();
         int effectivePort = port;
-        if (!RdmaNative.isRdmaAvailable()) {
+        if (tlsEnabled) {
+            if (effectiveTransport == RdmaConnectionOptions.Transport.RDMA
+                    || effectiveTransport == RdmaConnectionOptions.Transport.UNIX) {
+                throw new RdmaException("TLS is only supported over TCP transport (cleartext RDMA/UNIX downgrade refused)");
+            }
+            if (effectiveTransport == RdmaConnectionOptions.Transport.AUTO) {
+                effectiveTransport = RdmaConnectionOptions.Transport.TCP;
+                effectivePort = opts.getTcpFallbackPort() > 0 ? opts.getTcpFallbackPort() : port;
+            }
+        } else if (!RdmaNative.isRdmaAvailable()) {
             if (effectiveTransport == RdmaConnectionOptions.Transport.RDMA) {
                 throw new RdmaException("Zettuce RDMA connect failed (" + host + ":" + port
                         + "): RDMA runtime libraries are not available", RdmaNative.unavailabilityCause());
@@ -444,11 +614,20 @@ public final class RdmaEngineNative {
             MemorySegment cn = (opts.getClientName() != null && !opts.getClientName().isEmpty())
                     ? allocateCStringNoNul(arena, opts.getClientName(), "clientName")
                     : MemorySegment.NULL;
+            MemorySegment tlsSeg = allocateTlsConfig(arena, tls);
             MemorySegment err = arena.allocate(256);
-            MemorySegment eng = (MemorySegment) MH_ENG_CONNECT_EX.invokeExact(h, effectivePort, src, opts.getRxBufferSize(),
-                    Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
-                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), effectiveTransport.code(), opts.getTcpFallbackPort(),
-                    err, 256);
+            MemorySegment eng;
+            if (tlsEnabled) {
+                eng = (MemorySegment) MH_ENG_CONNECT_TLS.invokeExact(h, effectivePort, src, opts.getRxBufferSize(),
+                        Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
+                        opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), effectiveTransport.code(), opts.getTcpFallbackPort(),
+                        tlsSeg, err, 256);
+            } else {
+                eng = (MemorySegment) MH_ENG_CONNECT_EX.invokeExact(h, effectivePort, src, opts.getRxBufferSize(),
+                        Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
+                        opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), effectiveTransport.code(), opts.getTcpFallbackPort(),
+                        err, 256);
+            }
             if (eng.equals(MemorySegment.NULL)) {
                 throw new RdmaException("Zettuce engine connect failed (" + host + ":" + effectivePort + "): " + err.getString(0));
             }
@@ -458,7 +637,13 @@ public final class RdmaEngineNative {
                 if (opts.getRespVersion() == 3) {
                     ignored = (int) MH_ENG_SET_RESP.invokeExact(eng, 3);
                 }
-                if (!p.equals(MemorySegment.NULL)) {
+                if (opts.getCredentialsProvider() != null) {
+                    if (upcallArena == null) {
+                        throw new IllegalStateException("upcallArena is required when credentialsProvider is configured");
+                    }
+                    MemorySegment stub = createCredUpcall(upcallArena, opts.getCredentialsProvider());
+                    ignored = (int) MH_ENG_SET_CRED_CB.invokeExact(eng, stub, MemorySegment.NULL);
+                } else if (!p.equals(MemorySegment.NULL)) {
                     ignored = (int) MH_ENG_SET_AUTH.invokeExact(eng, u, p);
                 }
                 if (opts.getDatabase() > 0) {
@@ -479,6 +664,30 @@ public final class RdmaEngineNative {
             throw e;
         } catch (Throwable t) {
             throw new RdmaException("Zettuce engine connect error", t);
+        }
+    }
+
+    public static boolean engineIsTls(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return false;
+        }
+        try {
+            return ((int) MH_ENG_IS_TLS.invokeExact(eng)) != 0;
+        } catch (Throwable t) {
+            throw new RdmaException("engineIsTls error", t);
+        }
+    }
+
+    public static void engineReplaySession(MemorySegment eng) {
+        try {
+            int rc = (int) MH_ENG_REPLAY_SESSION.invokeExact(eng);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("Zettuce session replay failed: " + engineLastError(eng));
+            }
+        } catch (RdmaException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("Zettuce session replay error", t);
         }
     }
 
@@ -764,6 +973,10 @@ public final class RdmaEngineNative {
     }
 
     public static MemorySegment clusterConnectSeeds(String seedEndpoints, RdmaConnectionOptions opts) {
+        return clusterConnectSeeds(seedEndpoints, opts, null);
+    }
+
+    public static MemorySegment clusterConnectSeeds(String seedEndpoints, RdmaConnectionOptions opts, Arena upcallArena) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment seeds = allocateCStringNoNul(arena, seedEndpoints, "seedEndpoints");
             MemorySegment user = opts.getUsername() != null
@@ -772,11 +985,27 @@ public final class RdmaEngineNative {
             MemorySegment pass = opts.getPassword() != null
                     ? allocateCStringNoNul(arena, opts.getPassword(), "password")
                     : MemorySegment.NULL;
+            MemorySegment tlsSeg = allocateTlsConfig(arena, opts.getTlsOptions());
+            MemorySegment credStub = MemorySegment.NULL;
+            if (opts.getCredentialsProvider() != null) {
+                if (upcallArena == null) {
+                    throw new IllegalStateException("upcallArena is required when credentialsProvider is configured");
+                }
+                credStub = createCredUpcall(upcallArena, opts.getCredentialsProvider());
+            }
             MemorySegment err = arena.allocate(256);
-            MemorySegment cl = (MemorySegment) MH_CLUSTER_CONNECT_EX.invokeExact(seeds, opts.getRxBufferSize(),
-                    Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
-                    opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), opts.getTransport().code(), opts.getRdmaPortOffset(),
-                    user, pass, err, 256);
+            MemorySegment cl;
+            if (!tlsSeg.equals(MemorySegment.NULL) || !credStub.equals(MemorySegment.NULL)) {
+                cl = (MemorySegment) MH_CLUSTER_CONNECT_TLS.invokeExact(seeds, opts.getRxBufferSize(),
+                        Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
+                        opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), opts.getTransport().code(), opts.getRdmaPortOffset(),
+                        user, pass, tlsSeg, credStub, MemorySegment.NULL, err, 256);
+            } else {
+                cl = (MemorySegment) MH_CLUSTER_CONNECT_EX.invokeExact(seeds, opts.getRxBufferSize(),
+                        Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
+                        opts.isBusyPoll() ? 1 : 0, opts.getSpinMicros(), opts.getTransport().code(), opts.getRdmaPortOffset(),
+                        user, pass, err, 256);
+            }
             if (cl.equals(MemorySegment.NULL)) {
                 throw new RdmaException("Zettuce cluster connect failed: " + err.getString(0));
             }
@@ -1031,6 +1260,29 @@ public final class RdmaEngineNative {
             throw e;
         } catch (Throwable t) {
             throw new RdmaException("sentinelGetMasterEx error", t);
+        }
+    }
+
+    public static int sentinelGetMasterTls(String host, int port, String masterName, int timeoutMs, int transport,
+            String username, String password, TlsOptions tls, CredentialsProvider credProvider, MemorySegment outHost,
+            int outHostLen, MemorySegment outPort, MemorySegment errBuf, int errBufLen) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment h = allocateCStringNoNul(arena, host, "host");
+            MemorySegment m = allocateCStringNoNul(arena, masterName, "masterName");
+            MemorySegment u = (username != null && !username.isEmpty())
+                    ? allocateCStringNoNul(arena, username, "username")
+                    : MemorySegment.NULL;
+            MemorySegment p = (password != null && !password.isEmpty())
+                    ? allocateCStringNoNul(arena, password, "password")
+                    : MemorySegment.NULL;
+            MemorySegment tlsSeg = allocateTlsConfig(arena, tls);
+            MemorySegment credStub = createCredUpcall(arena, credProvider);
+            return (int) MH_SENTINEL_GET_MASTER_TLS.invokeExact(h, port, m, timeoutMs, transport, u, p, tlsSeg, credStub,
+                    MemorySegment.NULL, outHost, outHostLen, outPort, errBuf, errBufLen);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelGetMasterTls error", t);
         }
     }
 

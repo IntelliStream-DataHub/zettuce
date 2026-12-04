@@ -54,6 +54,13 @@ public final class ValkeyRdmaClient {
         return RdmaNative.isAvailable();
     }
 
+    public static boolean isTlsAvailable() {
+        if (RdmaNative.isNativeAvailable() && !Boolean.getBoolean("zettuce.force.java.fallback")) {
+            return RdmaEngineNative.tlsIsAvailable();
+        }
+        return true;
+    }
+
     public ValkeyRdmaConnection connect() {
         return new ValkeyRdmaConnection(host, port, options);
     }

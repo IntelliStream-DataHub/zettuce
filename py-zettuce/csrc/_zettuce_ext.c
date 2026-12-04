@@ -61,6 +61,7 @@ static PyObject *ValkeyCommandError = NULL;
 typedef struct py_engine_guard {
     pthread_mutex_t mu;
     valkey_rdma_engine_t *eng;
+    PyObject *cred_cb;
     int in_use;
     int closing;
     int destroyed;
@@ -70,6 +71,7 @@ typedef struct py_engine_guard {
 typedef struct py_cluster_guard {
     pthread_mutex_t mu;
     valkey_rdma_cluster_t *cl;
+    PyObject *cred_cb;
     int active_calls;
     int closing;
     int destroyed;
@@ -98,6 +100,8 @@ static void engine_capsule_destructor(PyObject *cap) {
         valkey_rdma_engine_close(to_close);
     }
     if (free_guard) {
+        Py_XDECREF(g->cred_cb);
+        g->cred_cb = NULL;
         pthread_mutex_destroy(&g->mu);
         free(g);
     }
@@ -125,23 +129,54 @@ static void cluster_capsule_destructor(PyObject *cap) {
         valkey_rdma_cluster_close(to_close);
     }
     if (free_guard) {
+        Py_XDECREF(g->cred_cb);
+        g->cred_cb = NULL;
         pthread_mutex_destroy(&g->mu);
         free(g);
     }
 }
 
-static PyObject *wrap_engine_capsule(valkey_rdma_engine_t *eng) {
+static PyObject *wrap_engine_capsule_cred(valkey_rdma_engine_t *eng, PyObject *cred_cb) {
     py_engine_guard_t *g = (py_engine_guard_t *)calloc(1, sizeof(*g));
     if (!g) {
         valkey_rdma_engine_close(eng);
+        Py_XDECREF(cred_cb);
         return PyErr_NoMemory();
     }
     pthread_mutex_init(&g->mu, NULL);
     g->eng = eng;
+    g->cred_cb = cred_cb;
     g->refs = 1;
     PyObject *cap = PyCapsule_New(g, ENGINE_CAPSULE_NAME, engine_capsule_destructor);
     if (!cap) {
         valkey_rdma_engine_close(eng);
+        Py_XDECREF(cred_cb);
+        pthread_mutex_destroy(&g->mu);
+        free(g);
+        return NULL;
+    }
+    return cap;
+}
+
+static PyObject *wrap_engine_capsule(valkey_rdma_engine_t *eng) {
+    return wrap_engine_capsule_cred(eng, NULL);
+}
+
+static PyObject *wrap_cluster_capsule_cred(valkey_rdma_cluster_t *cl, PyObject *cred_cb) {
+    py_cluster_guard_t *g = (py_cluster_guard_t *)calloc(1, sizeof(*g));
+    if (!g) {
+        valkey_rdma_cluster_close(cl);
+        Py_XDECREF(cred_cb);
+        return PyErr_NoMemory();
+    }
+    pthread_mutex_init(&g->mu, NULL);
+    g->cl = cl;
+    g->cred_cb = cred_cb;
+    g->refs = 1;
+    PyObject *cap = PyCapsule_New(g, CLUSTER_CAPSULE_NAME, cluster_capsule_destructor);
+    if (!cap) {
+        valkey_rdma_cluster_close(cl);
+        Py_XDECREF(cred_cb);
         pthread_mutex_destroy(&g->mu);
         free(g);
         return NULL;
@@ -150,22 +185,7 @@ static PyObject *wrap_engine_capsule(valkey_rdma_engine_t *eng) {
 }
 
 static PyObject *wrap_cluster_capsule(valkey_rdma_cluster_t *cl) {
-    py_cluster_guard_t *g = (py_cluster_guard_t *)calloc(1, sizeof(*g));
-    if (!g) {
-        valkey_rdma_cluster_close(cl);
-        return PyErr_NoMemory();
-    }
-    pthread_mutex_init(&g->mu, NULL);
-    g->cl = cl;
-    g->refs = 1;
-    PyObject *cap = PyCapsule_New(g, CLUSTER_CAPSULE_NAME, cluster_capsule_destructor);
-    if (!cap) {
-        valkey_rdma_cluster_close(cl);
-        pthread_mutex_destroy(&g->mu);
-        free(g);
-        return NULL;
-    }
-    return cap;
+    return wrap_cluster_capsule_cred(cl, NULL);
 }
 
 static valkey_rdma_engine_t *engine_acquire(PyObject *cap, py_engine_guard_t **out_g) {
@@ -239,8 +259,16 @@ static void engine_release(py_engine_guard_t *g) {
         Py_BEGIN_ALLOW_THREADS
         valkey_rdma_engine_close(to_close);
         Py_END_ALLOW_THREADS
+        PyObject *old_cb = NULL;
+        pthread_mutex_lock(&g->mu);
+        old_cb = g->cred_cb;
+        g->cred_cb = NULL;
+        pthread_mutex_unlock(&g->mu);
+        Py_XDECREF(old_cb);
     }
     if (free_guard) {
+        Py_XDECREF(g->cred_cb);
+        g->cred_cb = NULL;
         pthread_mutex_destroy(&g->mu);
         free(g);
     }
@@ -290,8 +318,16 @@ static void cluster_release(py_cluster_guard_t *g) {
         Py_BEGIN_ALLOW_THREADS
         valkey_rdma_cluster_close(to_close);
         Py_END_ALLOW_THREADS
+        PyObject *old_cb = NULL;
+        pthread_mutex_lock(&g->mu);
+        old_cb = g->cred_cb;
+        g->cred_cb = NULL;
+        pthread_mutex_unlock(&g->mu);
+        Py_XDECREF(old_cb);
     }
     if (free_guard) {
+        Py_XDECREF(g->cred_cb);
+        g->cred_cb = NULL;
         pthread_mutex_destroy(&g->mu);
         free(g);
     }
@@ -571,6 +607,214 @@ static PyObject *py_engine_connect(PyObject *self, PyObject *const *args, Py_ssi
     return wrap_engine_capsule(eng);
 }
 
+static int py_copy_str_or_bytes(PyObject *obj, char *buf, uint32_t cap, uint32_t *out_len) {
+    if (!obj || obj == Py_None) {
+        *out_len = 0;
+        return 0;
+    }
+    const char *src = NULL;
+    Py_ssize_t slen = 0;
+    if (PyUnicode_Check(obj)) {
+        src = PyUnicode_AsUTF8AndSize(obj, &slen);
+        if (!src) return -1;
+    } else if (PyBytes_Check(obj)) {
+        if (PyBytes_AsStringAndSize(obj, (char **)&src, &slen) < 0) return -1;
+    } else {
+        return -1;
+    }
+    if (slen < 0 || (uint64_t)slen >= (uint64_t)cap) {
+        return -1;
+    }
+    if (slen > 0) {
+        memcpy(buf, src, (size_t)slen);
+    }
+    buf[slen] = '\0';
+    *out_len = (uint32_t)slen;
+    return 0;
+}
+
+static int32_t py_cred_trampoline(void *ctx,
+                                  char *user_buf,
+                                  uint32_t user_cap,
+                                  uint32_t *user_len,
+                                  char *pass_buf,
+                                  uint32_t pass_cap,
+                                  uint32_t *pass_len) {
+    if (!ctx || !user_len || !pass_len) return -1;
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    int32_t rc = -1;
+    PyObject *res = PyObject_CallNoArgs((PyObject *)ctx);
+    if (!res) {
+        PyErr_Clear();
+        PyGILState_Release(gstate);
+        return -1;
+    }
+    if (PyTuple_Check(res) && PyTuple_GET_SIZE(res) == 2) {
+        PyObject *u = PyTuple_GET_ITEM(res, 0);
+        PyObject *p = PyTuple_GET_ITEM(res, 1);
+        if (py_copy_str_or_bytes(u, user_buf, user_cap, user_len) == 0 &&
+            py_copy_str_or_bytes(p, pass_buf, pass_cap, pass_len) == 0) {
+            rc = 0;
+        }
+    } else if (PyUnicode_Check(res) || PyBytes_Check(res)) {
+        *user_len = 0;
+        if (py_copy_str_or_bytes(res, pass_buf, pass_cap, pass_len) == 0) {
+            rc = 0;
+        }
+    } else {
+        PyObject *u = PyObject_GetAttrString(res, "username");
+        PyObject *p = PyObject_GetAttrString(res, "password");
+        if (u && p) {
+            if (py_copy_str_or_bytes(u, user_buf, user_cap, user_len) == 0 &&
+                py_copy_str_or_bytes(p, pass_buf, pass_cap, pass_len) == 0) {
+                rc = 0;
+            }
+        }
+        Py_XDECREF(u);
+        Py_XDECREF(p);
+    }
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        rc = -1;
+    }
+    Py_DECREF(res);
+    PyGILState_Release(gstate);
+    return rc;
+}
+
+static int parse_tls_tuple(PyObject *obj, valkey_rdma_tls_config_t *out, int *out_enabled) {
+    memset(out, 0, sizeof(*out));
+    *out_enabled = 0;
+    if (!obj || obj == Py_None) {
+        return 0;
+    }
+    if (!PyTuple_Check(obj) || PyTuple_GET_SIZE(obj) != 8) {
+        PyErr_SetString(PyExc_TypeError, "tls config must be None or an 8-tuple");
+        return -1;
+    }
+    int enabled = PyObject_IsTrue(PyTuple_GET_ITEM(obj, 0));
+    if (enabled < 0) return -1;
+    if (!enabled) {
+        return 0;
+    }
+    out->enabled = 1;
+    out->verify_mode = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(obj, 1));
+    out->min_version = (int32_t)PyLong_AsLong(PyTuple_GET_ITEM(obj, 2));
+    PyObject *ca_file = PyTuple_GET_ITEM(obj, 3);
+    PyObject *ca_dir = PyTuple_GET_ITEM(obj, 4);
+    PyObject *cli_cert = PyTuple_GET_ITEM(obj, 5);
+    PyObject *cli_key = PyTuple_GET_ITEM(obj, 6);
+    PyObject *sni = PyTuple_GET_ITEM(obj, 7);
+    if (ca_file != Py_None) {
+        out->ca_cert_file = extract_cstr_no_nul(ca_file, "ca_cert_file");
+        if (!out->ca_cert_file) return -1;
+    }
+    if (ca_dir != Py_None) {
+        out->ca_cert_dir = extract_cstr_no_nul(ca_dir, "ca_cert_dir");
+        if (!out->ca_cert_dir) return -1;
+    }
+    if (cli_cert != Py_None) {
+        out->client_cert_file = extract_cstr_no_nul(cli_cert, "client_cert_file");
+        if (!out->client_cert_file) return -1;
+    }
+    if (cli_key != Py_None) {
+        out->client_key_file = extract_cstr_no_nul(cli_key, "client_key_file");
+        if (!out->client_key_file) return -1;
+    }
+    if (sni != Py_None) {
+        out->sni_host = extract_cstr_no_nul(sni, "sni_host");
+        if (!out->sni_host) return -1;
+    }
+    if (PyErr_Occurred()) return -1;
+    *out_enabled = 1;
+    return 0;
+}
+
+static PyObject *py_tls_is_available(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    (void)self;
+    if (valkey_rdma_tls_is_available() != 0) {
+        Py_RETURN_TRUE;
+    }
+    Py_RETURN_FALSE;
+}
+
+static PyObject *py_engine_connect_tls(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 12) {
+        PyErr_SetString(PyExc_TypeError, "engine_connect_tls expects 12 arguments");
+        return NULL;
+    }
+    const char *host = extract_cstr_no_nul(args[0], "host");
+    if (!host) return NULL;
+    int32_t port = (int32_t)PyLong_AsLong(args[1]);
+    const char *src_addr = (args[2] == Py_None) ? NULL : extract_cstr_no_nul(args[2], "src_addr");
+    if (args[2] != Py_None && !src_addr) return NULL;
+    uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[3]);
+    int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[4]);
+    int32_t io_timeout_ms = (int32_t)PyLong_AsLong(args[5]);
+    int32_t busy_poll = PyObject_IsTrue(args[6]);
+    int32_t spin_us = (int32_t)PyLong_AsLong(args[7]);
+    int32_t transport = (int32_t)PyLong_AsLong(args[8]);
+    int32_t tcp_fallback_port = (int32_t)PyLong_AsLong(args[9]);
+    valkey_rdma_tls_config_t tls_cfg;
+    int tls_enabled = 0;
+    if (parse_tls_tuple(args[10], &tls_cfg, &tls_enabled) != 0) return NULL;
+    PyObject *cred_cb = (args[11] == Py_None) ? NULL : args[11];
+    if (cred_cb && !PyCallable_Check(cred_cb)) {
+        PyErr_SetString(PyExc_TypeError, "credentials_provider must be callable or None");
+        return NULL;
+    }
+    if (PyErr_Occurred()) return NULL;
+
+    char err_buf[256] = {0};
+    valkey_rdma_engine_t *eng = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    eng = valkey_rdma_engine_connect_tls(host, port, src_addr, rx_buf_size,
+                                         connect_timeout_ms, io_timeout_ms,
+                                         busy_poll, spin_us, transport, tcp_fallback_port,
+                                         tls_enabled ? &tls_cfg : NULL,
+                                         err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+
+    if (!eng) {
+        PyErr_Format(RdmaError, "Zettuce connect(%s:%d) failed: %s", host, port, err_buf);
+        return NULL;
+    }
+    if (cred_cb) {
+        Py_INCREF(cred_cb);
+        (void)valkey_rdma_engine_set_cred_cb(eng, py_cred_trampoline, cred_cb);
+    }
+    return wrap_engine_capsule_cred(eng, cred_cb);
+}
+
+static PyObject *py_engine_is_tls(PyObject *self, PyObject *cap) {
+    (void)self;
+    py_engine_guard_t *g = NULL;
+    valkey_rdma_engine_t *eng = engine_acquire(cap, &g);
+    if (!eng) return NULL;
+    int32_t v = valkey_rdma_engine_is_tls(eng);
+    engine_release(g);
+    return PyBool_FromLong(v != 0);
+}
+
+static PyObject *py_engine_replay_session(PyObject *self, PyObject *cap) {
+    (void)self;
+    py_engine_guard_t *g = NULL;
+    valkey_rdma_engine_t *eng = engine_acquire(cap, &g);
+    if (!eng) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_engine_replay_session(eng);
+    Py_END_ALLOW_THREADS
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Session replay failed: %s", valkey_rdma_engine_last_error(eng));
+        engine_release(g);
+        return NULL;
+    }
+    engine_release(g);
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_engine_connect_ex(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 10) {
@@ -791,6 +1035,12 @@ static PyObject *py_engine_close(PyObject *self, PyObject *cap) {
                 Py_BEGIN_ALLOW_THREADS
                 valkey_rdma_engine_close(to_close);
                 Py_END_ALLOW_THREADS
+                PyObject *old_cb = NULL;
+                pthread_mutex_lock(&g->mu);
+                old_cb = g->cred_cb;
+                g->cred_cb = NULL;
+                pthread_mutex_unlock(&g->mu);
+                Py_XDECREF(old_cb);
             }
         }
     }
@@ -1566,6 +1816,12 @@ static PyObject *py_cluster_close(PyObject *self, PyObject *cap) {
                 Py_BEGIN_ALLOW_THREADS
                 valkey_rdma_cluster_close(to_close);
                 Py_END_ALLOW_THREADS
+                PyObject *old_cb = NULL;
+                pthread_mutex_lock(&g->mu);
+                old_cb = g->cred_cb;
+                g->cred_cb = NULL;
+                pthread_mutex_unlock(&g->mu);
+                Py_XDECREF(old_cb);
             }
         }
     }
@@ -2091,6 +2347,104 @@ static PyObject *py_sentinel_get_master_ex(PyObject *self, PyObject *const *args
     return Py_BuildValue("(si)", out_host, (int)out_port);
 }
 
+static PyObject *py_sentinel_get_master_tls(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 9) {
+        PyErr_SetString(PyExc_TypeError,
+                        "sentinel_get_master_tls(host, port, master_name, timeout_ms, transport, username, password, tls, cred_cb)");
+        return NULL;
+    }
+    const char *host = extract_cstr_no_nul(args[0], "host");
+    if (!host) return NULL;
+    int32_t port = (int32_t)PyLong_AsLong(args[1]);
+    const char *master_name = extract_cstr_no_nul(args[2], "master_name");
+    if (!master_name) return NULL;
+    int32_t timeout_ms = (int32_t)PyLong_AsLong(args[3]);
+    int32_t transport = (int32_t)PyLong_AsLong(args[4]);
+    const char *username = (args[5] == Py_None) ? NULL : extract_cstr_no_nul(args[5], "username");
+    if (args[5] != Py_None && !username) return NULL;
+    const char *password = (args[6] == Py_None) ? NULL : extract_cstr_no_nul(args[6], "password");
+    if (args[6] != Py_None && !password) return NULL;
+    valkey_rdma_tls_config_t tls_cfg;
+    int tls_enabled = 0;
+    if (parse_tls_tuple(args[7], &tls_cfg, &tls_enabled) != 0) return NULL;
+    PyObject *cred_cb = (args[8] == Py_None) ? NULL : args[8];
+    if (cred_cb && !PyCallable_Check(cred_cb)) {
+        PyErr_SetString(PyExc_TypeError, "credentials_provider must be callable or None");
+        return NULL;
+    }
+    if (PyErr_Occurred()) return NULL;
+
+    char out_host[128] = {0};
+    int32_t out_port = 0;
+    char err_buf[256] = {0};
+    if (cred_cb) Py_INCREF(cred_cb);
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_sentinel_get_master_tls(host, port, master_name, timeout_ms,
+                                             transport, username, password,
+                                             tls_enabled ? &tls_cfg : NULL,
+                                             cred_cb ? py_cred_trampoline : NULL, cred_cb,
+                                             out_host, (uint32_t)sizeof(out_host),
+                                             &out_port, err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(cred_cb);
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Sentinel lookup failed: %s", err_buf);
+        return NULL;
+    }
+    return Py_BuildValue("(si)", out_host, (int)out_port);
+}
+
+static PyObject *py_cluster_connect_tls(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 12) {
+        PyErr_SetString(PyExc_TypeError, "cluster_connect_tls expects 12 arguments");
+        return NULL;
+    }
+    const char *seeds = extract_cstr_no_nul(args[0], "seeds");
+    if (!seeds) return NULL;
+    uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[1]);
+    int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[2]);
+    int32_t io_timeout_ms = (int32_t)PyLong_AsLong(args[3]);
+    int32_t busy_poll = PyObject_IsTrue(args[4]);
+    int32_t spin_us = (int32_t)PyLong_AsLong(args[5]);
+    int32_t transport = (int32_t)PyLong_AsLong(args[6]);
+    int32_t rdma_port_offset = (int32_t)PyLong_AsLong(args[7]);
+    const char *username = (args[8] == Py_None) ? NULL : extract_cstr_no_nul(args[8], "username");
+    if (args[8] != Py_None && !username) return NULL;
+    const char *password = (args[9] == Py_None) ? NULL : extract_cstr_no_nul(args[9], "password");
+    if (args[9] != Py_None && !password) return NULL;
+    valkey_rdma_tls_config_t tls_cfg;
+    int tls_enabled = 0;
+    if (parse_tls_tuple(args[10], &tls_cfg, &tls_enabled) != 0) return NULL;
+    PyObject *cred_cb = (args[11] == Py_None) ? NULL : args[11];
+    if (cred_cb && !PyCallable_Check(cred_cb)) {
+        PyErr_SetString(PyExc_TypeError, "credentials_provider must be callable or None");
+        return NULL;
+    }
+    if (PyErr_Occurred()) return NULL;
+
+    char err_buf[256] = {0};
+    valkey_rdma_cluster_t *cl = NULL;
+    if (cred_cb) Py_INCREF(cred_cb);
+    Py_BEGIN_ALLOW_THREADS
+    cl = valkey_rdma_cluster_connect_tls(seeds, rx_buf_size, connect_timeout_ms, io_timeout_ms,
+                                         busy_poll, spin_us, transport, rdma_port_offset,
+                                         username, password,
+                                         tls_enabled ? &tls_cfg : NULL,
+                                         cred_cb ? py_cred_trampoline : NULL, cred_cb,
+                                         err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+    if (!cl) {
+        Py_XDECREF(cred_cb);
+        PyErr_Format(RdmaError, "Cluster connect(%s) failed: %s", seeds, err_buf);
+        return NULL;
+    }
+    return wrap_cluster_capsule_cred(cl, cred_cb);
+}
+
 static PyObject *py_cluster_connect_ex(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 10) {
@@ -2191,8 +2545,12 @@ static PyObject *py_pubsub_spublish(PyObject *self, PyObject *const *args, Py_ss
 
 static PyMethodDef ValkeyRdmaMethods[] = {
     {"is_available", py_is_available, METH_NOARGS, "Probe whether RDMA runtime libraries are available."},
+    {"tls_is_available", py_tls_is_available, METH_NOARGS, "Probe whether OpenSSL runtime libraries are available for TLS/mTLS."},
     {"engine_connect", FASTCALL_CAST(py_engine_connect), METH_FASTCALL, "Connect a native valkey_rdma_engine_t."},
     {"engine_connect_ex", FASTCALL_CAST(py_engine_connect_ex), METH_FASTCALL, "Connect RDMA/TCP/AUTO valkey_rdma_engine_t."},
+    {"engine_connect_tls", FASTCALL_CAST(py_engine_connect_tls), METH_FASTCALL, "Connect RDMA/TCP/TLS valkey_rdma_engine_t with optional cred_cb."},
+    {"engine_is_tls", py_engine_is_tls, METH_O, "Return True if engine uses TLS."},
+    {"engine_replay_session", py_engine_replay_session, METH_O, "Replay session state (dynamic AUTH, HELLO, SELECT, CLIENT SETNAME)."},
     {"engine_set_session", FASTCALL_CAST(py_engine_set_session), METH_FASTCALL, "Configure auth/db/resp/retry replay state."},
     {"engine_reconnect", py_engine_reconnect, METH_O, "Reconnect with backoff+jitter and replay session state."},
     {"engine_transport", py_engine_transport, METH_O, "Return active transport (0=RDMA, 1=TCP)."},
@@ -2224,6 +2582,7 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"key_slot", py_key_slot, METH_O, "Compute Valkey Cluster CRC16 slot (0..16383) with hash-tag support."},
     {"cluster_connect", FASTCALL_CAST(py_cluster_connect), METH_FASTCALL, "Connect a C Valkey Cluster RDMA client."},
     {"cluster_connect_ex", FASTCALL_CAST(py_cluster_connect_ex), METH_FASTCALL, "Connect multi-seed RDMA/TCP/AUTO Valkey Cluster client."},
+    {"cluster_connect_tls", FASTCALL_CAST(py_cluster_connect_tls), METH_FASTCALL, "Connect multi-seed Valkey Cluster client with TLS/cred_cb."},
     {"cluster_close", py_cluster_close, METH_O, "Close a C Valkey Cluster RDMA client."},
     {"cluster_interrupt", py_cluster_interrupt, METH_O, "Interrupt active node calls on a C Valkey Cluster client."},
     {"cluster_node_count", py_cluster_node_count, METH_O, "Return active cluster master node count."},
@@ -2244,6 +2603,7 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"pubsub_poll", FASTCALL_CAST(py_pubsub_poll), METH_FASTCALL, "Poll next Pub/Sub message with timeout."},
     {"sentinel_get_master", FASTCALL_CAST(py_sentinel_get_master), METH_FASTCALL, "Resolve master from Valkey Sentinel."},
     {"sentinel_get_master_ex", FASTCALL_CAST(py_sentinel_get_master_ex), METH_FASTCALL, "Resolve master from Valkey Sentinel with transport and auth."},
+    {"sentinel_get_master_tls", FASTCALL_CAST(py_sentinel_get_master_tls), METH_FASTCALL, "Resolve master from Valkey Sentinel with TLS and cred_cb."},
     {NULL, NULL, 0, NULL},
 };
 
@@ -2307,6 +2667,12 @@ PyMODINIT_FUNC PyInit__zettuce_ext(void) {
     PyModule_AddIntConstant(m, "RETRY_NONE", VK_RETRY_NONE);
     PyModule_AddIntConstant(m, "RETRY_SAFE_ONLY", VK_RETRY_SAFE_ONLY);
     PyModule_AddIntConstant(m, "RETRY_ALWAYS", VK_RETRY_ALWAYS);
+    PyModule_AddIntConstant(m, "TLS_VERIFY_FULL", VK_TLS_VERIFY_FULL);
+    PyModule_AddIntConstant(m, "TLS_VERIFY_CA", VK_TLS_VERIFY_CA);
+    PyModule_AddIntConstant(m, "TLS_VERIFY_NONE", VK_TLS_VERIFY_NONE);
+    PyModule_AddIntConstant(m, "TLS_VERSION_DEFAULT", VK_TLS_VERSION_DEFAULT);
+    PyModule_AddIntConstant(m, "TLS_VERSION_1_2", VK_TLS_VERSION_1_2);
+    PyModule_AddIntConstant(m, "TLS_VERSION_1_3", VK_TLS_VERSION_1_3);
     PyModule_AddIntConstant(m, "DEFAULT_RX_LEN", VALKEY_RDMA_DEFAULT_RX_LEN);
     return m;
 }

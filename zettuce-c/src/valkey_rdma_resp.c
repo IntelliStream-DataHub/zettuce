@@ -162,6 +162,7 @@ struct valkey_rdma_engine {
     int32_t connect_timeout_ms;
     int32_t transport;
     int32_t tcp_fallback_port;
+    vk_tls_owned_t tls;
 
     /* Session state automatically replayed on valkey_rdma_engine_reconnect(). */
     char *auth_user;
@@ -169,6 +170,8 @@ struct valkey_rdma_engine {
     char *auth_pass;
     size_t auth_pass_len;
     int32_t has_auth;
+    valkey_rdma_cred_cb_t cred_cb;
+    void *cred_ctx;
     int32_t db_index;
     int32_t resp_version;
     char *client_name;
@@ -1575,10 +1578,126 @@ static int32_t exec_raw_no_sniff(valkey_rdma_engine_t *eng,
     return valkey_rdma_engine_read_one_reply(eng, eng->io_timeout_ms, out_reply);
 }
 
+static int32_t vk_dup_opt_str(const char *src, char **dst) {
+    *dst = NULL;
+    if (!src || src[0] == '\0') {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    *dst = strdup(src);
+    return *dst ? VALKEY_RDMA_FFM_OK : VALKEY_RDMA_FFM_ERR;
+}
+
+int32_t vk_tls_owned_copy(vk_tls_owned_t *dst, const valkey_rdma_tls_config_t *src) {
+    if (!dst) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    memset(dst, 0, sizeof(*dst));
+    if (!src || !src->enabled) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    dst->enabled = 1;
+    dst->verify_mode = src->verify_mode;
+    dst->min_version = src->min_version;
+    if (vk_dup_opt_str(src->ca_cert_file, &dst->ca_cert_file) != VALKEY_RDMA_FFM_OK ||
+        vk_dup_opt_str(src->ca_cert_dir, &dst->ca_cert_dir) != VALKEY_RDMA_FFM_OK ||
+        vk_dup_opt_str(src->client_cert_file, &dst->client_cert_file) != VALKEY_RDMA_FFM_OK ||
+        vk_dup_opt_str(src->client_key_file, &dst->client_key_file) != VALKEY_RDMA_FFM_OK ||
+        vk_dup_opt_str(src->sni_host, &dst->sni_host) != VALKEY_RDMA_FFM_OK) {
+        vk_tls_owned_free(dst);
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    return VALKEY_RDMA_FFM_OK;
+}
+
+void vk_tls_owned_free(vk_tls_owned_t *owned) {
+    if (!owned) {
+        return;
+    }
+    free(owned->ca_cert_file);
+    free(owned->ca_cert_dir);
+    free(owned->client_cert_file);
+    free(owned->client_key_file);
+    free(owned->sni_host);
+    memset(owned, 0, sizeof(*owned));
+}
+
+void vk_tls_owned_to_cfg(const vk_tls_owned_t *owned, valkey_rdma_tls_config_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!owned || !owned->enabled) {
+        return;
+    }
+    out->enabled = 1;
+    out->verify_mode = owned->verify_mode;
+    out->min_version = owned->min_version;
+    out->ca_cert_file = owned->ca_cert_file;
+    out->ca_cert_dir = owned->ca_cert_dir;
+    out->client_cert_file = owned->client_cert_file;
+    out->client_key_file = owned->client_key_file;
+    out->sni_host = owned->sni_host;
+}
+
 static int32_t replay_session_state(valkey_rdma_engine_t *eng) {
     valkey_rdma_reply_t rep;
     /* 1. AUTH [username] password MUST precede HELLO 3 on Valkey/Redis with requirepass/ACL. */
-    if (eng->has_auth && eng->auth_pass && eng->auth_pass_len > 0) {
+    if (eng->cred_cb) {
+        enum { VK_CRED_USER_CAP = 1024, VK_CRED_PASS_CAP = 16384 };
+        char *ubuf = (char *)calloc(1, VK_CRED_USER_CAP);
+        char *pbuf = (char *)calloc(1, VK_CRED_PASS_CAP);
+        if (!ubuf || !pbuf) {
+            free(ubuf);
+            free(pbuf);
+            eng_set_error(eng, "out of memory allocating credential buffer");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        uint32_t ulen = 0;
+        uint32_t plen = 0;
+        int32_t cb_rc = eng->cred_cb(eng->cred_ctx,
+                                     ubuf, (uint32_t)(VK_CRED_USER_CAP - 1U), &ulen,
+                                     pbuf, (uint32_t)(VK_CRED_PASS_CAP - 1U), &plen);
+        if (cb_rc != VALKEY_RDMA_FFM_OK) {
+            explicit_bzero(ubuf, VK_CRED_USER_CAP);
+            explicit_bzero(pbuf, VK_CRED_PASS_CAP);
+            free(ubuf);
+            free(pbuf);
+            eng_set_error(eng, "credential provider callback failed (rc=%d)", cb_rc);
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        if (ulen >= VK_CRED_USER_CAP || plen >= VK_CRED_PASS_CAP) {
+            explicit_bzero(ubuf, VK_CRED_USER_CAP);
+            explicit_bzero(pbuf, VK_CRED_PASS_CAP);
+            free(ubuf);
+            free(pbuf);
+            eng_set_error(eng, "credential provider returned out-of-bounds length");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+        int32_t auth_rc = VALKEY_RDMA_FFM_OK;
+        if (plen > 0) {
+            if (ulen > 0) {
+                const void *argv[3] = {"AUTH", ubuf, pbuf};
+                uint32_t lens[3] = {4, ulen, plen};
+                auth_rc = exec_raw_no_sniff(eng, 3, argv, lens, &rep);
+            } else {
+                const void *argv[2] = {"AUTH", pbuf};
+                uint32_t lens[2] = {4, plen};
+                auth_rc = exec_raw_no_sniff(eng, 2, argv, lens, &rep);
+            }
+            if (auth_rc != VALKEY_RDMA_FFM_OK || rep.type == VK_REPLY_ERROR) {
+                if (auth_rc == VALKEY_RDMA_FFM_OK && rep.type == VK_REPLY_ERROR) {
+                    eng_set_error(eng, "AUTH (dynamic credentials) failed: %.*s",
+                                  (int)rep.str_len, (const char *)rep.ptr);
+                }
+                explicit_bzero(ubuf, VK_CRED_USER_CAP);
+                explicit_bzero(pbuf, VK_CRED_PASS_CAP);
+                free(ubuf);
+                free(pbuf);
+                return VALKEY_RDMA_FFM_ERR;
+            }
+        }
+        explicit_bzero(ubuf, VK_CRED_USER_CAP);
+        explicit_bzero(pbuf, VK_CRED_PASS_CAP);
+        free(ubuf);
+        free(pbuf);
+    } else if (eng->has_auth && eng->auth_pass && eng->auth_pass_len > 0) {
         int32_t rc;
         if (eng->auth_user && eng->auth_user_len > 0) {
             const void *argv[3] = {"AUTH", eng->auth_user, eng->auth_pass};
@@ -1637,21 +1756,22 @@ static int32_t replay_session_state(valkey_rdma_engine_t *eng) {
     return VALKEY_RDMA_FFM_OK;
 }
 
-valkey_rdma_engine_t *valkey_rdma_engine_connect_ex(const char *host,
-                                                    int32_t port,
-                                                    const char *src_addr,
-                                                    uint32_t rx_buf_size,
-                                                    int32_t connect_timeout_ms,
-                                                    int32_t io_timeout_ms,
-                                                    int32_t busy_poll,
-                                                    int32_t spin_us,
-                                                    int32_t transport,
-                                                    int32_t tcp_fallback_port,
-                                                    char *err_buf,
-                                                    uint32_t err_buf_len) {
-    valkey_rdma_conn_t *conn = valkey_rdma_connect_ex(
+valkey_rdma_engine_t *valkey_rdma_engine_connect_tls(const char *host,
+                                                     int32_t port,
+                                                     const char *src_addr,
+                                                     uint32_t rx_buf_size,
+                                                     int32_t connect_timeout_ms,
+                                                     int32_t io_timeout_ms,
+                                                     int32_t busy_poll,
+                                                     int32_t spin_us,
+                                                     int32_t transport,
+                                                     int32_t tcp_fallback_port,
+                                                     const valkey_rdma_tls_config_t *tls_cfg,
+                                                     char *err_buf,
+                                                     uint32_t err_buf_len) {
+    valkey_rdma_conn_t *conn = valkey_rdma_connect_tls(
         host, port, src_addr, rx_buf_size, connect_timeout_ms, busy_poll,
-        transport, tcp_fallback_port, err_buf, err_buf_len);
+        transport, tcp_fallback_port, tls_cfg, err_buf, err_buf_len);
     if (!conn) {
         return NULL;
     }
@@ -1694,6 +1814,11 @@ valkey_rdma_engine_t *valkey_rdma_engine_connect_ex(const char *host,
             return NULL;
         }
     }
+    if (vk_tls_owned_copy(&eng->tls, tls_cfg) != VALKEY_RDMA_FFM_OK) {
+        valkey_rdma_engine_close(eng);
+        if (err_buf && err_buf_len > 0) snprintf(err_buf, err_buf_len, "out of memory");
+        return NULL;
+    }
     eng->rx_buf_size = rx_buf_size;
     eng->connect_timeout_ms = connect_timeout_ms > 0 ? connect_timeout_ms : 5000;
     eng->transport = transport;
@@ -1705,6 +1830,25 @@ valkey_rdma_engine_t *valkey_rdma_engine_connect_ex(const char *host,
     eng->base_backoff_ms = 5;
     eng->rng_state = (uint64_t)(uintptr_t)eng ^ (uint64_t)time(NULL);
     return eng;
+}
+
+valkey_rdma_engine_t *valkey_rdma_engine_connect_ex(const char *host,
+                                                    int32_t port,
+                                                    const char *src_addr,
+                                                    uint32_t rx_buf_size,
+                                                    int32_t connect_timeout_ms,
+                                                    int32_t io_timeout_ms,
+                                                    int32_t busy_poll,
+                                                    int32_t spin_us,
+                                                    int32_t transport,
+                                                    int32_t tcp_fallback_port,
+                                                    char *err_buf,
+                                                    uint32_t err_buf_len) {
+    return valkey_rdma_engine_connect_tls(host, port, src_addr, rx_buf_size,
+                                          connect_timeout_ms, io_timeout_ms,
+                                          busy_poll, spin_us, transport,
+                                          tcp_fallback_port, NULL,
+                                          err_buf, err_buf_len);
 }
 
 valkey_rdma_engine_t *valkey_rdma_engine_connect(const char *host,
@@ -1755,6 +1899,7 @@ void valkey_rdma_engine_close(valkey_rdma_engine_t *eng) {
     free(eng->host);
     free(eng->src_addr);
     free(eng->client_name);
+    vk_tls_owned_free(&eng->tls);
     /* Securely wipe sensitive credential buffers before freeing (CE-8). */
     resp_secure_wipe_free(&eng->auth_user, &eng->auth_user_len);
     resp_secure_wipe_free(&eng->auth_pass, &eng->auth_pass_len);
@@ -1767,6 +1912,10 @@ int32_t valkey_rdma_engine_is_connected(valkey_rdma_engine_t *eng) {
 
 int32_t valkey_rdma_engine_transport(valkey_rdma_engine_t *eng) {
     return (eng && eng->conn) ? valkey_rdma_conn_transport(eng->conn) : VALKEY_RDMA_FFM_ERR;
+}
+
+int32_t valkey_rdma_engine_is_tls(valkey_rdma_engine_t *eng) {
+    return (eng && eng->conn) ? valkey_rdma_conn_is_tls(eng->conn) : 0;
 }
 
 int32_t valkey_rdma_engine_in_transaction(valkey_rdma_engine_t *eng) {
@@ -1877,6 +2026,22 @@ int32_t valkey_rdma_engine_set_auth(valkey_rdma_engine_t *eng, const char *usern
     return engine_set_auth_bytes(eng, username, ulen, password, plen);
 }
 
+int32_t valkey_rdma_engine_set_cred_cb(valkey_rdma_engine_t *eng,
+                                       valkey_rdma_cred_cb_t cb,
+                                       void *ctx) {
+    if (!eng) return VALKEY_RDMA_FFM_ERR;
+    eng->cred_cb = cb;
+    eng->cred_ctx = ctx;
+    return VALKEY_RDMA_FFM_OK;
+}
+
+int32_t valkey_rdma_engine_replay_session(valkey_rdma_engine_t *eng) {
+    if (!eng || !eng->conn || !valkey_rdma_is_connected(eng->conn)) {
+        return VALKEY_RDMA_FFM_EOF;
+    }
+    return replay_session_state(eng);
+}
+
 int32_t valkey_rdma_engine_set_db(valkey_rdma_engine_t *eng, int32_t db_index) {
     if (!eng || db_index < 0) return VALKEY_RDMA_FFM_ERR;
     eng->db_index = db_index;
@@ -1964,10 +2129,13 @@ int32_t valkey_rdma_engine_reconnect(valkey_rdma_engine_t *eng) {
                 return VALKEY_RDMA_FFM_EOF;
             }
         }
-        valkey_rdma_conn_t *nc = valkey_rdma_connect_ex(
+        valkey_rdma_tls_config_t tls_cfg;
+        vk_tls_owned_to_cfg(&eng->tls, &tls_cfg);
+        valkey_rdma_conn_t *nc = valkey_rdma_connect_tls(
             eng->host, eng->port, (eng->src_addr && eng->src_addr[0]) ? eng->src_addr : NULL,
             eng->rx_buf_size, eng->connect_timeout_ms, eng->busy_poll,
-            eng->transport, eng->tcp_fallback_port, err, sizeof(err));
+            eng->transport, eng->tcp_fallback_port,
+            eng->tls.enabled ? &tls_cfg : NULL, err, sizeof(err));
         if (!nc) {
             continue;
         }

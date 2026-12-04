@@ -2,6 +2,7 @@ package ai.intellistream.zettuce;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -17,12 +18,33 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Stream;
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * Pure-Java zero-dependency TCP and Unix-domain-socket RESP2/RESP3 fallback backend.
@@ -51,6 +73,8 @@ final class JavaTcpRespBackend implements AutoCloseable {
     private final RdmaConnectionOptions options;
 
     private final boolean isUnix;
+
+    private final boolean tlsEnabled;
 
     private final RdmaConnectionOptions.Transport activeTransport;
 
@@ -121,7 +145,13 @@ final class JavaTcpRespBackend implements AutoCloseable {
         this.options = options;
         this.isUnix = options.getTransport() == RdmaConnectionOptions.Transport.UNIX || host.startsWith("/")
                 || host.startsWith("unix://");
-        if (options.getTransport() == RdmaConnectionOptions.Transport.RDMA && !this.isUnix) {
+        TlsOptions tls = options.getTlsOptions();
+        this.tlsEnabled = tls != null && tls.isEnabled();
+        if (this.tlsEnabled) {
+            if (options.getTransport() == RdmaConnectionOptions.Transport.RDMA || this.isUnix) {
+                throw new RdmaException("TLS is only supported over TCP transport (cleartext RDMA/UNIX downgrade refused)");
+            }
+        } else if (options.getTransport() == RdmaConnectionOptions.Transport.RDMA && !this.isUnix) {
             throw new RdmaException("RDMA transport requires native libvalkey_rdma_ffm.so on Linux",
                     RdmaNative.nativeUnavailabilityCause());
         }
@@ -178,21 +208,232 @@ final class JavaTcpRespBackend implements AutoCloseable {
                 }
                 int connMs = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, options.getConnectTimeout().toMillis()));
                 sock.connect(new InetSocketAddress(host, port), connMs);
+                // Publish raw socket immediately so interrupt() or TLS setup failure always closes it.
                 this.tcpSocket = sock;
                 if (closed) {
                     closeTransportOnly();
                     throw new RdmaException("ValkeyRdmaConnection is closed");
                 }
-                this.in = new BufferedInputStream(sock.getInputStream(), 65536);
-                this.out = new BufferedOutputStream(sock.getOutputStream(), 65536);
+                Socket effectiveSock = sock;
+                if (this.tlsEnabled) {
+                    effectiveSock = wrapTlsSocket(sock, options.getTlsOptions(), connMs, ioMs);
+                }
+                if (closed) {
+                    closeTransportOnly();
+                    throw new RdmaException("ValkeyRdmaConnection is closed");
+                }
+                this.in = new BufferedInputStream(effectiveSock.getInputStream(), 65536);
+                this.out = new BufferedOutputStream(effectiveSock.getOutputStream(), 65536);
             }
             this.open = true;
             this.inTransaction = false;
-        } catch (IOException e) {
+        } catch (RdmaException e) {
             closeTransportOnly();
+            throw e;
+        } catch (Throwable e) {
+            closeTransportOnly();
+            if (e instanceof Error err) {
+                throw err;
+            }
             throw new RdmaException("Pure-Java fallback connect failed (" + host + (isUnix ? "" : ":" + port) + "): "
                     + e.getMessage(), e);
         }
+    }
+
+    private static boolean isIpLiteral(String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        if (value.indexOf(':') >= 0) {
+            return true;
+        }
+        int dots = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '.') {
+                dots++;
+            } else if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return dots == 3;
+    }
+
+    private static void loadPemCertificates(Path path, CertificateFactory cf, KeyStore ks, int[] idx)
+            throws IOException, GeneralSecurityException {
+        byte[] pem = Files.readAllBytes(path);
+        Collection<? extends Certificate> certs = cf.generateCertificates(new ByteArrayInputStream(pem));
+        for (Certificate c : certs) {
+            ks.setCertificateEntry("ca-" + (idx[0]++), c);
+        }
+    }
+
+    private static PrivateKey loadPemPrivateKey(Path path) throws IOException, GeneralSecurityException {
+        String pem = Files.readString(path, StandardCharsets.US_ASCII);
+        String beginMarker;
+        String endMarker;
+        boolean isPkcs1Rsa;
+        if (pem.contains("-----BEGIN PRIVATE KEY-----")) {
+            beginMarker = "-----BEGIN PRIVATE KEY-----";
+            endMarker = "-----END PRIVATE KEY-----";
+            isPkcs1Rsa = false;
+        } else if (pem.contains("-----BEGIN RSA PRIVATE KEY-----")) {
+            beginMarker = "-----BEGIN RSA PRIVATE KEY-----";
+            endMarker = "-----END RSA PRIVATE KEY-----";
+            isPkcs1Rsa = true;
+        } else {
+            throw new GeneralSecurityException("No PKCS#8 or PKCS#1 RSA private key PEM block found in " + path);
+        }
+        int start = pem.indexOf(beginMarker) + beginMarker.length();
+        int end = pem.indexOf(endMarker, start);
+        if (end < 0) {
+            throw new GeneralSecurityException("Malformed PEM private key block in " + path);
+        }
+        String stripped = pem.substring(start, end).replaceAll("\\s+", "");
+        byte[] der = Base64.getDecoder().decode(stripped);
+        byte[] pkcs8 = isPkcs1Rsa ? wrapPkcs1RsaAsPkcs8(der) : der;
+        PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(pkcs8);
+        for (String alg : new String[] { "RSA", "EC", "Ed25519", "Ed448" }) {
+            try {
+                return KeyFactory.getInstance(alg).generatePrivate(spec);
+            } catch (GeneralSecurityException ignored) {
+                // try next key algorithm
+            }
+        }
+        throw new GeneralSecurityException("Unsupported private key algorithm in " + path);
+    }
+
+    private static byte[] wrapPkcs1RsaAsPkcs8(byte[] pkcs1) {
+        // Minimal DER PKCS#8 PrivateKeyInfo wrapper for RSAPrivateKey (OID 1.2.840.113549.1.1.1)
+        byte[] rsaAlgId = new byte[] {
+            0x30, 0x0d, 0x06, 0x09, 0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00
+        };
+        byte[] version = new byte[] { 0x02, 0x01, 0x00 };
+        byte[] octHeader = derTagAndLen(0x04, pkcs1.length);
+        int innerLen = version.length + rsaAlgId.length + octHeader.length + pkcs1.length;
+        byte[] seqHeader = derTagAndLen(0x30, innerLen);
+        byte[] out = new byte[seqHeader.length + innerLen];
+        int p = 0;
+        System.arraycopy(seqHeader, 0, out, p, seqHeader.length);
+        p += seqHeader.length;
+        System.arraycopy(version, 0, out, p, version.length);
+        p += version.length;
+        System.arraycopy(rsaAlgId, 0, out, p, rsaAlgId.length);
+        p += rsaAlgId.length;
+        System.arraycopy(octHeader, 0, out, p, octHeader.length);
+        p += octHeader.length;
+        System.arraycopy(pkcs1, 0, out, p, pkcs1.length);
+        return out;
+    }
+
+    private static byte[] derTagAndLen(int tag, int len) {
+        if (len < 128) {
+            return new byte[] { (byte) tag, (byte) len };
+        }
+        if (len < 256) {
+            return new byte[] { (byte) tag, (byte) 0x81, (byte) len };
+        }
+        return new byte[] { (byte) tag, (byte) 0x82, (byte) (len >> 8), (byte) len };
+    }
+
+    private SSLSocket wrapTlsSocket(Socket rawSock, TlsOptions tls, int connMs, int ioMs)
+            throws IOException, GeneralSecurityException {
+        TrustManager[] tms = null;
+        if (tls.getVerifyMode() == TlsOptions.VerifyMode.NONE) {
+            tms = new TrustManager[] { new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            } };
+        } else if ((tls.getCaCertFile() != null && !tls.getCaCertFile().isEmpty())
+                || (tls.getCaCertDir() != null && !tls.getCaCertDir().isEmpty())) {
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            KeyStore ts = KeyStore.getInstance(KeyStore.getDefaultType());
+            ts.load(null, null);
+            int[] idx = new int[] { 0 };
+            if (tls.getCaCertFile() != null && !tls.getCaCertFile().isEmpty()) {
+                loadPemCertificates(Path.of(tls.getCaCertFile()), cf, ts, idx);
+            }
+            if (tls.getCaCertDir() != null && !tls.getCaCertDir().isEmpty()) {
+                try (Stream<Path> files = Files.list(Path.of(tls.getCaCertDir()))) {
+                    for (Path p : files.toList()) {
+                        if (Files.isRegularFile(p)) {
+                            try {
+                                loadPemCertificates(p, cf, ts, idx);
+                            } catch (GeneralSecurityException ignored) {
+                                // ignore non-cert files in CA directory
+                            }
+                        }
+                    }
+                }
+            }
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(ts);
+            tms = tmf.getTrustManagers();
+        }
+
+        KeyManager[] kms = null;
+        boolean hasCliCert = tls.getClientCertFile() != null && !tls.getClientCertFile().isEmpty();
+        boolean hasCliKey = tls.getClientKeyFile() != null && !tls.getClientKeyFile().isEmpty();
+        if (hasCliCert || hasCliKey) {
+            if (!hasCliCert || !hasCliKey) {
+                throw new GeneralSecurityException("mTLS requires both clientCertFile and clientKeyFile");
+            }
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            Collection<? extends Certificate> chainCol;
+            try (InputStream is = Files.newInputStream(Path.of(tls.getClientCertFile()))) {
+                chainCol = cf.generateCertificates(is);
+            }
+            Certificate[] chain = chainCol.toArray(new Certificate[0]);
+            PrivateKey key = loadPemPrivateKey(Path.of(tls.getClientKeyFile()));
+            KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+            ks.load(null, null);
+            char[] emptyPass = new char[0];
+            ks.setKeyEntry("client", key, emptyPass, chain);
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(ks, emptyPass);
+            kms = kmf.getKeyManagers();
+        }
+
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(kms, tms, null);
+        String peerHost = (tls.getSniHost() != null && !tls.getSniHost().isEmpty()) ? tls.getSniHost() : host;
+        SSLSocket sslSock = (SSLSocket) ctx.getSocketFactory().createSocket(rawSock, peerHost, port, true);
+        // Publish SSLSocket before handshake so interrupt() can abort an in-flight TLS handshake.
+        this.tcpSocket = sslSock;
+        SSLParameters params = sslSock.getSSLParameters();
+        if (tls.getMinVersion() == TlsOptions.TlsVersion.TLS_1_3) {
+            params.setProtocols(new String[] { "TLSv1.3" });
+        } else {
+            params.setProtocols(new String[] { "TLSv1.3", "TLSv1.2" });
+        }
+        if (tls.getVerifyMode() == TlsOptions.VerifyMode.FULL) {
+            params.setEndpointIdentificationAlgorithm("HTTPS");
+        }
+        if (!isIpLiteral(peerHost)) {
+            params.setServerNames(List.of(new SNIHostName(peerHost)));
+        }
+        sslSock.setSSLParameters(params);
+        if (connMs > 0) {
+            sslSock.setSoTimeout(connMs);
+        }
+        sslSock.startHandshake();
+        // Always restore ioMs (including 0 = infinite timeout) after the handshake completes.
+        sslSock.setSoTimeout(ioMs);
+        return sslSock;
+    }
+
+    boolean isTls() {
+        return !closed && tlsEnabled;
     }
 
     boolean isOpen() {
@@ -249,15 +490,32 @@ final class JavaTcpRespBackend implements AutoCloseable {
         boolean wasChanged = sessionChanged;
         try {
             replaySession();
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
             closeTransportOnly();
             throw e;
         }
         sessionChanged = wasChanged;
     }
 
+    void replayInitialSession() {
+        replaySession();
+    }
+
     private void replaySession() {
-        if (currentPassword != null && !currentPassword.isEmpty()) {
+        CredentialsProvider provider = options.getCredentialsProvider();
+        if (provider != null) {
+            Credentials creds = provider.resolve();
+            if (creds == null) {
+                throw new RdmaException("CredentialsProvider returned null");
+            }
+            if (creds.password() != null && !creds.password().isEmpty()) {
+                if (creds.username() != null && !creds.username().isEmpty()) {
+                    executeInternal(false, false, toUtf8("AUTH", creds.username(), creds.password()));
+                } else {
+                    executeInternal(false, false, toUtf8("AUTH", creds.password()));
+                }
+            }
+        } else if (currentPassword != null && !currentPassword.isEmpty()) {
             if (currentUsername != null && !currentUsername.isEmpty()) {
                 executeInternal(false, false, toUtf8("AUTH", currentUsername, currentPassword));
             } else {

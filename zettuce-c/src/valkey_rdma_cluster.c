@@ -43,6 +43,7 @@
 
 #define _GNU_SOURCE
 #include "valkey_rdma_cluster.h"
+#include "valkey_rdma_internal.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -369,11 +370,14 @@ struct valkey_rdma_cluster {
     int32_t spin_us;
     int32_t transport;
     int32_t rdma_port_offset;
+    vk_tls_owned_t tls;
     char *auth_user;
     size_t auth_user_len;
     char *auth_pass;
     size_t auth_pass_len;
     int32_t has_auth;
+    valkey_rdma_cred_cb_t cred_cb;
+    void *cred_ctx;
     int32_t retry_policy;
 
     char last_error[256];
@@ -498,15 +502,25 @@ static void cluster_set_error(valkey_rdma_cluster_t *cl, const char *fmt, ...) {
 
 static valkey_rdma_engine_t *cluster_open_node_eng(valkey_rdma_cluster_t *cl, const char *host, int32_t port) {
     char err[256] = {0};
-    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+    valkey_rdma_tls_config_t tls_cfg;
+    vk_tls_owned_to_cfg(&cl->tls, &tls_cfg);
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_tls(
         host, port, NULL, cl->rx_buf_size, cl->connect_timeout_ms,
         cl->io_timeout_ms, cl->busy_poll, cl->spin_us,
-        cl->transport, port, err, sizeof(err));
+        cl->transport, port, cl->tls.enabled ? &tls_cfg : NULL, err, sizeof(err));
     if (!eng) {
         cluster_set_error(cl, "cluster connect %s:%d failed: %s", host, port, err);
         return NULL;
     }
-    if (cl->has_auth && cl->auth_pass && cl->auth_pass_len > 0) {
+    if (cl->cred_cb) {
+        (void)valkey_rdma_engine_set_cred_cb(eng, cl->cred_cb, cl->cred_ctx);
+        if (valkey_rdma_engine_replay_session(eng) != VALKEY_RDMA_FFM_OK) {
+            cluster_set_error(cl, "cluster dynamic AUTH on %s:%d failed: %s",
+                              host, port, valkey_rdma_engine_last_error(eng));
+            valkey_rdma_engine_close(eng);
+            return NULL;
+        }
+    } else if (cl->has_auth && cl->auth_pass && cl->auth_pass_len > 0) {
         if (valkey_rdma_engine_set_auth(eng, (cl->auth_user && cl->auth_user_len > 0) ? cl->auth_user : NULL, cl->auth_pass) != VALKEY_RDMA_FFM_OK) {
             cluster_set_error(cl, "cluster: failed to store AUTH credentials");
             valkey_rdma_engine_close(eng);
@@ -888,7 +902,8 @@ static int32_t cluster_query_slots_on_engine(valkey_rdma_cluster_t *cl,
         if (raw_port64 <= 0 || raw_port64 > 65535) {
             continue;
         }
-        int64_t mapped_port64 = raw_port64 + (int64_t)cl->rdma_port_offset;
+        int32_t port_off = cl->tls.enabled ? 0 : cl->rdma_port_offset;
+        int64_t mapped_port64 = raw_port64 + (int64_t)port_off;
         int32_t mport = (mapped_port64 > 0 && mapped_port64 <= 65535) ? (int32_t)mapped_port64 : (int32_t)raw_port64;
 
         char *mhost = NULL;
@@ -1313,18 +1328,21 @@ int32_t valkey_rdma_cluster_refresh_slots(valkey_rdma_cluster_t *cl) {
     return cluster_refresh_slots(cl, NULL, NULL, 0, 0ULL);
 }
 
-valkey_rdma_cluster_t *valkey_rdma_cluster_connect_ex(const char *seed_endpoints,
-                                                      uint32_t rx_buf_size,
-                                                      int32_t connect_timeout_ms,
-                                                      int32_t io_timeout_ms,
-                                                      int32_t busy_poll,
-                                                      int32_t spin_us,
-                                                      int32_t transport,
-                                                      int32_t rdma_port_offset,
-                                                      const char *username,
-                                                      const char *password,
-                                                      char *err_buf,
-                                                      uint32_t err_buf_len) {
+valkey_rdma_cluster_t *valkey_rdma_cluster_connect_tls(const char *seed_endpoints,
+                                                       uint32_t rx_buf_size,
+                                                       int32_t connect_timeout_ms,
+                                                       int32_t io_timeout_ms,
+                                                       int32_t busy_poll,
+                                                       int32_t spin_us,
+                                                       int32_t transport,
+                                                       int32_t rdma_port_offset,
+                                                       const char *username,
+                                                       const char *password,
+                                                       const valkey_rdma_tls_config_t *tls_cfg,
+                                                       valkey_rdma_cred_cb_t cred_cb,
+                                                       void *cred_ctx,
+                                                       char *err_buf,
+                                                       uint32_t err_buf_len) {
     cluster_clear_tls_error();
     if (!seed_endpoints || seed_endpoints[0] == '\0') {
         if (err_buf && err_buf_len > 0) snprintf(err_buf, err_buf_len, "empty seed endpoints");
@@ -1350,6 +1368,13 @@ valkey_rdma_cluster_t *valkey_rdma_cluster_connect_ex(const char *seed_endpoints
     cl->transport = transport;
     cl->rdma_port_offset = rdma_port_offset;
     cl->retry_policy = VK_RETRY_SAFE_ONLY;
+    cl->cred_cb = cred_cb;
+    cl->cred_ctx = cred_ctx;
+    if (vk_tls_owned_copy(&cl->tls, tls_cfg) != 0) {
+        if (err_buf && err_buf_len > 0) snprintf(err_buf, err_buf_len, "out of memory");
+        valkey_rdma_cluster_close(cl);
+        return NULL;
+    }
     if (password && password[0] != '\0') {
         size_t plen = strlen(password);
         cl->auth_pass = (char *)malloc(plen + 1U);
@@ -1426,6 +1451,24 @@ valkey_rdma_cluster_t *valkey_rdma_cluster_connect_ex(const char *seed_endpoints
     (void)cluster_refresh_slots(cl, first_node, NULL, 0, 0ULL);
     cluster_node_release(cl, first_node);
     return cl;
+}
+
+valkey_rdma_cluster_t *valkey_rdma_cluster_connect_ex(const char *seed_endpoints,
+                                                      uint32_t rx_buf_size,
+                                                      int32_t connect_timeout_ms,
+                                                      int32_t io_timeout_ms,
+                                                      int32_t busy_poll,
+                                                      int32_t spin_us,
+                                                      int32_t transport,
+                                                      int32_t rdma_port_offset,
+                                                      const char *username,
+                                                      const char *password,
+                                                      char *err_buf,
+                                                      uint32_t err_buf_len) {
+    return valkey_rdma_cluster_connect_tls(seed_endpoints, rx_buf_size, connect_timeout_ms,
+                                           io_timeout_ms, busy_poll, spin_us, transport,
+                                           rdma_port_offset, username, password,
+                                           NULL, NULL, NULL, err_buf, err_buf_len);
 }
 
 valkey_rdma_cluster_t *valkey_rdma_cluster_connect(const char *seed_host,
@@ -1528,6 +1571,7 @@ void valkey_rdma_cluster_close(valkey_rdma_cluster_t *cl) {
         cl->auth_user = NULL;
         cl->auth_user_len = 0;
     }
+    vk_tls_owned_free(&cl->tls);
     pthread_mutex_destroy(&cl->int_mu);
     pthread_mutex_destroy(&cl->lock);
     pthread_mutex_destroy(&cl->refresh_lock);
@@ -1813,7 +1857,8 @@ int32_t valkey_rdma_cluster_exec(valkey_rdma_cluster_t *cl,
             cluster_node_release(cl, node);
             node = NULL;
 
-            int64_t mapped_port64 = (int64_t)redir_port + (int64_t)cl->rdma_port_offset;
+            int32_t port_off = cl->tls.enabled ? 0 : cl->rdma_port_offset;
+            int64_t mapped_port64 = (int64_t)redir_port + (int64_t)port_off;
             int32_t mapped_port = (mapped_port64 > 0 && mapped_port64 <= 65535)
                                       ? (int32_t)mapped_port64
                                       : redir_port;

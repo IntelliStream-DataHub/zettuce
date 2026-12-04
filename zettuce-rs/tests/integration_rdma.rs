@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use zettuce::{
-    key_slot, Client, ClusterClient, Error, PubSub, PubSubKind, RdmaOptions, Sentinel, Transport,
-    Value,
+    key_slot, Client, ClusterClient, Credentials, CredentialsProvider, Error, PubSub, PubSubKind,
+    RdmaOptions, Sentinel, TlsOptions, TlsVerifyMode, TlsVersion, Transport, Value,
 };
 
 struct MockServer {
@@ -883,4 +883,226 @@ fn chaos_fragmentation_boundaries_binary_and_abrupt_qp_drop() {
     conn.ping().expect("auto-reconnect after abrupt mid-flight QP sever");
     conn.set("rs:after_drop", "alive").unwrap();
     assert_eq!(conn.get("rs:after_drop").unwrap().as_deref(), Some("alive"));
+}
+
+fn start_fake_resp_server_tls(
+    tls_cert: Option<&str>,
+    tls_key: Option<&str>,
+    tls_ca: Option<&str>,
+    require_auth: Option<&str>,
+) -> (MockServer, u16) {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest.join("../tests/fake_resp_server.py");
+    let mut cmd = Command::new("python3");
+    cmd.arg(&script)
+        .args(["--host", "127.0.0.1", "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
+        cmd.args(["--tls-cert", cert, "--tls-key", key]);
+    }
+    if let Some(ca) = tls_ca {
+        cmd.args(["--tls-ca", ca]);
+    }
+    if let Some(auth) = require_auth {
+        cmd.args(["--require-auth", auth]);
+    }
+    let mut child = cmd.spawn().expect("spawn fake_resp_server.py");
+    let stdout = child.stdout.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    assert!(
+        line.starts_with("FAKE_RESP_SERVER_READY "),
+        "fake_resp_server failed to start: {line}"
+    );
+    let port: u16 = line.split_whitespace().nth(2).unwrap().parse().unwrap();
+    (MockServer { child }, port)
+}
+
+#[test]
+fn tls_mtls_and_credential_rotation() {
+    assert!(zettuce::is_tls_available(), "OpenSSL runtime must be available");
+
+    let cert_dir = std::env::temp_dir().join(format!("zettuce_rs_tls_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&cert_dir);
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let gen_script = manifest.join("../tests/gen_test_certs.py");
+    let status = Command::new("python3")
+        .arg(&gen_script)
+        .arg(&cert_dir)
+        .status()
+        .expect("run gen_test_certs.py");
+    assert!(status.success(), "gen_test_certs.py failed");
+
+    let ca_crt = cert_dir.join("ca.crt").to_string_lossy().into_owned();
+    let other_ca = cert_dir.join("other_ca.crt").to_string_lossy().into_owned();
+    let srv_crt = cert_dir.join("server.crt").to_string_lossy().into_owned();
+    let srv_key = cert_dir.join("server.key").to_string_lossy().into_owned();
+    let cli_crt = cert_dir.join("client.crt").to_string_lossy().into_owned();
+    let cli_key = cert_dir.join("client.key").to_string_lossy().into_owned();
+
+    let (_tls_srv, tls_port) =
+        start_fake_resp_server_tls(Some(&srv_crt), Some(&srv_key), None, None);
+    let (_mtls_srv, mtls_port) = start_fake_resp_server_tls(
+        Some(&srv_crt),
+        Some(&srv_key),
+        Some(&ca_crt),
+        Some("rsrot:pw-1"),
+    );
+
+    let full_tls = TlsOptions::defaults()
+        .ca_cert_file(&ca_crt)
+        .verify_mode(TlsVerifyMode::Full)
+        .min_version(TlsVersion::Tls12);
+
+    // 1. Refuse RDMA when TLS is enabled
+    assert!(Client::with_options(
+        "127.0.0.1",
+        tls_port,
+        RdmaOptions::defaults().tls(full_tls.clone()),
+    )
+    .connect()
+    .is_err());
+
+    // 2. IP SAN + AUTO routes to TLS-TCP on tcp_fallback_port (even when primary RDMA port is closed)
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut conn = Client::with_options(
+        "127.0.0.1",
+        dead_port,
+        RdmaOptions::auto(tls_port).tls(full_tls.clone()),
+    )
+    .connect()
+    .unwrap();
+    assert!(conn.is_tls());
+    conn.set("rstls:k", "v-tls").unwrap();
+    conn.reconnect().unwrap();
+    assert_eq!(conn.get("rstls:k").unwrap().as_deref(), Some("v-tls"));
+    drop(conn);
+
+    // 3. TLS 1.3 + DNS SNI ("localhost")
+    let sni_tls = TlsOptions::defaults()
+        .ca_cert_file(&ca_crt)
+        .sni_host("localhost")
+        .min_version(TlsVersion::Tls13);
+    let mut c_sni = Client::with_options(
+        "127.0.0.1",
+        tls_port,
+        RdmaOptions::tcp().tls(sni_tls),
+    )
+    .connect()
+    .unwrap();
+    c_sni.ping().unwrap();
+    drop(c_sni);
+
+    // 4. Wrong SNI fails Full, passes CaOnly
+    let wrong_sni = TlsOptions::defaults()
+        .ca_cert_file(&ca_crt)
+        .sni_host("wrong.example.com");
+    assert!(Client::with_options(
+        "127.0.0.1",
+        tls_port,
+        RdmaOptions::tcp().tls(wrong_sni.clone()),
+    )
+    .connect()
+    .is_err());
+    let mut c_ca = Client::with_options(
+        "127.0.0.1",
+        tls_port,
+        RdmaOptions::tcp().tls(wrong_sni.verify_mode(TlsVerifyMode::CaOnly)),
+    )
+    .connect()
+    .unwrap();
+    c_ca.ping().unwrap();
+    drop(c_ca);
+
+    // 5. Untrusted CA fails Full, passes None
+    assert!(Client::with_options(
+        "127.0.0.1",
+        tls_port,
+        RdmaOptions::tcp().tls(TlsOptions::defaults().ca_cert_file(&other_ca)),
+    )
+    .connect()
+    .is_err());
+    let mut c_none = Client::with_options(
+        "127.0.0.1",
+        tls_port,
+        RdmaOptions::tcp().tls(
+            TlsOptions::defaults()
+                .ca_cert_file(&other_ca)
+                .verify_mode(TlsVerifyMode::None),
+        ),
+    )
+    .connect()
+    .unwrap();
+    c_none.ping().unwrap();
+    drop(c_none);
+
+    // 6. mTLS + dynamic CredentialsProvider rotation across reconnect, Cluster, Sentinel, and panic safety
+    let mtls = TlsOptions::defaults()
+        .ca_cert_file(&ca_crt)
+        .client_cert(&cli_crt, &cli_key);
+    let active_pass = Arc::new(std::sync::Mutex::new("pw-1".to_string()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pass_c = Arc::clone(&active_pass);
+    let calls_c = Arc::clone(&calls);
+    let provider: CredentialsProvider = Arc::new(move || {
+        calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let p = pass_c.lock().unwrap().clone();
+        Ok(Credentials::new(Some("rsrot".to_string()), p))
+    });
+    let mut rot_opts = RdmaOptions::tcp().tls(mtls.clone());
+    rot_opts.credentials_provider = Some(Arc::clone(&provider));
+
+    let mut mc = Client::with_options("127.0.0.1", mtls_port, rot_opts.clone())
+        .connect()
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    mc.set("rsrot:k", "v1").unwrap();
+
+    mc.execute(&["FAKE", "REQUIRE_AUTH", "rsrot", "pw-2"]).unwrap();
+    *active_pass.lock().unwrap() = "pw-2".to_string();
+    mc.reconnect().unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(mc.get("rsrot:k").unwrap().as_deref(), Some("v1"));
+
+    // Cluster & Sentinel over mTLS + CredentialsProvider
+    let mp_s = mtls_port.to_string();
+    mc.execute(&["FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", &mp_s])
+        .unwrap();
+    mc.execute(&["FAKE", "SET_SENTINEL_MASTER", "rs-tls-m", "127.0.0.1", &mp_s])
+        .unwrap();
+
+    let cl = ClusterClient::connect_with_options("127.0.0.1", mtls_port, rot_opts).unwrap();
+    cl.set("rscl:tls", "ok-cl").unwrap();
+    assert_eq!(cl.get("rscl:tls").unwrap().as_deref(), Some("ok-cl"));
+    drop(cl);
+
+    let hp = Sentinel::resolve_master_tls(
+        "127.0.0.1",
+        mtls_port,
+        "rs-tls-m",
+        3000,
+        Transport::Tcp,
+        None,
+        None,
+        Some(&mtls),
+        Some(&provider),
+    )
+    .unwrap();
+    assert_eq!(hp.host, "127.0.0.1");
+    assert_eq!(hp.port, mtls_port);
+
+    // Panicking provider must fail cleanly without aborting the process
+    let panic_opts = RdmaOptions::tcp()
+        .tls(mtls)
+        .credentials_provider(|| -> zettuce::Result<Credentials> { panic!("boom in cred provider") });
+    assert!(Client::with_options("127.0.0.1", mtls_port, panic_opts)
+        .connect()
+        .is_err());
+
+    drop(mc);
+    let _ = fs::remove_dir_all(&cert_dir);
 }

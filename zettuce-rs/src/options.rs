@@ -1,8 +1,15 @@
 //! Configuration options for Zettuce Valkey RDMA/TCP connections.
 
+use std::ffi::{c_char, c_void, CString};
+use std::ptr;
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
 use crate::ffi::{
-    VALKEY_RDMA_DEFAULT_RX_LEN, VALKEY_TRANSPORT_AUTO, VALKEY_TRANSPORT_RDMA, VALKEY_TRANSPORT_TCP,
-    VALKEY_TRANSPORT_UNIX, VK_RETRY_ALWAYS, VK_RETRY_NONE, VK_RETRY_SAFE_ONLY,
+    ValkeyRdmaTlsConfig, VALKEY_RDMA_DEFAULT_RX_LEN, VALKEY_TRANSPORT_AUTO, VALKEY_TRANSPORT_RDMA,
+    VALKEY_TRANSPORT_TCP, VALKEY_TRANSPORT_UNIX, VK_RETRY_ALWAYS, VK_RETRY_NONE,
+    VK_RETRY_SAFE_ONLY, VK_TLS_VERIFY_CA, VK_TLS_VERIFY_FULL, VK_TLS_VERIFY_NONE,
+    VK_TLS_VERSION_1_2, VK_TLS_VERSION_1_3, VK_TLS_VERSION_DEFAULT,
 };
 
 /// Underlying wire transport selection.
@@ -52,6 +59,251 @@ impl RetryPolicy {
     }
 }
 
+/// TLS certificate verification mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsVerifyMode {
+    /// Verify certificate chain against CA AND verify hostname / IP SAN (default).
+    Full,
+    /// Verify certificate chain against CA only; skip hostname / SAN verification.
+    CaOnly,
+    /// Disable certificate verification (development / self-signed testing only).
+    None,
+}
+
+impl TlsVerifyMode {
+    pub(crate) fn as_c_int(self) -> i32 {
+        match self {
+            TlsVerifyMode::Full => VK_TLS_VERIFY_FULL,
+            TlsVerifyMode::CaOnly => VK_TLS_VERIFY_CA,
+            TlsVerifyMode::None => VK_TLS_VERIFY_NONE,
+        }
+    }
+}
+
+/// Minimum TLS protocol version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsVersion {
+    Default,
+    Tls12,
+    Tls13,
+}
+
+impl TlsVersion {
+    pub(crate) fn as_c_int(self) -> i32 {
+        match self {
+            TlsVersion::Default => VK_TLS_VERSION_DEFAULT,
+            TlsVersion::Tls12 => VK_TLS_VERSION_1_2,
+            TlsVersion::Tls13 => VK_TLS_VERSION_1_3,
+        }
+    }
+}
+
+/// TLS / mTLS configuration for TCP connections in Zettuce.
+#[derive(Debug, Clone)]
+pub struct TlsOptions {
+    pub enabled: bool,
+    pub verify_mode: TlsVerifyMode,
+    pub min_version: TlsVersion,
+    pub ca_cert_file: Option<String>,
+    pub ca_cert_dir: Option<String>,
+    pub client_cert_file: Option<String>,
+    pub client_key_file: Option<String>,
+    pub sni_host: Option<String>,
+}
+
+impl Default for TlsOptions {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl TlsOptions {
+    pub fn defaults() -> Self {
+        Self {
+            enabled: true,
+            verify_mode: TlsVerifyMode::Full,
+            min_version: TlsVersion::Default,
+            ca_cert_file: None,
+            ca_cert_dir: None,
+            client_cert_file: None,
+            client_key_file: None,
+            sni_host: None,
+        }
+    }
+
+    pub fn verify_mode(mut self, mode: TlsVerifyMode) -> Self {
+        self.verify_mode = mode;
+        self
+    }
+
+    pub fn min_version(mut self, version: TlsVersion) -> Self {
+        self.min_version = version;
+        self
+    }
+
+    pub fn ca_cert_file(mut self, path: impl Into<String>) -> Self {
+        self.ca_cert_file = Some(path.into());
+        self
+    }
+
+    pub fn ca_cert_dir(mut self, path: impl Into<String>) -> Self {
+        self.ca_cert_dir = Some(path.into());
+        self
+    }
+
+    pub fn client_cert(mut self, cert_file: impl Into<String>, key_file: impl Into<String>) -> Self {
+        self.client_cert_file = Some(cert_file.into());
+        self.client_key_file = Some(key_file.into());
+        self
+    }
+
+    pub fn sni_host(mut self, host: impl Into<String>) -> Self {
+        self.sni_host = Some(host.into());
+        self
+    }
+}
+
+/// Owned C-string backing for a temporary `ValkeyRdmaTlsConfig` struct.
+pub(crate) struct OwnedCTlsConfig {
+    _ca_file: Option<CString>,
+    _ca_dir: Option<CString>,
+    _client_cert: Option<CString>,
+    _client_key: Option<CString>,
+    _sni_host: Option<CString>,
+    raw: ValkeyRdmaTlsConfig,
+}
+
+impl OwnedCTlsConfig {
+    pub(crate) fn from_options(tls: &TlsOptions) -> Result<Self> {
+        let opt_cstr = |opt: &Option<String>, name: &str| -> Result<Option<CString>> {
+            match opt.as_deref() {
+                Some(s) if !s.is_empty() => Ok(Some(
+                    CString::new(s)
+                        .map_err(|_| Error::InvalidArg(format!("{name} contains NUL byte")))?,
+                )),
+                _ => Ok(None),
+            }
+        };
+        let ca_file = opt_cstr(&tls.ca_cert_file, "ca_cert_file")?;
+        let ca_dir = opt_cstr(&tls.ca_cert_dir, "ca_cert_dir")?;
+        let client_cert = opt_cstr(&tls.client_cert_file, "client_cert_file")?;
+        let client_key = opt_cstr(&tls.client_key_file, "client_key_file")?;
+        let sni_host = opt_cstr(&tls.sni_host, "sni_host")?;
+        let raw = ValkeyRdmaTlsConfig {
+            enabled: if tls.enabled { 1 } else { 0 },
+            verify_mode: tls.verify_mode.as_c_int(),
+            min_version: tls.min_version.as_c_int(),
+            reserved: 0,
+            ca_cert_file: ca_file.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            ca_cert_dir: ca_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            client_cert_file: client_cert.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            client_key_file: client_key.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            sni_host: sni_host.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+        };
+        Ok(Self {
+            _ca_file: ca_file,
+            _ca_dir: ca_dir,
+            _client_cert: client_cert,
+            _client_key: client_key,
+            _sni_host: sni_host,
+            raw,
+        })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const ValkeyRdmaTlsConfig {
+        &self.raw as *const ValkeyRdmaTlsConfig
+    }
+}
+
+/// Dynamic authentication credentials returned by a [`CredentialsProvider`].
+#[derive(Clone)]
+pub struct Credentials {
+    pub username: Option<String>,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Credentials {
+    pub fn new(username: Option<String>, password: impl Into<String>) -> Self {
+        Self {
+            username,
+            password: password.into(),
+        }
+    }
+
+    pub fn password(password: impl Into<String>) -> Self {
+        Self {
+            username: None,
+            password: password.into(),
+        }
+    }
+}
+
+/// Thread-safe dynamic credential supplier invoked on every initial connect and reconnect.
+pub type CredentialsProvider = Arc<dyn Fn() -> Result<Credentials> + Send + Sync>;
+
+/// Panic-safe `extern "C"` trampoline matching `valkey_rdma_cred_cb_t`.
+pub(crate) extern "C" fn rust_cred_trampoline(
+    ctx: *mut c_void,
+    user_buf: *mut c_char,
+    user_cap: u32,
+    user_len: *mut u32,
+    pass_buf: *mut c_char,
+    pass_cap: u32,
+    pass_len: *mut u32,
+) -> i32 {
+    if ctx.is_null() || user_len.is_null() || pass_len.is_null() {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let provider: &CredentialsProvider = unsafe { &*(ctx as *const CredentialsProvider) };
+        let creds = match (provider)() {
+            Ok(c) => c,
+            Err(_) => return -1,
+        };
+        if let Some(ref u) = creds.username {
+            let ub = u.as_bytes();
+            if ub.is_empty() {
+                unsafe { *user_len = 0 };
+            } else {
+                if user_buf.is_null() || ub.len() >= user_cap as usize {
+                    return -1;
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(ub.as_ptr(), user_buf as *mut u8, ub.len());
+                    *user_buf.add(ub.len()) = 0;
+                    *user_len = ub.len() as u32;
+                }
+            }
+        } else {
+            unsafe { *user_len = 0 };
+        }
+        let pb = creds.password.as_bytes();
+        if pb.is_empty() {
+            unsafe { *pass_len = 0 };
+        } else {
+            if pass_buf.is_null() || pb.len() >= pass_cap as usize {
+                return -1;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(pb.as_ptr(), pass_buf as *mut u8, pb.len());
+                *pass_buf.add(pb.len()) = 0;
+                *pass_len = pb.len() as u32;
+            }
+        }
+        0
+    }));
+    res.unwrap_or(-1)
+}
+
 /// Connection, session-replay, transport, and retry tuning parameters.
 #[derive(Clone)]
 pub struct RdmaOptions {
@@ -73,6 +325,8 @@ pub struct RdmaOptions {
     pub max_retries: i32,
     pub base_backoff_ms: i32,
     pub rdma_port_offset: i32,
+    pub tls: Option<TlsOptions>,
+    pub credentials_provider: Option<CredentialsProvider>,
 }
 
 impl std::fmt::Debug for RdmaOptions {
@@ -96,6 +350,11 @@ impl std::fmt::Debug for RdmaOptions {
             .field("max_retries", &self.max_retries)
             .field("base_backoff_ms", &self.base_backoff_ms)
             .field("rdma_port_offset", &self.rdma_port_offset)
+            .field("tls", &self.tls)
+            .field(
+                "credentials_provider",
+                &self.credentials_provider.as_ref().map(|_| "<fn>"),
+            )
             .finish()
     }
 }
@@ -128,6 +387,8 @@ impl RdmaOptions {
             max_retries: 2,
             base_backoff_ms: 5,
             rdma_port_offset: 0,
+            tls: None,
+            credentials_provider: None,
         }
     }
 
@@ -238,6 +499,19 @@ impl RdmaOptions {
 
     pub fn rdma_port_offset(mut self, offset: i32) -> Self {
         self.rdma_port_offset = offset;
+        self
+    }
+
+    pub fn tls(mut self, tls: TlsOptions) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    pub fn credentials_provider<F>(mut self, provider: F) -> Self
+    where
+        F: Fn() -> Result<Credentials> + Send + Sync + 'static,
+    {
+        self.credentials_provider = Some(Arc::new(provider));
         self
     }
 }

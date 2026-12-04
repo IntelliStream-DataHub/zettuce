@@ -118,6 +118,25 @@ valkey_rdma_engine_t *valkey_rdma_engine_connect_ex(const char *host,
                                                     char *err_buf,
                                                     uint32_t err_buf_len);
 
+/*
+ * valkey_rdma_engine_connect_tls
+ *      Extended engine connect with optional TLS/mTLS configuration (deep-copied
+ *      so valkey_rdma_engine_reconnect() transparently re-establishes TLS).
+ */
+valkey_rdma_engine_t *valkey_rdma_engine_connect_tls(const char *host,
+                                                     int32_t port,
+                                                     const char *src_addr,
+                                                     uint32_t rx_buf_size,
+                                                     int32_t connect_timeout_ms,
+                                                     int32_t io_timeout_ms,
+                                                     int32_t busy_poll,
+                                                     int32_t spin_us,
+                                                     int32_t transport,
+                                                     int32_t tcp_fallback_port,
+                                                     const valkey_rdma_tls_config_t *tls_cfg,
+                                                     char *err_buf,
+                                                     uint32_t err_buf_len);
+
 void valkey_rdma_engine_close(valkey_rdma_engine_t *eng);
 
 /*
@@ -130,6 +149,7 @@ void valkey_rdma_engine_interrupt(valkey_rdma_engine_t *eng);
 
 int32_t valkey_rdma_engine_is_connected(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_transport(valkey_rdma_engine_t *eng);
+int32_t valkey_rdma_engine_is_tls(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_in_transaction(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_has_watch(valkey_rdma_engine_t *eng);
 void valkey_rdma_engine_clear_tx_state(valkey_rdma_engine_t *eng);
@@ -148,6 +168,37 @@ valkey_rdma_conn_t *valkey_rdma_engine_conn(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_set_auth(valkey_rdma_engine_t *eng,
                                     const char *username,
                                     const char *password);
+
+/*
+ * Dynamic credential provider callback invoked before AUTH on initial session
+ * setup and every valkey_rdma_engine_reconnect() (CRED-1).
+ *
+ * Writes optional ACL username into user_buf (set *out_user_len = 0 for
+ * password-only AUTH) and password/token into pass_buf (*out_pass_len = 0 skips
+ * AUTH). Temporary buffers are securely wiped with explicit_bzero immediately
+ * after AUTH completes.
+ *
+ * Return VALKEY_RDMA_FFM_OK (0) on success, or negative on credential fetch error.
+ */
+typedef int32_t (*valkey_rdma_cred_cb_t)(void *ctx,
+                                         char *user_buf,
+                                         uint32_t user_buf_cap,
+                                         uint32_t *out_user_len,
+                                         char *pass_buf,
+                                         uint32_t pass_buf_cap,
+                                         uint32_t *out_pass_len);
+
+int32_t valkey_rdma_engine_set_cred_cb(valkey_rdma_engine_t *eng,
+                                       valkey_rdma_cred_cb_t cb,
+                                       void *ctx);
+
+/*
+ * valkey_rdma_engine_replay_session
+ *      Execute AUTH (fetching fresh credentials from cred_cb if configured, or
+ *      static auth) -> HELLO 3 -> SELECT -> CLIENT SETNAME on an already
+ *      connected engine. Used for initial session handshake and reconnects.
+ */
+int32_t valkey_rdma_engine_replay_session(valkey_rdma_engine_t *eng);
 
 /* Configure logical database index replayed via SELECT on reconnect. */
 int32_t valkey_rdma_engine_set_db(valkey_rdma_engine_t *eng, int32_t db_index);

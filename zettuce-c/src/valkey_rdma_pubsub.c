@@ -185,31 +185,43 @@ int32_t valkey_rdma_pubsub_poll(valkey_rdma_engine_t *eng,
     return valkey_rdma_decode_pubsub_reply(&rep, out_msg);
 }
 
-int32_t valkey_rdma_sentinel_get_master_ex(const char *sentinel_host,
-                                           int32_t sentinel_port,
-                                           const char *master_name,
-                                           int32_t timeout_ms,
-                                           int32_t transport,
-                                           const char *username,
-                                           const char *password,
-                                           char *out_host,
-                                           uint32_t out_host_len,
-                                           int32_t *out_port,
-                                           char *err_buf,
-                                           uint32_t err_buf_len) {
+int32_t valkey_rdma_sentinel_get_master_tls(const char *sentinel_host,
+                                            int32_t sentinel_port,
+                                            const char *master_name,
+                                            int32_t timeout_ms,
+                                            int32_t transport,
+                                            const char *username,
+                                            const char *password,
+                                            const valkey_rdma_tls_config_t *tls_cfg,
+                                            valkey_rdma_cred_cb_t cred_cb,
+                                            void *cred_ctx,
+                                            char *out_host,
+                                            uint32_t out_host_len,
+                                            int32_t *out_port,
+                                            char *err_buf,
+                                            uint32_t err_buf_len) {
     if (!sentinel_host || !master_name || !out_host || out_host_len == 0 || !out_port) {
         if (err_buf && err_buf_len > 0) snprintf(err_buf, err_buf_len, "invalid sentinel arguments");
         return VALKEY_RDMA_FFM_ERR;
     }
 
-    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_tls(
         sentinel_host, sentinel_port, NULL, 0, timeout_ms, timeout_ms, 0, 50,
-        transport, sentinel_port, err_buf, err_buf_len);
+        transport, sentinel_port, tls_cfg, err_buf, err_buf_len);
     if (!eng) {
         return VALKEY_RDMA_FFM_ERR;
     }
 
-    if (password && password[0] != '\0') {
+    if (cred_cb) {
+        (void)valkey_rdma_engine_set_cred_cb(eng, cred_cb, cred_ctx);
+        if (valkey_rdma_engine_replay_session(eng) != VALKEY_RDMA_FFM_OK) {
+            if (err_buf && err_buf_len > 0) {
+                snprintf(err_buf, err_buf_len, "sentinel AUTH failed: %s", valkey_rdma_engine_last_error(eng));
+            }
+            valkey_rdma_engine_close(eng);
+            return VALKEY_RDMA_FFM_ERR;
+        }
+    } else if (password && password[0] != '\0') {
         valkey_rdma_reply_t arep;
         int32_t arc;
         if (username && username[0] != '\0') {
@@ -263,6 +275,24 @@ int32_t valkey_rdma_sentinel_get_master_ex(const char *sentinel_host,
 
     valkey_rdma_engine_close(eng);
     return (*out_port > 0 && *out_port <= 65535) ? VALKEY_RDMA_FFM_OK : VALKEY_RDMA_FFM_ERR;
+}
+
+int32_t valkey_rdma_sentinel_get_master_ex(const char *sentinel_host,
+                                           int32_t sentinel_port,
+                                           const char *master_name,
+                                           int32_t timeout_ms,
+                                           int32_t transport,
+                                           const char *username,
+                                           const char *password,
+                                           char *out_host,
+                                           uint32_t out_host_len,
+                                           int32_t *out_port,
+                                           char *err_buf,
+                                           uint32_t err_buf_len) {
+    return valkey_rdma_sentinel_get_master_tls(
+        sentinel_host, sentinel_port, master_name, timeout_ms,
+        transport, username, password, NULL, NULL, NULL,
+        out_host, out_host_len, out_port, err_buf, err_buf_len);
 }
 
 int32_t valkey_rdma_sentinel_get_master(const char *sentinel_host,

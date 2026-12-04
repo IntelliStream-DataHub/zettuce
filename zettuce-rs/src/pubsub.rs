@@ -5,7 +5,9 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use crate::connection::Connection;
 use crate::error::{checked_arg_len, Error, Result};
 use crate::ffi;
-use crate::options::{RdmaOptions, Transport};
+use crate::options::{
+    rust_cred_trampoline, CredentialsProvider, OwnedCTlsConfig, RdmaOptions, TlsOptions, Transport,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PubSubKind {
@@ -280,6 +282,31 @@ impl Sentinel {
         username: Option<&str>,
         password: Option<&str>,
     ) -> Result<HostPort> {
+        Self::resolve_master_tls(
+            sentinel_host,
+            sentinel_port,
+            master_name,
+            timeout_ms,
+            transport,
+            username,
+            password,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_master_tls(
+        sentinel_host: &str,
+        sentinel_port: u16,
+        master_name: &str,
+        timeout_ms: i32,
+        transport: Transport,
+        username: Option<&str>,
+        password: Option<&str>,
+        tls: Option<&TlsOptions>,
+        credentials_provider: Option<&CredentialsProvider>,
+    ) -> Result<HostPort> {
         let c_host =
             CString::new(sentinel_host).map_err(|_| Error::InvalidArg("invalid host".into()))?;
         let c_name = CString::new(master_name)
@@ -298,12 +325,24 @@ impl Sentinel {
             ),
             _ => None,
         };
+        let c_tls = match tls {
+            Some(t) if t.enabled => Some(OwnedCTlsConfig::from_options(t)?),
+            _ => None,
+        };
+        let mut cred_box = credentials_provider.map(|p| Box::new(std::sync::Arc::clone(p)));
+        let (cred_cb, cred_ctx) = match cred_box.as_mut() {
+            Some(b) => (
+                Some(rust_cred_trampoline as ffi::ValkeyRdmaCredCb),
+                &mut **b as *mut CredentialsProvider as *mut c_void,
+            ),
+            None => (None, std::ptr::null_mut()),
+        };
         let mut out_host = [0u8; 128];
         let mut out_port: i32 = 0;
         let mut err_buf = [0u8; 256];
 
         let rc = unsafe {
-            ffi::valkey_rdma_sentinel_get_master_ex(
+            ffi::valkey_rdma_sentinel_get_master_tls(
                 c_host.as_ptr(),
                 sentinel_port as i32,
                 c_name.as_ptr(),
@@ -311,6 +350,9 @@ impl Sentinel {
                 transport.as_c_int(),
                 c_user.as_ref().map_or(std::ptr::null(), |u| u.as_ptr()),
                 c_pass.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                c_tls.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()),
+                cred_cb,
+                cred_ctx,
                 out_host.as_mut_ptr() as *mut c_char,
                 out_host.len() as u32,
                 &mut out_port,
@@ -348,6 +390,28 @@ impl Sentinel {
         sentinel_username: Option<&str>,
         sentinel_password: Option<&str>,
     ) -> Result<Connection> {
+        let sentinel_tls = options.tls.clone();
+        Self::connect_master_tls(
+            sentinels,
+            master_name,
+            options,
+            sentinel_username,
+            sentinel_password,
+            sentinel_tls.as_ref(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_master_tls(
+        sentinels: &[(&str, u16)],
+        master_name: &str,
+        options: RdmaOptions,
+        sentinel_username: Option<&str>,
+        sentinel_password: Option<&str>,
+        sentinel_tls: Option<&TlsOptions>,
+        sentinel_credentials_provider: Option<&CredentialsProvider>,
+    ) -> Result<Connection> {
         if sentinels.is_empty() {
             return Err(Error::InvalidArg("sentinels list must not be empty".into()));
         }
@@ -355,9 +419,10 @@ impl Sentinel {
             Transport::Rdma => Transport::Auto,
             other => other,
         };
+        let effective_tls = sentinel_tls.or(options.tls.as_ref());
         let mut last_err = Error::Rdma("no sentinels available".into());
         for &(host, port) in sentinels {
-            match Self::resolve_master_with_auth(
+            match Self::resolve_master_tls(
                 host,
                 port,
                 master_name,
@@ -365,6 +430,8 @@ impl Sentinel {
                 sentinel_transport,
                 sentinel_username,
                 sentinel_password,
+                effective_tls,
+                sentinel_credentials_provider,
             ) {
                 Ok(master) => return Connection::connect(&master.host, master.port, options),
                 Err(e) => last_err = e,

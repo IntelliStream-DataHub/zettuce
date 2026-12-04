@@ -22,7 +22,10 @@ pub mod value;
 pub use cluster::{key_slot, ClusterClient};
 pub use connection::{Batch, Client, Connection, Metrics, Pool, PooledConnection, ScanResult};
 pub use error::{Error, Result};
-pub use options::{RdmaOptions, RetryPolicy, Transport};
+pub use options::{
+    Credentials, CredentialsProvider, RdmaOptions, RetryPolicy, TlsOptions, TlsVerifyMode,
+    TlsVersion, Transport,
+};
 pub use pubsub::{HostPort, PubSub, PubSubKind, PubSubMessage, Sentinel};
 pub use value::Value;
 
@@ -32,6 +35,11 @@ pub fn is_available() -> bool {
         let _ = ffi::valkey_rdma_init();
         ffi::valkey_rdma_is_available() != 0
     }
+}
+
+/// Probe whether OpenSSL (`libssl.so.3` / `libssl.so.1.1`) is available at runtime for TLS/mTLS.
+pub fn is_tls_available() -> bool {
+    unsafe { ffi::valkey_rdma_tls_is_available() != 0 }
 }
 
 #[cfg(test)]

@@ -50,6 +50,39 @@ pub const VK_PUBSUB_SMESSAGE: i32 = 7;
 pub const VK_PUBSUB_SSUBSCRIBE: i32 = 8;
 pub const VK_PUBSUB_SUNSUBSCRIBE: i32 = 9;
 
+pub const VK_TLS_VERIFY_FULL: i32 = 0;
+pub const VK_TLS_VERIFY_CA: i32 = 1;
+pub const VK_TLS_VERIFY_NONE: i32 = 2;
+
+pub const VK_TLS_VERSION_DEFAULT: i32 = 0;
+pub const VK_TLS_VERSION_1_2: i32 = 0x0303;
+pub const VK_TLS_VERSION_1_3: i32 = 0x0304;
+
+/// Exact 56-byte layout matching `valkey_rdma_tls_config_t` in `valkey_rdma_ffm.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ValkeyRdmaTlsConfig {
+    pub enabled: i32,
+    pub verify_mode: i32,
+    pub min_version: i32,
+    pub reserved: i32,
+    pub ca_cert_file: *const c_char,
+    pub ca_cert_dir: *const c_char,
+    pub client_cert_file: *const c_char,
+    pub client_key_file: *const c_char,
+    pub sni_host: *const c_char,
+}
+
+pub type ValkeyRdmaCredCb = extern "C" fn(
+    ctx: *mut c_void,
+    user_buf: *mut c_char,
+    user_cap: u32,
+    user_len: *mut u32,
+    pass_buf: *mut c_char,
+    pass_cap: u32,
+    pass_len: *mut u32,
+) -> i32;
+
 /// Exact 80-byte layout matching `valkey_rdma_metrics_t` in `valkey_rdma_ffm.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -138,11 +171,13 @@ impl Default for ValkeyRdmaPubSubMsg {
 const _: [(); 32] = [(); std::mem::size_of::<ValkeyRdmaReply>()];
 const _: [(); 48] = [(); std::mem::size_of::<ValkeyRdmaPubSubMsg>()];
 const _: [(); 80] = [(); std::mem::size_of::<ValkeyRdmaMetrics>()];
+const _: [(); 56] = [(); std::mem::size_of::<ValkeyRdmaTlsConfig>()];
 
 extern "C" {
     /* Library capability probing */
     pub fn valkey_rdma_init() -> i32;
     pub fn valkey_rdma_is_available() -> i32;
+    pub fn valkey_rdma_tls_is_available() -> i32;
 
     /* Engine lifecycle */
     pub fn valkey_rdma_engine_connect(
@@ -172,6 +207,30 @@ extern "C" {
         err_buf: *mut c_char,
         err_buf_len: u32,
     ) -> *mut valkey_rdma_engine_t;
+
+    pub fn valkey_rdma_engine_connect_tls(
+        host: *const c_char,
+        port: i32,
+        src_addr: *const c_char,
+        rx_buf_size: u32,
+        connect_timeout_ms: i32,
+        io_timeout_ms: i32,
+        busy_poll: i32,
+        spin_us: i32,
+        transport: i32,
+        tcp_fallback_port: i32,
+        tls_cfg: *const ValkeyRdmaTlsConfig,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> *mut valkey_rdma_engine_t;
+
+    pub fn valkey_rdma_engine_is_tls(eng: *mut valkey_rdma_engine_t) -> i32;
+    pub fn valkey_rdma_engine_set_cred_cb(
+        eng: *mut valkey_rdma_engine_t,
+        cb: Option<ValkeyRdmaCredCb>,
+        ctx: *mut c_void,
+    ) -> i32;
+    pub fn valkey_rdma_engine_replay_session(eng: *mut valkey_rdma_engine_t) -> i32;
 
     pub fn valkey_rdma_engine_close(eng: *mut valkey_rdma_engine_t);
     pub fn valkey_rdma_engine_is_connected(eng: *mut valkey_rdma_engine_t) -> i32;
@@ -330,6 +389,24 @@ extern "C" {
         err_buf_len: u32,
     ) -> *mut valkey_rdma_cluster_t;
 
+    pub fn valkey_rdma_cluster_connect_tls(
+        seed_endpoints: *const c_char,
+        rx_buf_size: u32,
+        connect_timeout_ms: i32,
+        io_timeout_ms: i32,
+        busy_poll: i32,
+        spin_us: i32,
+        transport: i32,
+        rdma_port_offset: i32,
+        username: *const c_char,
+        password: *const c_char,
+        tls_cfg: *const ValkeyRdmaTlsConfig,
+        cred_cb: Option<ValkeyRdmaCredCb>,
+        cred_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> *mut valkey_rdma_cluster_t;
+
     pub fn valkey_rdma_cluster_close(cluster: *mut valkey_rdma_cluster_t);
     pub fn valkey_rdma_cluster_refresh_slots(cluster: *mut valkey_rdma_cluster_t) -> i32;
     pub fn valkey_rdma_cluster_set_retry_policy(
@@ -465,6 +542,24 @@ extern "C" {
         transport: i32,
         username: *const c_char,
         password: *const c_char,
+        out_host: *mut c_char,
+        out_host_len: u32,
+        out_port: *mut i32,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_sentinel_get_master_tls(
+        sentinel_host: *const c_char,
+        sentinel_port: i32,
+        master_name: *const c_char,
+        timeout_ms: i32,
+        transport: i32,
+        username: *const c_char,
+        password: *const c_char,
+        tls_cfg: *const ValkeyRdmaTlsConfig,
+        cred_cb: Option<ValkeyRdmaCredCb>,
+        cred_ctx: *mut c_void,
         out_host: *mut c_char,
         out_host_len: u32,
         out_port: *mut i32,

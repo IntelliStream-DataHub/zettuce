@@ -82,6 +82,16 @@ static void test_abi_layouts(void) {
     CHECK(offsetof(valkey_rdma_pubsub_msg_t, pattern_ptr) == 24, "pubsub.pattern_ptr at 24");
     CHECK(offsetof(valkey_rdma_pubsub_msg_t, payload_ptr) == 32, "pubsub.payload_ptr at 32");
     CHECK(offsetof(valkey_rdma_pubsub_msg_t, sub_count) == 40, "pubsub.sub_count at 40");
+
+    CHECK(sizeof(valkey_rdma_tls_config_t) == 56, "valkey_rdma_tls_config_t must be 56 bytes");
+    CHECK(offsetof(valkey_rdma_tls_config_t, enabled) == 0, "tls.enabled at 0");
+    CHECK(offsetof(valkey_rdma_tls_config_t, verify_mode) == 4, "tls.verify_mode at 4");
+    CHECK(offsetof(valkey_rdma_tls_config_t, min_version) == 8, "tls.min_version at 8");
+    CHECK(offsetof(valkey_rdma_tls_config_t, ca_cert_file) == 16, "tls.ca_cert_file at 16");
+    CHECK(offsetof(valkey_rdma_tls_config_t, ca_cert_dir) == 24, "tls.ca_cert_dir at 24");
+    CHECK(offsetof(valkey_rdma_tls_config_t, client_cert_file) == 32, "tls.client_cert_file at 32");
+    CHECK(offsetof(valkey_rdma_tls_config_t, client_key_file) == 40, "tls.client_key_file at 40");
+    CHECK(offsetof(valkey_rdma_tls_config_t, sni_host) == 48, "tls.sni_host at 48");
     printf("  [PASS] test_abi_layouts\n");
 }
 
@@ -672,7 +682,11 @@ static int64_t test_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
-static pid_t spawn_fake_resp_server(int *out_port) {
+static pid_t spawn_fake_resp_server_tls(int *out_port,
+                                        const char *tls_cert,
+                                        const char *tls_key,
+                                        const char *tls_ca,
+                                        const char *require_auth) {
     int pipefd[2];
     CHECK(pipe(pipefd) == 0, "pipe for fake_resp_server");
     pid_t pid = fork();
@@ -685,7 +699,30 @@ static pid_t spawn_fake_resp_server(int *out_port) {
         const char *script = access("../tests/fake_resp_server.py", R_OK) == 0
                                  ? "../tests/fake_resp_server.py"
                                  : "./tests/fake_resp_server.py";
-        execlp("python3", "python3", script, "--host", "127.0.0.1", "--port", "0", (char *)NULL);
+        const char *argv[20];
+        int argc = 0;
+        argv[argc++] = "python3";
+        argv[argc++] = script;
+        argv[argc++] = "--host";
+        argv[argc++] = "127.0.0.1";
+        argv[argc++] = "--port";
+        argv[argc++] = "0";
+        if (tls_cert && tls_key) {
+            argv[argc++] = "--tls-cert";
+            argv[argc++] = tls_cert;
+            argv[argc++] = "--tls-key";
+            argv[argc++] = tls_key;
+        }
+        if (tls_ca) {
+            argv[argc++] = "--tls-ca";
+            argv[argc++] = tls_ca;
+        }
+        if (require_auth) {
+            argv[argc++] = "--require-auth";
+            argv[argc++] = require_auth;
+        }
+        argv[argc] = NULL;
+        execvp("python3", (char *const *)argv);
         _exit(127);
     }
     close(pipefd[1]);
@@ -707,6 +744,10 @@ static pid_t spawn_fake_resp_server(int *out_port) {
           "fake_resp_server failed to report READY port");
     *out_port = port;
     return pid;
+}
+
+static pid_t spawn_fake_resp_server(int *out_port) {
+    return spawn_fake_resp_server_tls(out_port, NULL, NULL, NULL, NULL);
 }
 
 static void fake_cmd(valkey_rdma_engine_t *eng, int argc, const char *const *args) {
@@ -2306,6 +2347,271 @@ static void test_pf4_cluster_per_node_concurrency(void) {
            (long long)slow.elapsed_ms, (long long)fast_ms);
 }
 
+typedef struct {
+    const char *user;
+    const char *pass;
+    int fail;
+    _Atomic int calls;
+} test_cred_ctx_t;
+
+static int32_t test_cred_cb(void *ctx,
+                            char *user_buf,
+                            uint32_t user_cap,
+                            uint32_t *user_len,
+                            char *pass_buf,
+                            uint32_t pass_cap,
+                            uint32_t *pass_len) {
+    test_cred_ctx_t *c = (test_cred_ctx_t *)ctx;
+    atomic_fetch_add(&c->calls, 1);
+    if (c->fail) return -1;
+    if (c->user && c->user[0]) {
+        size_t ulen = strlen(c->user);
+        if (ulen >= user_cap) return -1;
+        memcpy(user_buf, c->user, ulen);
+        user_buf[ulen] = '\0';
+        *user_len = (uint32_t)ulen;
+    } else {
+        *user_len = 0;
+    }
+    if (c->pass && c->pass[0]) {
+        size_t plen = strlen(c->pass);
+        if (plen >= pass_cap) return -1;
+        memcpy(pass_buf, c->pass, plen);
+        pass_buf[plen] = '\0';
+        *pass_len = (uint32_t)plen;
+    } else {
+        *pass_len = 0;
+    }
+    return 0;
+}
+
+typedef struct {
+    valkey_rdma_engine_t *eng;
+    int delay_ms;
+} tls_int_ctx_t;
+
+static void *tls_interrupt_worker(void *arg) {
+    tls_int_ctx_t *c = (tls_int_ctx_t *)arg;
+    struct timespec ts = {c->delay_ms / 1000, (long)(c->delay_ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+    valkey_rdma_engine_interrupt(c->eng);
+    return NULL;
+}
+
+static void test_tls_mtls_and_credential_rotation(void) {
+    CHECK(valkey_rdma_tls_is_available() == 1, "OpenSSL runtime must be available for TLS tests");
+
+    char cert_dir[] = "/tmp/zettuce_c_tls_XXXXXX";
+    CHECK(mkdtemp(cert_dir) != NULL, "mkdtemp for TLS certs");
+
+    /* Generate ephemeral CA, server cert (IP:127.0.0.1, DNS:localhost), client cert, and other CA. */
+    pid_t gen_pid = fork();
+    CHECK(gen_pid >= 0, "fork gen_test_certs");
+    if (gen_pid == 0) {
+        const char *gen = access("../tests/gen_test_certs.py", R_OK) == 0
+                              ? "../tests/gen_test_certs.py"
+                              : "./tests/gen_test_certs.py";
+        execlp("python3", "python3", gen, cert_dir, (char *)NULL);
+        _exit(127);
+    }
+    int wstatus = 0;
+    CHECK(waitpid(gen_pid, &wstatus, 0) == gen_pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+          "gen_test_certs.py failed");
+
+    char ca_crt[256], other_ca[256], srv_crt[256], srv_key[256], cli_crt[256], cli_key[256];
+    snprintf(ca_crt, sizeof(ca_crt), "%s/ca.crt", cert_dir);
+    snprintf(other_ca, sizeof(other_ca), "%s/other_ca.crt", cert_dir);
+    snprintf(srv_crt, sizeof(srv_crt), "%s/server.crt", cert_dir);
+    snprintf(srv_key, sizeof(srv_key), "%s/server.key", cert_dir);
+    snprintf(cli_crt, sizeof(cli_crt), "%s/client.crt", cert_dir);
+    snprintf(cli_key, sizeof(cli_key), "%s/client.key", cert_dir);
+
+    int tls_port = 0, mtls_port = 0;
+    pid_t tls_srv = spawn_fake_resp_server_tls(&tls_port, srv_crt, srv_key, NULL, NULL);
+    pid_t mtls_srv = spawn_fake_resp_server_tls(&mtls_port, srv_crt, srv_key, ca_crt, "rotuser:secret-v1");
+
+    char err[256] = {0};
+    valkey_rdma_tls_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.enabled = 1;
+    cfg.verify_mode = VK_TLS_VERIFY_FULL;
+    cfg.min_version = VK_TLS_VERSION_1_2;
+    cfg.ca_cert_file = ca_crt;
+
+    /* 1. TLS must refuse cleartext downgrade on RDMA or UNIX transports */
+    valkey_rdma_engine_t *bad_rdma = valkey_rdma_engine_connect_tls(
+        "127.0.0.1", tls_port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_RDMA, tls_port, &cfg, err, sizeof(err));
+    CHECK(bad_rdma == NULL, "TLS must be rejected on VALKEY_TRANSPORT_RDMA");
+    valkey_rdma_engine_t *bad_unix = valkey_rdma_engine_connect_tls(
+        "127.0.0.1", tls_port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_UNIX, tls_port, &cfg, err, sizeof(err));
+    CHECK(bad_unix == NULL, "TLS must be rejected on VALKEY_TRANSPORT_UNIX");
+
+    /* 2. Full verification against IP SAN (127.0.0.1) + AUTO routing to TLS-TCP on tcp_fallback_port != port */
+    int non_tls_port = reserve_unused_tcp_port();
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_tls(
+        "127.0.0.1", non_tls_port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_AUTO, tls_port, &cfg, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    CHECK(valkey_rdma_engine_is_tls(eng) == 1, "engine must report is_tls == 1");
+    CHECK(valkey_rdma_cmd_set(eng, "tls:k1", 6, "hello-tls", 9, 0, VK_SET_FLAG_NONE) == 1, "TLS SET");
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK, "AUTO+TLS reconnect must reuse tcp_fallback_port");
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "tls:k1", 6, &gp, &gl) == 1 && gl == 9 && memcmp(gp, "hello-tls", 9) == 0,
+          "TLS GET after AUTO reconnect");
+
+    /* Large payload (>128KB) & pipelined batch over non-blocking TLS */
+    char *big = (char *)malloc(160000);
+    CHECK(big != NULL, "malloc big");
+    for (int i = 0; i < 160000; i++) big[i] = (char)('A' + (i % 26));
+    CHECK(valkey_rdma_cmd_set(eng, "tls:big", 7, big, 160000, 0, VK_SET_FLAG_NONE) == 1, "TLS SET 160KB");
+    CHECK(valkey_rdma_cmd_get(eng, "tls:big", 7, &gp, &gl) == 1 && gl == 160000 && memcmp(gp, big, 160000) == 0,
+          "TLS GET 160KB byte-exact");
+    free(big);
+
+    /* Batch pipeline of 100 commands over TLS */
+    valkey_rdma_batch_reset(eng);
+    for (int i = 0; i < 100; i++) {
+        char k[32], v[32];
+        int kn = snprintf(k, sizeof(k), "tls:b:%d", i);
+        int vn = snprintf(v, sizeof(v), "val-%d", i);
+        const void *bargv[3] = {"SET", k, v};
+        uint32_t blens[3] = {3, (uint32_t)kn, (uint32_t)vn};
+        CHECK(valkey_rdma_batch_add(eng, 3, bargv, blens) == VALKEY_RDMA_FFM_OK, "batch add");
+    }
+    valkey_rdma_reply_t breps[100];
+    CHECK(valkey_rdma_batch_exec(eng, breps, 100) == 100, "TLS batch exec 100 SETs");
+
+    /* Interrupt wakes blocked TLS read promptly */
+    const char *delay_cmd[] = {"FAKE", "DELAY_REPLY", "2000", "GET", "1"};
+    fake_cmd(eng, 5, delay_cmd);
+    tls_int_ctx_t ictx = {.eng = eng, .delay_ms = 60};
+    pthread_t ith;
+    CHECK(pthread_create(&ith, NULL, tls_interrupt_worker, &ictx) == 0, "pthread_create tls_interrupt");
+    int64_t t0 = test_now_ms();
+    int32_t irc = valkey_rdma_cmd_get(eng, "tls:k1", 6, &gp, &gl);
+    int64_t elapsed = test_now_ms() - t0;
+    pthread_join(ith, NULL);
+    CHECK(irc < 0 && elapsed < 800, "interrupt() must wake stalled TLS read promptly");
+    valkey_rdma_engine_close(eng);
+
+    /* 3. DNS SNI ("localhost") with TLS 1.3 minimum */
+    valkey_rdma_tls_config_t cfg_sni = cfg;
+    cfg_sni.sni_host = "localhost";
+    cfg_sni.min_version = VK_TLS_VERSION_1_3;
+    eng = valkey_rdma_engine_connect_tls(
+        "127.0.0.1", tls_port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, tls_port, &cfg_sni, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    CHECK(valkey_rdma_cmd_get(eng, "tls:k1", 6, &gp, &gl) == 1 && gl == 9, "TLS 1.3 + SNI GET");
+    valkey_rdma_engine_close(eng);
+
+    /* 4. Wrong SNI must fail VERIFY_FULL, succeed VERIFY_CA */
+    valkey_rdma_tls_config_t cfg_wrong_sni = cfg;
+    cfg_wrong_sni.sni_host = "wrong.example.com";
+    CHECK(valkey_rdma_engine_connect_tls(
+              "127.0.0.1", tls_port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, tls_port, &cfg_wrong_sni, err, sizeof(err)) == NULL,
+          "wrong SNI must fail VK_TLS_VERIFY_FULL");
+    cfg_wrong_sni.verify_mode = VK_TLS_VERIFY_CA;
+    eng = valkey_rdma_engine_connect_tls(
+        "127.0.0.1", tls_port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, tls_port, &cfg_wrong_sni, err, sizeof(err));
+    CHECK(eng != NULL, "wrong SNI should pass VK_TLS_VERIFY_CA");
+    valkey_rdma_engine_close(eng);
+
+    /* 5. Untrusted CA must fail VERIFY_FULL, succeed VERIFY_NONE */
+    valkey_rdma_tls_config_t cfg_bad_ca = cfg;
+    cfg_bad_ca.ca_cert_file = other_ca;
+    CHECK(valkey_rdma_engine_connect_tls(
+              "127.0.0.1", tls_port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, tls_port, &cfg_bad_ca, err, sizeof(err)) == NULL,
+          "untrusted CA must fail VK_TLS_VERIFY_FULL");
+    cfg_bad_ca.verify_mode = VK_TLS_VERIFY_NONE;
+    eng = valkey_rdma_engine_connect_tls(
+        "127.0.0.1", tls_port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, tls_port, &cfg_bad_ca, err, sizeof(err));
+    CHECK(eng != NULL, "untrusted CA should pass VK_TLS_VERIFY_NONE");
+    valkey_rdma_engine_close(eng);
+
+    /* 6. mTLS: missing client cert must fail; valid client cert + dynamic credential rotation must succeed */
+    valkey_rdma_engine_t *no_cert = valkey_rdma_engine_connect_tls(
+        "127.0.0.1", mtls_port, NULL, 65536, 2000, 1000, 0, 0, VALKEY_TRANSPORT_TCP, mtls_port, &cfg, err, sizeof(err));
+    if (no_cert != NULL) {
+        /* With TLS 1.3 post-handshake client cert alert, failure may surface on the first read. */
+        valkey_rdma_reply_t rep;
+        const void *pargv[1] = {"PING"};
+        uint32_t plens[1] = {4};
+        CHECK(valkey_rdma_cmd_exec(no_cert, 1, pargv, plens, &rep) != VALKEY_RDMA_FFM_OK,
+              "mTLS without client cert must fail on handshake or first read");
+        valkey_rdma_engine_close(no_cert);
+    }
+
+    valkey_rdma_tls_config_t cfg_mtls = cfg;
+    cfg_mtls.client_cert_file = cli_crt;
+    cfg_mtls.client_key_file = cli_key;
+    eng = valkey_rdma_engine_connect_tls(
+        "127.0.0.1", mtls_port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, mtls_port, &cfg_mtls, err, sizeof(err));
+    CHECK(eng != NULL, err);
+
+    test_cred_ctx_t cctx = {.user = "rotuser", .pass = "secret-v1", .fail = 0};
+    atomic_init(&cctx.calls, 0);
+    CHECK(valkey_rdma_engine_set_cred_cb(eng, test_cred_cb, &cctx) == VALKEY_RDMA_FFM_OK, "set_cred_cb");
+    CHECK(valkey_rdma_engine_replay_session(eng) == VALKEY_RDMA_FFM_OK, "initial dynamic AUTH replay");
+    CHECK(atomic_load(&cctx.calls) == 1, "cred_cb called once on initial replay");
+    CHECK(valkey_rdma_cmd_set(eng, "rot:k", 5, "v1", 2, 0, VK_SET_FLAG_NONE) == 1, "SET after v1 AUTH");
+
+    /* Rotate server credential to secret-v2 and reconnect: cred_cb must supply secret-v2! */
+    const char *rot_cmd[] = {"FAKE", "REQUIRE_AUTH", "rotuser", "secret-v2"};
+    fake_cmd(eng, 4, rot_cmd);
+    cctx.pass = "secret-v2";
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK, "reconnect with rotated cred_cb");
+    CHECK(atomic_load(&cctx.calls) == 2, "cred_cb invoked again on reconnect");
+    CHECK(valkey_rdma_cmd_get(eng, "rot:k", 5, &gp, &gl) == 1 && gl == 2 && memcmp(gp, "v1", 2) == 0,
+          "GET after mTLS reconnect + rotated credential");
+
+    /* Failing cred_cb must fail reconnect cleanly */
+    cctx.fail = 1;
+    CHECK(valkey_rdma_engine_reconnect(eng) != VALKEY_RDMA_FFM_OK, "failing cred_cb must fail reconnect");
+    cctx.fail = 0;
+
+    /* 7. TLS + dynamic cred_cb on Cluster and Sentinel */
+    char mp_s[16];
+    snprintf(mp_s, sizeof(mp_s), "%d", mtls_port);
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK, "restore ctl eng");
+    const char *slots_mtls[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", mp_s};
+    fake_cmd(eng, 6, slots_mtls);
+    const char *sent_mtls[] = {"FAKE", "SET_SENTINEL_MASTER", "tls-master", "127.0.0.1", mp_s};
+    fake_cmd(eng, 5, sent_mtls);
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", mtls_port);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_tls(
+        seed, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, &cfg_mtls, test_cred_cb, &cctx, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_set(cl, "cl:tls", 6, "ok-cl-tls", 9, 0, VK_SET_FLAG_NONE) == 1, "TLS Cluster SET");
+    CHECK(valkey_rdma_cluster_get(cl, "cl:tls", 6, &gp, &gl) == 1 && gl == 9 && memcmp(gp, "ok-cl-tls", 9) == 0,
+          "TLS Cluster GET");
+    valkey_rdma_buffer_free((void *)gp);
+    valkey_rdma_cluster_close(cl);
+
+    char mhost[128] = {0};
+    int32_t mport = 0;
+    CHECK(valkey_rdma_sentinel_get_master_tls(
+              "127.0.0.1", mtls_port, "tls-master", 3000, VALKEY_TRANSPORT_TCP, NULL, NULL,
+              &cfg_mtls, test_cred_cb, &cctx, mhost, sizeof(mhost), &mport, err, sizeof(err)) == VALKEY_RDMA_FFM_OK,
+          err);
+    CHECK(strcmp(mhost, "127.0.0.1") == 0 && mport == mtls_port, "TLS Sentinel resolved master");
+
+    valkey_rdma_engine_close(eng);
+    kill(tls_srv, SIGTERM);
+    kill(mtls_srv, SIGTERM);
+    waitpid(tls_srv, NULL, 0);
+    waitpid(mtls_srv, NULL, 0);
+
+    /* Remove temp certs */
+    char rm_cmd[320];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", cert_dir);
+    int rm_rc = system(rm_cmd);
+    (void)rm_rc;
+
+    printf("  [PASS] test_tls_mtls_and_credential_rotation (TLS1.2/1.3, mTLS, SNI/IP-SAN, Cluster, Sentinel, cred_cb)\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -2335,6 +2641,7 @@ int main(void) {
     test_cl2_empty_and_null_hosts();
     test_cl3_topology_refresh_pruning_and_ask_tryagain();
     test_pf4_cluster_per_node_concurrency();
+    test_tls_mtls_and_credential_rotation();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

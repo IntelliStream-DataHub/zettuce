@@ -94,6 +94,10 @@ public final class RdmaConnectionOptions {
 
     private final int rdmaPortOffset;
 
+    private final TlsOptions tlsOptions;
+
+    private final CredentialsProvider credentialsProvider;
+
     private RdmaConnectionOptions(Builder builder) {
         this.rxBufferSize = builder.rxBufferSize;
         this.connectTimeout = builder.connectTimeout;
@@ -112,6 +116,8 @@ public final class RdmaConnectionOptions {
         this.maxRetries = builder.maxRetries;
         this.retryBackoff = builder.retryBackoff;
         this.rdmaPortOffset = builder.rdmaPortOffset;
+        this.tlsOptions = builder.tlsOptions;
+        this.credentialsProvider = builder.credentialsProvider;
     }
 
     public static RdmaConnectionOptions defaults() {
@@ -206,6 +212,14 @@ public final class RdmaConnectionOptions {
         return rdmaPortOffset;
     }
 
+    public TlsOptions getTlsOptions() {
+        return tlsOptions;
+    }
+
+    public CredentialsProvider getCredentialsProvider() {
+        return credentialsProvider;
+    }
+
     public static final class Builder {
 
         private int rxBufferSize = DEFAULT_RX_BUFFER_SIZE;
@@ -241,6 +255,10 @@ public final class RdmaConnectionOptions {
         private Duration retryBackoff = Duration.ofMillis(5);
 
         private int rdmaPortOffset = 0;
+
+        private TlsOptions tlsOptions = null;
+
+        private CredentialsProvider credentialsProvider = null;
 
         private Builder() {
         }
@@ -343,6 +361,21 @@ public final class RdmaConnectionOptions {
 
         public Builder rdmaPortOffset(int rdmaPortOffset) {
             this.rdmaPortOffset = rdmaPortOffset;
+            return this;
+        }
+
+        public Builder tls() {
+            this.tlsOptions = TlsOptions.defaults();
+            return this;
+        }
+
+        public Builder tls(TlsOptions tlsOptions) {
+            this.tlsOptions = tlsOptions;
+            return this;
+        }
+
+        public Builder credentialsProvider(CredentialsProvider credentialsProvider) {
+            this.credentialsProvider = credentialsProvider;
             return this;
         }
 

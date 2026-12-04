@@ -141,6 +141,27 @@ int32_t valkey_rdma_sentinel_get_master_ex(const char *sentinel_host,
                                            char *err_buf,
                                            uint32_t err_buf_len);
 
+/*
+ * valkey_rdma_sentinel_get_master_tls
+ *      Sentinel master resolution supporting optional TLS/mTLS over TCP and
+ *      optional dynamic credential callback (`cred_cb`).
+ */
+int32_t valkey_rdma_sentinel_get_master_tls(const char *sentinel_host,
+                                            int32_t sentinel_port,
+                                            const char *master_name,
+                                            int32_t timeout_ms,
+                                            int32_t transport,
+                                            const char *username,
+                                            const char *password,
+                                            const valkey_rdma_tls_config_t *tls_cfg,
+                                            valkey_rdma_cred_cb_t cred_cb,
+                                            void *cred_ctx,
+                                            char *out_host,
+                                            uint32_t out_host_len,
+                                            int32_t *out_port,
+                                            char *err_buf,
+                                            uint32_t err_buf_len);
+
 #ifdef __cplusplus
 }
 #endif

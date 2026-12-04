@@ -24,6 +24,12 @@ TRANSPORT_UNIX = _ext.TRANSPORT_UNIX
 RETRY_NONE = _ext.RETRY_NONE
 RETRY_SAFE_ONLY = _ext.RETRY_SAFE_ONLY
 RETRY_ALWAYS = _ext.RETRY_ALWAYS
+TLS_VERIFY_FULL = _ext.TLS_VERIFY_FULL
+TLS_VERIFY_CA = _ext.TLS_VERIFY_CA
+TLS_VERIFY_NONE = _ext.TLS_VERIFY_NONE
+TLS_VERSION_DEFAULT = _ext.TLS_VERSION_DEFAULT
+TLS_VERSION_1_2 = _ext.TLS_VERSION_1_2
+TLS_VERSION_1_3 = _ext.TLS_VERSION_1_3
 
 BytesOrStr = Union[str, bytes, bytearray, memoryview]
 
@@ -31,6 +37,11 @@ BytesOrStr = Union[str, bytes, bytearray, memoryview]
 def is_available() -> bool:
     """Return True if librdmacm.so.1 and libibverbs.so.1 are available."""
     return bool(_ext.is_available())
+
+
+def is_tls_available() -> bool:
+    """Return True if OpenSSL runtime libraries are available for TLS/mTLS."""
+    return bool(_ext.tls_is_available())
 
 
 def key_slot(key: BytesOrStr) -> int:
@@ -83,6 +94,39 @@ def _resolve_expiry_px_ms(
 
 
 @dataclass(frozen=True)
+class TlsOptions:
+    enabled: bool = True
+    verify_mode: int = _ext.TLS_VERIFY_FULL
+    min_version: int = _ext.TLS_VERSION_DEFAULT
+    ca_cert_file: Optional[str] = None
+    ca_cert_dir: Optional[str] = None
+    client_cert_file: Optional[str] = None
+    client_key_file: Optional[str] = None
+    sni_host: Optional[str] = None
+
+    def _as_c_tuple(self) -> Tuple[Any, ...]:
+        return (
+            bool(self.enabled),
+            int(self.verify_mode),
+            int(self.min_version),
+            self.ca_cert_file,
+            self.ca_cert_dir,
+            self.client_cert_file,
+            self.client_key_file,
+            self.sni_host,
+        )
+
+
+@dataclass(frozen=True)
+class Credentials:
+    username: Optional[str] = None
+    password: str = ""
+
+    def __repr__(self) -> str:
+        return f"Credentials(username={self.username!r}, password='[REDACTED]')"
+
+
+@dataclass(frozen=True)
 class RdmaOptions:
     src_addr: Optional[str] = None
     rx_buffer_size: int = _ext.DEFAULT_RX_LEN
@@ -103,6 +147,8 @@ class RdmaOptions:
     max_retries: int = 2
     base_backoff_ms: int = 5
     rdma_port_offset: int = 0
+    tls: Optional[TlsOptions] = None
+    credentials_provider: Optional[Callable[[], Any]] = None
 
     def __repr__(self) -> str:
         parts = []
@@ -198,18 +244,35 @@ class ValkeyRdmaConnection:
 
     def _open_engine(self) -> Any:
         o = self.options
-        eng = _ext.engine_connect_ex(
-            self.host,
-            self.port,
-            o.src_addr,
-            o.rx_buffer_size,
-            o.connect_timeout_ms,
-            o.io_timeout_ms,
-            o.busy_poll,
-            o.spin_micros,
-            o.transport,
-            o.tcp_fallback_port,
-        )
+        tls_tuple = o.tls._as_c_tuple() if (o.tls is not None and o.tls.enabled) else None
+        if tls_tuple is not None or o.credentials_provider is not None:
+            eng = _ext.engine_connect_tls(
+                self.host,
+                self.port,
+                o.src_addr,
+                o.rx_buffer_size,
+                o.connect_timeout_ms,
+                o.io_timeout_ms,
+                o.busy_poll,
+                o.spin_micros,
+                o.transport,
+                o.tcp_fallback_port,
+                tls_tuple,
+                o.credentials_provider,
+            )
+        else:
+            eng = _ext.engine_connect_ex(
+                self.host,
+                self.port,
+                o.src_addr,
+                o.rx_buffer_size,
+                o.connect_timeout_ms,
+                o.io_timeout_ms,
+                o.busy_poll,
+                o.spin_micros,
+                o.transport,
+                o.tcp_fallback_port,
+            )
         _ext.engine_set_session(
             eng,
             o.username,
@@ -222,17 +285,20 @@ class ValkeyRdmaConnection:
             o.base_backoff_ms,
         )
         try:
-            if o.password:
-                if o.username:
-                    _ext.cmd_exec(eng, ("AUTH", o.username, o.password), True)
-                else:
-                    _ext.cmd_exec(eng, ("AUTH", o.password), True)
-            if o.resp_version == 3:
-                _ext.cmd_exec(eng, ("HELLO", "3"), True)
-            if o.database > 0:
-                _ext.cmd_exec(eng, ("SELECT", str(o.database)), True)
-            if o.client_name:
-                _ext.cmd_exec(eng, ("CLIENT", "SETNAME", o.client_name), True)
+            if o.credentials_provider is not None:
+                _ext.engine_replay_session(eng)
+            else:
+                if o.password:
+                    if o.username:
+                        _ext.cmd_exec(eng, ("AUTH", o.username, o.password), True)
+                    else:
+                        _ext.cmd_exec(eng, ("AUTH", o.password), True)
+                if o.resp_version == 3:
+                    _ext.cmd_exec(eng, ("HELLO", "3"), True)
+                if o.database > 0:
+                    _ext.cmd_exec(eng, ("SELECT", str(o.database)), True)
+                if o.client_name:
+                    _ext.cmd_exec(eng, ("CLIENT", "SETNAME", o.client_name), True)
             # PL-1: Mark configured initial session state as the clean pool baseline.
             _ext.engine_clear_session_changed(eng)
         except Exception:
@@ -243,6 +309,10 @@ class ValkeyRdmaConnection:
     @property
     def is_open(self) -> bool:
         return (not self._closed) and (self._eng is not None) and bool(_ext.engine_is_connected(self._eng))
+
+    @property
+    def is_tls(self) -> bool:
+        return (not self._closed) and (self._eng is not None) and bool(_ext.engine_is_tls(self._eng))
 
     @property
     def active_transport(self) -> int:
@@ -869,18 +939,35 @@ class ValkeyRdmaClusterClient:
         self.options = opts
         self.decode_responses = opts.decode_responses
         self._closed = False
-        self._handle = _ext.cluster_connect_ex(
-            seed_endpoints,
-            opts.rx_buffer_size,
-            opts.connect_timeout_ms,
-            opts.io_timeout_ms,
-            opts.busy_poll,
-            opts.spin_micros,
-            opts.transport,
-            opts.rdma_port_offset,
-            opts.username,
-            opts.password,
-        )
+        tls_tuple = opts.tls._as_c_tuple() if (opts.tls is not None and opts.tls.enabled) else None
+        if tls_tuple is not None or opts.credentials_provider is not None:
+            self._handle = _ext.cluster_connect_tls(
+                seed_endpoints,
+                opts.rx_buffer_size,
+                opts.connect_timeout_ms,
+                opts.io_timeout_ms,
+                opts.busy_poll,
+                opts.spin_micros,
+                opts.transport,
+                opts.rdma_port_offset,
+                opts.username,
+                opts.password,
+                tls_tuple,
+                opts.credentials_provider,
+            )
+        else:
+            self._handle = _ext.cluster_connect_ex(
+                seed_endpoints,
+                opts.rx_buffer_size,
+                opts.connect_timeout_ms,
+                opts.io_timeout_ms,
+                opts.busy_poll,
+                opts.spin_micros,
+                opts.transport,
+                opts.rdma_port_offset,
+                opts.username,
+                opts.password,
+            )
         _ext.cluster_set_retry_policy(self._handle, int(opts.retry_policy))
 
     @classmethod
@@ -1024,7 +1111,22 @@ class ValkeyRdmaSentinel:
         transport: int = TRANSPORT_AUTO,
         username: Optional[str] = None,
         password: Optional[str] = None,
+        tls: Optional[TlsOptions] = None,
+        credentials_provider: Optional[Callable[[], Any]] = None,
     ) -> Tuple[str, int]:
+        tls_tuple = tls._as_c_tuple() if (tls is not None and tls.enabled) else None
+        if tls_tuple is not None or credentials_provider is not None:
+            return _ext.sentinel_get_master_tls(
+                sentinel_host,
+                int(sentinel_port),
+                master_name,
+                int(timeout_ms),
+                int(transport),
+                username,
+                password,
+                tls_tuple,
+                credentials_provider,
+            )
         return _ext.sentinel_get_master_ex(
             sentinel_host,
             int(sentinel_port),
@@ -1043,11 +1145,14 @@ class ValkeyRdmaSentinel:
         *,
         sentinel_username: Optional[str] = None,
         sentinel_password: Optional[str] = None,
+        sentinel_tls: Optional[TlsOptions] = None,
+        sentinel_credentials_provider: Optional[Callable[[], Any]] = None,
     ) -> ValkeyRdmaConnection:
         if not sentinels:
             raise ValueError("sentinels must not be empty")
         opts = options or RdmaOptions.defaults()
         sentinel_transport = TRANSPORT_AUTO if opts.transport == TRANSPORT_RDMA else opts.transport
+        effective_tls = sentinel_tls if sentinel_tls is not None else opts.tls
         last_err: Optional[Exception] = None
         for host, port in sentinels:
             try:
@@ -1059,6 +1164,8 @@ class ValkeyRdmaSentinel:
                     transport=sentinel_transport,
                     username=sentinel_username,
                     password=sentinel_password,
+                    tls=effective_tls,
+                    credentials_provider=sentinel_credentials_provider,
                 )
                 return ValkeyRdmaConnection(m_host, m_port, opts)
             except Exception as exc:
