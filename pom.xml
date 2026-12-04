@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>ai.intellistream.zettuce</groupId>
+    <artifactId>zettuce-reactor</artifactId>
+    <version>0.9.3</version>
+    <packaging>pom</packaging>
+
+    <name>Zettuce Multi-Module Java Reactor</name>
+    <url>https://intellistream-datahub.github.io/zettuce/</url>
+    <description>
+        Multi-module Maven aggregator for Zettuce Java (zero-dependency core) and its optional
+        Observability (Micrometer/OpenTelemetry), Spring Boot/Data Redis, and Micronaut integrations.
+    </description>
+
+    <modules>
+        <module>zettuce-java</module>
+        <module>zettuce-observability</module>
+        <module>zettuce-spring</module>
+        <module>zettuce-micronaut</module>
+    </modules>
+</project>

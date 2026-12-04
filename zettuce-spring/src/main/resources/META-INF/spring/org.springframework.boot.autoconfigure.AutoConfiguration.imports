@@ -1,0 +1,2 @@
+ai.intellistream.zettuce.spring.ZettuceAutoConfiguration
+ai.intellistream.zettuce.spring.ZettuceHealthIndicatorAutoConfiguration

@@ -1146,9 +1146,9 @@ class FakeRespServer:
 
         if self.replica_of is not None:
             if cmd in (
-                "SET", "DEL", "UNLINK", "MSET", "GETDEL", "GETEX", "EXPIRE", "PEXPIRE", "PERSIST", "COPY",
-                "INCR", "INCRBY", "DECR", "DECRBY", "HSET", "HDEL", "HEXPIRE", "LPUSH", "RPUSH", "LPOP", "RPOP",
-                "SADD", "SREM", "ZADD", "ZREM", "GEOADD", "PFADD", "PFMERGE", "SETBIT", "BITOP",
+                "SET", "DEL", "UNLINK", "MSET", "GETDEL", "GETEX", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST", "COPY",
+                "INCR", "INCRBY", "DECR", "DECRBY", "HSET", "HDEL", "HEXPIRE", "HINCRBY", "LPUSH", "RPUSH", "LPOP", "RPOP",
+                "SADD", "SREM", "ZADD", "ZREM", "ZINCRBY", "GEOADD", "PFADD", "PFMERGE", "SETBIT", "BITOP",
                 "XADD", "XGROUP", "XACK", "XAUTOCLAIM", "FLUSHDB", "FLUSHALL",
             ):
                 return encode_error("READONLY You can't write against a read only replica.")
@@ -1178,6 +1178,7 @@ class FakeRespServer:
             nx = False
             xx = False
             get_old = False
+            keep_ttl = False
             ttl_sec: Optional[float] = None
             i = 3
             while i < len(argv):
@@ -1209,9 +1210,30 @@ class FakeRespServer:
                         return encode_error("ERR invalid expire time in 'set' command")
                     ttl_sec = float(sec)
                     i += 2
+                elif opt == "PXAT" and i + 1 < len(argv):
+                    try:
+                        ms_at = int(argv[i + 1])
+                    except ValueError:
+                        return encode_error("ERR value is not an integer or out of range")
+                    ttl_sec = max(0.001, (ms_at / 1000.0) - time.time())
+                    i += 2
+                elif opt == "EXAT" and i + 1 < len(argv):
+                    try:
+                        sec_at = int(argv[i + 1])
+                    except ValueError:
+                        return encode_error("ERR value is not an integer or out of range")
+                    ttl_sec = max(0.001, float(sec_at) - time.time())
+                    i += 2
+                elif opt == "KEEPTTL":
+                    keep_ttl = True
+                    i += 1
                 else:
                     return encode_error("ERR syntax error")
             self._expire_if_needed(st.db, key)
+            if keep_ttl:
+                existing_exp = self.expiries.get((st.db, key))
+                if existing_exp is not None:
+                    ttl_sec = max(0.001, existing_exp - now)
             dbmap = self.dbs.setdefault(st.db, {})
             exists = key in dbmap
             old_val = dbmap.get(key)
@@ -1531,6 +1553,168 @@ class FakeRespServer:
                 if key in dbmap:
                     cnt += 1
             return encode_int(cnt)
+
+        if cmd == "KEYS":
+            pat = argv[1] if len(argv) >= 2 else b"*"
+            dbmap = self.dbs.get(st.db, {})
+            for k in list(dbmap.keys()):
+                self._expire_if_needed(st.db, k)
+            matched_k = [encode_bulk(k) for k in sorted(dbmap.keys()) if self._glob_match(pat, k)]
+            return encode_array(matched_k)
+
+        if cmd == "DBSIZE":
+            dbmap = self.dbs.get(st.db, {})
+            for k in list(dbmap.keys()):
+                self._expire_if_needed(st.db, k)
+            return encode_int(len(dbmap))
+
+        if cmd == "TYPE":
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            val = self.dbs.get(st.db, {}).get(key)
+            if val is None:
+                return encode_simple("none")
+            if isinstance(val, bytes):
+                return encode_simple("string")
+            if isinstance(val, dict):
+                return encode_simple("hash")
+            if isinstance(val, list):
+                return encode_simple("list")
+            if isinstance(val, set):
+                return encode_simple("set")
+            if isinstance(val, tuple) and val:
+                if val[0] == "zset":
+                    return encode_simple("zset")
+                if val[0] == "stream":
+                    return encode_simple("stream")
+                if val[0] == "geo":
+                    return encode_simple("zset")
+            return encode_simple("string")
+
+        if cmd == "HMGET":
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is not None and not isinstance(cur, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            out_hm = []
+            for f in argv[2:]:
+                v = cur.get(f) if isinstance(cur, dict) else None
+                out_hm.append(encode_bulk(v) if v is not None else b"$-1\r\n")
+            return encode_array(out_hm)
+
+        if cmd == "HEXISTS":
+            key, f = argv[1], argv[2]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is not None and not isinstance(cur, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return encode_int(1 if isinstance(cur, dict) and f in cur else 0)
+
+        if cmd == "HLEN":
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is not None and not isinstance(cur, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return encode_int(len(cur) if isinstance(cur, dict) else 0)
+
+        if cmd == "HKEYS":
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is not None and not isinstance(cur, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return encode_array([encode_bulk(f) for f in sorted(cur.keys())] if isinstance(cur, dict) else [])
+
+        if cmd == "HVALS":
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is not None and not isinstance(cur, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return encode_array([encode_bulk(cur[f]) for f in sorted(cur.keys())] if isinstance(cur, dict) else [])
+
+        if cmd == "HINCRBY":
+            key, fld = argv[1], argv[2]
+            try:
+                delta = int(argv[3])
+            except ValueError:
+                return encode_error("ERR value is not an integer or out of range")
+            self._expire_if_needed(st.db, key)
+            dbmap = self.dbs.setdefault(st.db, {})
+            cur = dbmap.get(key)
+            if cur is None:
+                cur = {}
+                dbmap[key] = cur
+            elif not isinstance(cur, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            try:
+                val_int = int(cur.get(fld, b"0")) + delta
+            except ValueError:
+                return encode_error("ERR hash value is not an integer")
+            cur[fld] = str(val_int).encode("ascii")
+            self._bump_version(st.db, key, writer=st, now=now)
+            return encode_int(val_int)
+
+        if cmd == "SCARD":
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is not None and not isinstance(cur, set):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return encode_int(len(cur) if isinstance(cur, set) else 0)
+
+        if cmd == "ZCARD":
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is None:
+                return encode_int(0)
+            if isinstance(cur, tuple) and cur[0] in ("zset", "geo"):
+                return encode_int(len(cur[1]))
+            return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+
+        if cmd == "ZINCRBY":
+            key, delta, mem = argv[1], float(argv[2]), argv[3]
+            self._expire_if_needed(st.db, key)
+            dbmap = self.dbs.setdefault(st.db, {})
+            cur = dbmap.get(key)
+            if cur is None:
+                cur = ("zset", {})
+                dbmap[key] = cur
+            elif not (isinstance(cur, tuple) and cur[0] == "zset"):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            new_sc = cur[1].get(mem, 0.0) + delta
+            cur[1][mem] = new_sc
+            self._bump_version(st.db, key, writer=st, now=now)
+            return encode_bulk(f"{new_sc:g}".encode("ascii"))
+
+        if cmd == "EVAL":
+            script = argv[1]
+            nkeys = int(argv[2])
+            keys = argv[3 : 3 + nkeys]
+            sargs = argv[3 + nkeys :]
+            if b"return false" in script:
+                return b"$-1\r\n"
+            return encode_bulk(keys[0] if keys else (sargs[0] if sargs else b"OK"))
+
+        if cmd in ("EXPIREAT", "PEXPIREAT"):
+            if len(argv) < 3:
+                return encode_error(f"ERR wrong number of arguments for '{cmd.lower()}' command")
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            if key not in self.dbs.get(st.db, {}):
+                return encode_int(0)
+            ts = int(argv[2])
+            target_epoch = float(ts) if cmd == "EXPIREAT" else ts / 1000.0
+            rem = target_epoch - time.time()
+            if rem <= 0:
+                self._delete_key_state(st.db, key)
+                self._bump_version(st.db, key, writer=st, now=now)
+                return encode_int(1)
+            self.expiries[(st.db, key)] = now + rem
+            return encode_int(1)
 
         if cmd == "MGET":
             dbmap = self.dbs.get(st.db, {})
@@ -1912,13 +2096,17 @@ class FakeRespServer:
             sliced = [] if (start > stop or start >= n or stop < 0) else ordered[start : min(n, stop + 1)]
             out_z: List[bytes] = []
             for m, sc in sliced:
-                out_z.append(encode_bulk(m))
-                if withscores:
-                    out_z.append(encode_bulk(f"{sc:g}".encode("ascii")))
+                if withscores and st.resp_version == 3:
+                    out_z.append(encode_array([encode_bulk(m), f",{sc:g}\r\n".encode("ascii")]))
+                else:
+                    out_z.append(encode_bulk(m))
+                    if withscores:
+                        out_z.append(encode_bulk(f"{sc:g}".encode("ascii")))
             return encode_array(out_z)
 
         if cmd in ("SCAN", "HSCAN", "SSCAN", "ZSCAN"):
             pat = b"*"
+            type_filter: Optional[str] = None
             i = 2 if cmd == "SCAN" else 3
             while i < len(argv):
                 opt = argv[i].decode("latin-1").upper()
@@ -1927,10 +2115,22 @@ class FakeRespServer:
                     i += 2
                 elif opt == "COUNT" and i + 1 < len(argv):
                     i += 2
+                elif opt == "TYPE" and i + 1 < len(argv):
+                    type_filter = argv[i + 1].decode("latin-1").lower()
+                    i += 2
                 else:
                     i += 1
             if cmd == "SCAN":
-                keys_m = [encode_bulk(k) for k in sorted(self.dbs.get(st.db, {}).keys()) if self._glob_match(pat, k)]
+                dbmap = self.dbs.get(st.db, {})
+                for k in list(dbmap.keys()):
+                    self._expire_if_needed(st.db, k)
+                keys_m = []
+                for k in sorted(dbmap.keys()):
+                    if not self._glob_match(pat, k):
+                        continue
+                    if type_filter is not None and self._val_type_name(dbmap[k]) != type_filter:
+                        continue
+                    keys_m.append(encode_bulk(k))
                 return encode_array([encode_bulk(b"0"), encode_array(keys_m)])
             key = argv[1]
             cur = self.dbs.get(st.db, {}).get(key)
@@ -2305,9 +2505,57 @@ class FakeRespServer:
         return delivered
 
     @staticmethod
+    def _val_type_name(val: Any) -> str:
+        if isinstance(val, bytes):
+            return "string"
+        if isinstance(val, dict):
+            return "hash"
+        if isinstance(val, list):
+            return "list"
+        if isinstance(val, set):
+            return "set"
+        if isinstance(val, tuple) and val:
+            if val[0] in ("zset", "geo"):
+                return "zset"
+            if val[0] == "stream":
+                return "stream"
+        return "string"
+
+    @staticmethod
     def _glob_match(pat: bytes, text: bytes) -> bool:
-        import fnmatch
-        return fnmatch.fnmatchcase(text.decode("latin-1"), pat.decode("latin-1"))
+        import re
+        p = pat.decode("latin-1")
+        t = text.decode("latin-1")
+        out = []
+        i = 0
+        n = len(p)
+        while i < n:
+            ch = p[i]
+            if ch == "\\" and i + 1 < n:
+                out.append(re.escape(p[i + 1]))
+                i += 2
+            elif ch == "*":
+                out.append(".*")
+                i += 1
+            elif ch == "?":
+                out.append(".")
+                i += 1
+            elif ch == "[":
+                j = i + 1
+                if j < n and p[j] == "^":
+                    j += 1
+                while j < n and p[j] != "]":
+                    j += 1
+                if j < n:
+                    out.append(p[i : j + 1])
+                    i = j + 1
+                else:
+                    out.append(re.escape(ch))
+                    i += 1
+            else:
+                out.append(re.escape(ch))
+                i += 1
+        return re.fullmatch("".join(out), t, re.DOTALL) is not None
 
     def _handle_fake_control(self, st: _ConnState, argv: List[bytes], now: float) -> None:
         if len(argv) < 2:

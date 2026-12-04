@@ -14,6 +14,7 @@ c:
 
 java: c
 	$(MVN) -f zettuce-java/pom.xml package
+	$(MVN) -B test-compile -pl zettuce-java,zettuce-observability,zettuce-spring,zettuce-micronaut
 
 rust:
 	$(CARGO) build --release --manifest-path zettuce-rs/Cargo.toml
@@ -41,6 +42,7 @@ test-java: java
 		-Dos.name="Mac OS X" \
 		-cp zettuce-java/target/zettuce-java-0.9.3.jar:zettuce-java/target/test-classes \
 		ai.intellistream.zettuce.ZettuceAccuracyTests
+	$(MVN) -B test -pl zettuce-java,zettuce-observability,zettuce-spring,zettuce-micronaut
 
 test-rust: c
 	$(CARGO) test --manifest-path zettuce-rs/Cargo.toml
@@ -56,7 +58,8 @@ test-packaging:
 
 clean:
 	$(MAKE) -C zettuce-c clean
-	rm -rf zettuce-java/target zettuce-java/src/main/resources/META-INF
+	rm -rf zettuce-java/target zettuce-java/src/main/resources/META-INF/native \
+		zettuce-observability/target zettuce-spring/target zettuce-micronaut/target
 	$(CARGO) clean --manifest-path zettuce-rs/Cargo.toml 2>/dev/null || rm -rf zettuce-rs/target
 	$(MAKE) -C py-zettuce clean
 	$(PYTHON) scripts/sync_c_sources.py --clean

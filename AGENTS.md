@@ -6,6 +6,10 @@ Zettuce (Zero-Copy Lettuce) is a multi-language Valkey-over-RDMA client suite ba
 
 - `zettuce-c/` — C11 Valkey-over-RDMA transport, zero-alloc RESP2/3 engine, batching, Cluster (`MOVED`/`ASK`), Pub/Sub, Sentinel, mock Nemesis server, C bench, and C accuracy/fault tests (`make -C zettuce-c check`).
 - `zettuce-java/` — Zero-dependency Java 22+ FFM client (`mvn -f zettuce-java/pom.xml package`).
+- `zettuce-observability/` — Optional Micrometer & OpenTelemetry module (`mvn test -pl zettuce-observability`).
+- `zettuce-spring/` — Optional Spring Data Redis (`RedisTemplate`, `@Cacheable`) & Spring Boot AutoConfiguration module (`mvn test -pl zettuce-spring`).
+- `zettuce-micronaut/` — Optional Micronaut Cache (`@Cacheable`, `SyncCache`/`AsyncCache`) & `ZettuceTemplate` module (`mvn test -pl zettuce-micronaut`).
+- `pom.xml` — Root multi-module Maven reactor (`mvn test`).
 - `zettuce-rs/` — Zero-dependency Rust FFI crate (`cargo test --manifest-path zettuce-rs/Cargo.toml`).
 - `py-zettuce/` — Native CPython `METH_FASTCALL` GIL-releasing C-extension + `asyncio` (`make -C py-zettuce test`).
 - `tests-jepsen/` — Exact Wing & Gong linearizability checker and 5-scenario live RDMA & cross-language Jepsen chaos suite (`python3 tests-jepsen/jepsen_rdma_suite.py`).
