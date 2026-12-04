@@ -826,8 +826,10 @@ impl Connection {
 
     /// Begin a C-side zero-copy pipeline batch flushed in a single RDMA doorbell.
     pub fn batch(&mut self) -> Result<Batch<'_>> {
+        if !self.eng.is_null() {
+            unsafe { ffi::valkey_rdma_batch_reset(self.eng) };
+        }
         self.ensure_connected()?;
-        unsafe { ffi::valkey_rdma_batch_reset(self.eng) };
         Ok(Batch { conn: self, count: 0 })
     }
 

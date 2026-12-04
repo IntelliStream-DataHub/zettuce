@@ -54,6 +54,7 @@ int main(void) {
         "+OK\r\n",
         "-ERR bad command\r\n",
         ":42\r\n",
+        ":+5\r\n",
         ":-9223372036854775807\r\n",
         "$0\r\n\r\n",
         "$-1\r\n",
@@ -86,20 +87,30 @@ int main(void) {
         }
     }
 
-    /* 2. Hostile DoS & overflow vectors */
-    static const char *const hostile[] = {
-        "$999999999999999999\r\n",
-        "$536870913\r\n",
-        "*99999999999\r\n",
-        "%99999999999\r\n",
-        "|99999999999\r\n",
-        "|-5\r\n",
-        "Xinvalid\r\n",
-        "\x00\x01\x02\r\n",
+    /* 2. Hostile DoS, overflow & malformed-length/CRLF vectors (CE-10) */
+    static const struct {
+        const char *data;
+        size_t len;
+    } hostile[] = {
+        {"$999999999999999999\r\n", 21},
+        {"$536870913\r\n", 12},
+        {"*99999999999\r\n", 14},
+        {"%99999999999\r\n", 14},
+        {"|99999999999\r\n", 14},
+        {"|-5\r\n", 5},
+        {"$abc\r\n", 6},
+        {"$-2\r\n", 5},
+        {"$3\r\nabcXX", 9},
+        {":12abc\r\n", 8},
+        {":\r\n", 3},
+        {"*abc\r\n", 6},
+        {"*-2\r\n", 5},
+        {"Xinvalid\r\n", 10},
+        {"\x00\x01\x02\r\n", 5},
     };
     for (size_t i = 0; i < sizeof(hostile) / sizeof(hostile[0]); i++) {
-        int32_t rc = valkey_rdma_resp_fuzz_one((const uint8_t *)hostile[i], strlen(hostile[i]));
-        check_cond("hostile vector rejected", rc <= 0);
+        int32_t rc = valkey_rdma_resp_fuzz_one((const uint8_t *)hostile[i].data, hostile[i].len);
+        check_cond("hostile vector rejected", rc == VALKEY_RDMA_FFM_ERR);
     }
 
     /* 3. Deep recursion stack-overflow guard (200 nested arrays > MAX_RESP_DEPTH=64) */

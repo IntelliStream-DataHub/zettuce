@@ -840,12 +840,18 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
      */
 
     public ValkeyRdmaBatch batch() {
-        ensureConnected();
+        if (closed) {
+            throw new RdmaException("Connection is closed");
+        }
         if (javaBackend != null) {
             javaBackend.batchReset();
+            ensureConnected();
             return new ValkeyRdmaBatch(this);
         }
-        RdmaEngineNative.batchReset(engHandle);
+        if (engHandle != null && !engHandle.equals(MemorySegment.NULL)) {
+            RdmaEngineNative.batchReset(engHandle);
+        }
+        ensureConnected();
         return new ValkeyRdmaBatch(this);
     }
 

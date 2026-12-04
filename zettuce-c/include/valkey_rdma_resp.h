@@ -122,6 +122,10 @@ void valkey_rdma_engine_close(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_is_connected(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_transport(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_in_transaction(valkey_rdma_engine_t *eng);
+int32_t valkey_rdma_engine_has_watch(valkey_rdma_engine_t *eng);
+int32_t valkey_rdma_engine_is_subscribed(valkey_rdma_engine_t *eng);
+int32_t valkey_rdma_engine_session_changed(valkey_rdma_engine_t *eng);
+void valkey_rdma_engine_clear_session_changed(valkey_rdma_engine_t *eng);
 const char *valkey_rdma_engine_last_error(valkey_rdma_engine_t *eng);
 valkey_rdma_conn_t *valkey_rdma_engine_conn(valkey_rdma_engine_t *eng);
 

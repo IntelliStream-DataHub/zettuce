@@ -54,7 +54,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc make libibverbs-dev librdmacm-dev python3-dev maven
+            gcc make libibverbs-dev librdmacm-dev python3-dev maven locales
+          sudo locale-gen nb_NO.UTF-8
           if apt-cache show valkey-server >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends valkey-server
           else
@@ -85,7 +86,7 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             git gcc make rdma-core-devel python3-devel java-25-openjdk-devel \
-            maven cargo rust libasan libubsan valkey
+            maven cargo rust libasan libubsan valkey glibc-langpack-nb
 
       - name: Checkout repository (SHA-1 / SHA-256 compatible)
         env:
@@ -122,7 +123,7 @@ jobs:
         run: |
           dnf install -y \
             git gcc make rdma-core-devel python3-devel maven cargo rust \
-            libasan libubsan valkey which
+            libasan libubsan valkey which glibc-langpack-nb
           dnf install -y java-25-openjdk-devel || dnf install -y java-latest-openjdk-devel
           JAVA_HOME="$(ls -d /usr/lib/jvm/java-2[2-9]-openjdk* 2>/dev/null | sort -V | tail -n 1)"
           echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"

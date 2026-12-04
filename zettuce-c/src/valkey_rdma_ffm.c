@@ -158,6 +158,7 @@ typedef enum valkey_rdma_opcode {
 #define VK_RDMA_CQ_BATCH          32
 #define VK_RDMA_SIGNAL_MASK       63U
 #define VK_RDMA_DESIRED_INLINE    256U
+#define VK_RDMA_MAX_REMOTE_TX_LEN (64U * 1024U * 1024U)
 
 /*-------------------------------------------------------------------------
  * Dynamic Symbol Table for librdmacm.so.1 & libibverbs.so.1
@@ -297,6 +298,7 @@ struct valkey_rdma_conn {
     uint32_t pending_signaled;
     int busy_poll;
     int evfd;
+    int32_t io_timeout_ms;
 
     /* Pre-initialized TX work request template (only 5 fields updated per send). */
     struct ibv_sge tx_sge;
@@ -600,7 +602,11 @@ static int adjust_send_buf(valkey_rdma_conn_t *conn, uint32_t length) {
     }
     memset(conn->send_buf, 0, length);
 
-    int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
+    /*
+     * Client send_buf is only read locally by our HCA for outbound
+     * IBV_WR_RDMA_WRITE_WITH_IMM; never expose remote read/write permissions.
+     */
+    int access = IBV_ACCESS_LOCAL_WRITE;
     conn->send_mr = g_syms.ibv_reg_mr(conn->pd, conn->send_buf, length, access);
     if (!conn->send_mr) {
         conn_set_error(conn, "RDMA: ibv_reg_mr(send_buf) failed: %s", strerror(errno));
@@ -688,8 +694,8 @@ static int handle_recv_cmd(valkey_rdma_conn_t *conn, uint32_t slot_idx, uint32_t
         uint64_t remote_addr = be64toh(cmd->memory.addr);
         uint32_t remote_len = ntohl(cmd->memory.length);
         uint32_t remote_key = ntohl(cmd->memory.key);
-        if (UNLIKELY(remote_len == 0)) {
-            conn_set_error(conn, "RDMA: server advertised zero-length TX buffer");
+        if (UNLIKELY(remote_len == 0 || remote_len > VK_RDMA_MAX_REMOTE_TX_LEN)) {
+            conn_set_error(conn, "RDMA: server advertised invalid TX buffer length %u", remote_len);
             return VALKEY_RDMA_FFM_ERR;
         }
         conn->remote_tx_addr = remote_addr;
@@ -804,6 +810,7 @@ static int handle_comp_channel(valkey_rdma_conn_t *conn) {
     if (ack_count > 0) {
         g_syms.ibv_ack_cq_events(conn->cq, ack_count);
         if (ibv_req_notify_cq(conn->cq, 0) != 0) {
+            conn->state.connected = 0;
             conn_set_error(conn, "RDMA: ibv_req_notify_cq failed");
             return VALKEY_RDMA_FFM_ERR;
         }
@@ -1058,10 +1065,48 @@ static void tcp_uring_init(valkey_rdma_conn_t *conn) {
         return;
     }
     conn->uring_fd = rfd;
-#ifdef IORING_FEAT_EXT_ARG
-    conn->uring_ext_arg = (p.features & IORING_FEAT_EXT_ARG) ? 1 : 0;
+#ifdef IO_URING_OP_SUPPORTED
+    /*
+     * Linux 5.1-5.5 support io_uring_setup() but lack IORING_OP_SEND/RECV
+     * (added in 5.6 alongside IORING_REGISTER_PROBE / IO_URING_OP_SUPPORTED).
+     * Guard on the real preprocessor macro IO_URING_OP_SUPPORTED (since
+     * IORING_REGISTER_PROBE is an enum constant in modern kernel headers) so
+     * older kernels fall back cleanly to epoll (CE-10).
+     */
+    {
+        struct {
+            struct io_uring_probe hdr;
+            struct io_uring_probe_op ops[64];
+        } probe;
+        memset(&probe, 0, sizeof(probe));
+        if (sys_io_uring_register(rfd, IORING_REGISTER_PROBE, &probe, 64) != 0) {
+            tcp_uring_destroy(conn);
+            return;
+        }
+        int has_send = (IORING_OP_SEND < probe.hdr.ops_len) &&
+                       ((probe.ops[IORING_OP_SEND].flags & IO_URING_OP_SUPPORTED) != 0);
+        int has_recv = (IORING_OP_RECV < probe.hdr.ops_len) &&
+                       ((probe.ops[IORING_OP_RECV].flags & IO_URING_OP_SUPPORTED) != 0);
+        if (!has_send || !has_recv) {
+            tcp_uring_destroy(conn);
+            return;
+        }
+    }
+#endif
+#if defined(IORING_FEAT_EXT_ARG) && defined(IORING_ENTER_EXT_ARG)
+    /*
+     * Require IORING_FEAT_EXT_ARG (Linux 5.11+) so a stalled SEND can always be
+     * bounded by a single deadline and cancelled cleanly via ASYNC_CANCEL.
+     * Older kernels without EXT_ARG fall back cleanly to epoll (CE-5).
+     */
+    if ((p.features & IORING_FEAT_EXT_ARG) == 0) {
+        tcp_uring_destroy(conn);
+        return;
+    }
+    conn->uring_ext_arg = 1;
 #else
-    conn->uring_ext_arg = 0;
+    tcp_uring_destroy(conn);
+    return;
 #endif
 
     size_t sq_sz = (size_t)p.sq_off.array + (size_t)p.sq_entries * sizeof(uint32_t);
@@ -1149,6 +1194,13 @@ static int tcp_uring_submit_and_reap(valkey_rdma_conn_t *conn,
     struct io_uring_getevents_arg ext_arg;
     int64_t deadline = 0;
     if (use_ext) {
+        /*
+         * Compute the deadline BEFORE the first io_uring_enter() so that when
+         * the first enter returns `to_submit` (> 0) on timeout rather than
+         * -1/ETIME, the next loop iteration immediately detects expiry instead
+         * of sleeping for a second full timeout_ms (CE-5).
+         */
+        deadline = monotonic_ms() + timeout_ms;
         ext_ts.tv_sec = timeout_ms / 1000;
         ext_ts.tv_nsec = (long long)(timeout_ms % 1000) * 1000000LL;
         memset(&ext_arg, 0, sizeof(ext_arg));
@@ -1160,6 +1212,8 @@ static int tcp_uring_submit_and_reap(valkey_rdma_conn_t *conn,
 #endif
 
     uint32_t reaped = 0;
+    int send_reaped = (out_send_res == NULL);
+    int recv_reaped = (out_recv_res == NULL);
     uint32_t iter = 0;
     while (reaped < expected_cqes) {
         uint32_t sq_head = atomic_load_explicit(conn->uring_sq_head, memory_order_acquire);
@@ -1169,9 +1223,6 @@ static int tcp_uring_submit_and_reap(valkey_rdma_conn_t *conn,
 #if defined(IORING_ENTER_EXT_ARG) && defined(IORING_FEAT_EXT_ARG)
         if (use_ext) {
             if (UNLIKELY(iter > 0)) {
-                if (deadline == 0) {
-                    deadline = monotonic_ms() + timeout_ms;
-                }
                 int64_t rem = deadline - monotonic_ms();
                 if (rem <= 0) {
                     errno = ETIME;
@@ -1200,43 +1251,70 @@ static int tcp_uring_submit_and_reap(valkey_rdma_conn_t *conn,
                 continue;
             }
             if (use_ext && errno == ETIME) {
-                /* Drain any already-completed CQEs, then cancel remaining in-flight SQEs cleanly. */
+                /* Drain any already-completed CQEs, then cancel all remaining in-flight SQEs. */
                 uint32_t cqh = atomic_load_explicit(conn->uring_cq_head, memory_order_relaxed);
                 uint32_t cqt = atomic_load_explicit(conn->uring_cq_tail, memory_order_acquire);
                 while (cqh != cqt) {
                     struct io_uring_cqe *cqe = &conn->uring_cqes[cqh & conn->uring_cq_mask];
-                    if (cqe->user_data == 1 && out_send_res) *out_send_res = cqe->res;
-                    else if (cqe->user_data == 2 && out_recv_res) *out_recv_res = cqe->res;
+                    if (cqe->user_data == 1) {
+                        if (out_send_res) *out_send_res = cqe->res;
+                        send_reaped = 1;
+                    } else if (cqe->user_data == 2) {
+                        if (out_recv_res) *out_recv_res = cqe->res;
+                        recv_reaped = 1;
+                    }
                     cqh++;
                     reaped++;
                 }
                 atomic_store_explicit(conn->uring_cq_head, cqh, memory_order_release);
                 if (reaped < expected_cqes) {
-                    /* Cancel all in-flight ops on this ring's fd so the ring stays synchronized. */
+                    /*
+                     * Cancel EVERY still-pending op (SEND and/or RECV) so a
+                     * stalled SEND cannot hang waiting for cancellation (CE-5).
+                     */
                     uint32_t ct = atomic_load_explicit(conn->uring_sq_tail, memory_order_relaxed);
-                    struct io_uring_sqe *csqe = &conn->uring_sqes[ct & conn->uring_sq_mask];
-                    memset(csqe, 0, sizeof(*csqe));
-                    csqe->opcode = IORING_OP_ASYNC_CANCEL;
-                    csqe->addr = 2; /* cancel RECV (user_data == 2) */
-                    csqe->user_data = 99;
-                    atomic_store_explicit(conn->uring_sq_tail, ct + 1U, memory_order_release);
-                    uint32_t total_wait = expected_cqes + 1U;
-                    while (reaped < total_wait) {
-                        uint32_t sh = atomic_load_explicit(conn->uring_sq_head, memory_order_acquire);
-                        int crc = sys_io_uring_enter(conn->uring_fd, (ct + 1U) - sh,
-                                                     total_wait - reaped, IORING_ENTER_GETEVENTS);
-                        if (crc < 0 && errno == EINTR) continue;
-                        if (crc < 0) break;
-                        cqh = atomic_load_explicit(conn->uring_cq_head, memory_order_relaxed);
-                        cqt = atomic_load_explicit(conn->uring_cq_tail, memory_order_acquire);
-                        while (cqh != cqt) {
-                            struct io_uring_cqe *cqe = &conn->uring_cqes[cqh & conn->uring_cq_mask];
-                            if (cqe->user_data == 1 && out_send_res) *out_send_res = cqe->res;
-                            else if (cqe->user_data == 2 && out_recv_res) *out_recv_res = cqe->res;
-                            cqh++;
-                            reaped++;
+                    uint32_t n_cancels = 0;
+                    if (!send_reaped) {
+                        struct io_uring_sqe *csqe = &conn->uring_sqes[(ct + n_cancels) & conn->uring_sq_mask];
+                        memset(csqe, 0, sizeof(*csqe));
+                        csqe->opcode = IORING_OP_ASYNC_CANCEL;
+                        csqe->addr = 1; /* cancel SEND (user_data == 1) */
+                        csqe->user_data = 98;
+                        n_cancels++;
+                    }
+                    if (!recv_reaped) {
+                        struct io_uring_sqe *csqe = &conn->uring_sqes[(ct + n_cancels) & conn->uring_sq_mask];
+                        memset(csqe, 0, sizeof(*csqe));
+                        csqe->opcode = IORING_OP_ASYNC_CANCEL;
+                        csqe->addr = 2; /* cancel RECV (user_data == 2) */
+                        csqe->user_data = 99;
+                        n_cancels++;
+                    }
+                    if (n_cancels > 0) {
+                        atomic_store_explicit(conn->uring_sq_tail, ct + n_cancels, memory_order_release);
+                        uint32_t total_wait = expected_cqes + n_cancels;
+                        while (reaped < total_wait) {
+                            uint32_t sh = atomic_load_explicit(conn->uring_sq_head, memory_order_acquire);
+                            int crc = sys_io_uring_enter(conn->uring_fd, (ct + n_cancels) - sh,
+                                                         total_wait - reaped, IORING_ENTER_GETEVENTS);
+                            if (crc < 0 && errno == EINTR) continue;
+                            if (crc < 0) break;
+                            cqh = atomic_load_explicit(conn->uring_cq_head, memory_order_relaxed);
+                            cqt = atomic_load_explicit(conn->uring_cq_tail, memory_order_acquire);
+                            while (cqh != cqt) {
+                                struct io_uring_cqe *cqe = &conn->uring_cqes[cqh & conn->uring_cq_mask];
+                                if (cqe->user_data == 1) {
+                                    if (out_send_res) *out_send_res = cqe->res;
+                                    send_reaped = 1;
+                                } else if (cqe->user_data == 2) {
+                                    if (out_recv_res) *out_recv_res = cqe->res;
+                                    recv_reaped = 1;
+                                }
+                                cqh++;
+                                reaped++;
+                            }
+                            atomic_store_explicit(conn->uring_cq_head, cqh, memory_order_release);
                         }
-                        atomic_store_explicit(conn->uring_cq_head, cqh, memory_order_release);
                     }
                 }
                 if (out_timed_out) *out_timed_out = 1;
@@ -1250,10 +1328,12 @@ static int tcp_uring_submit_and_reap(valkey_rdma_conn_t *conn,
         uint32_t cq_tail = atomic_load_explicit(conn->uring_cq_tail, memory_order_acquire);
         while (cq_head != cq_tail) {
             struct io_uring_cqe *cqe = &conn->uring_cqes[cq_head & conn->uring_cq_mask];
-            if (cqe->user_data == 1 && out_send_res) {
-                *out_send_res = cqe->res;
-            } else if (cqe->user_data == 2 && out_recv_res) {
-                *out_recv_res = cqe->res;
+            if (cqe->user_data == 1) {
+                if (out_send_res) *out_send_res = cqe->res;
+                send_reaped = 1;
+            } else if (cqe->user_data == 2) {
+                if (out_recv_res) *out_recv_res = cqe->res;
+                recv_reaped = 1;
             }
             cq_head++;
             reaped++;
@@ -1341,9 +1421,35 @@ static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
             conn_set_error(conn, "UNIX: socket() failed: %s", strerror(errno));
             goto fail;
         }
-        int rc = connect(fd, (struct sockaddr *)&sun, sizeof(sun));
-        if (rc != 0) {
-            if (errno == EINPROGRESS || errno == EAGAIN) {
+        /*
+         * On Linux, non-blocking AF_UNIX connect() returns EAGAIN when the
+         * peer's listen backlog is full (unlike TCP EINPROGRESS, the request
+         * was NOT queued). Retry connect() with brief backoff until deadline (CE-9).
+         */
+        for (;;) {
+            int rc = connect(fd, (struct sockaddr *)&sun, sizeof(sun));
+            if (rc == 0) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN) {
+                int64_t rem = deadline - monotonic_ms();
+                if (rem <= 0) {
+                    conn_set_error(conn, "UNIX: connect(%s) timeout (backlog full)", unix_path);
+                    close(fd);
+                    fd = -1;
+                    goto fail;
+                }
+                struct timespec ts;
+                int64_t wait_ms = rem < 2 ? rem : 2;
+                ts.tv_sec = 0;
+                ts.tv_nsec = (long)(wait_ms * 1000000L);
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            if (errno == EINPROGRESS) {
                 int64_t rem = deadline - monotonic_ms();
                 struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
                 int pr = rem > 0 ? poll(&pfd, 1, (int)rem) : 0;
@@ -1356,18 +1462,20 @@ static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
                         fd = -1;
                         goto fail;
                     }
+                    break;
+                } else if (pr < 0 && errno == EINTR) {
+                    continue;
                 } else {
                     conn_set_error(conn, "UNIX: connect(%s) timeout", unix_path);
                     close(fd);
                     fd = -1;
                     goto fail;
                 }
-            } else {
-                conn_set_error(conn, "UNIX: connect(%s) failed: %s", unix_path, strerror(errno));
-                close(fd);
-                fd = -1;
-                goto fail;
             }
+            conn_set_error(conn, "UNIX: connect(%s) failed: %s", unix_path, strerror(errno));
+            close(fd);
+            fd = -1;
+            goto fail;
         }
     } else {
         struct addrinfo hints, *rp = NULL;
@@ -1411,9 +1519,21 @@ static valkey_rdma_conn_t *tcp_connect_internal(const char *host,
                 memset(&shints, 0, sizeof(shints));
                 shints.ai_family = rp->ai_family;
                 shints.ai_socktype = SOCK_STREAM;
-                if (getaddrinfo(src_addr, NULL, &shints, &sres) == 0 && sres) {
-                    (void)bind(fd, sres->ai_addr, sres->ai_addrlen);
-                    freeaddrinfo(sres);
+                int sgai = getaddrinfo(src_addr, NULL, &shints, &sres);
+                if (sgai != 0 || !sres) {
+                    conn_set_error(conn, "TCP: getaddrinfo(src=%s) failed: %s", src_addr, gai_strerror(sgai));
+                    close(fd);
+                    fd = -1;
+                    continue;
+                }
+                int brc = bind(fd, sres->ai_addr, sres->ai_addrlen);
+                int berr = errno;
+                freeaddrinfo(sres);
+                if (brc != 0) {
+                    conn_set_error(conn, "TCP: bind(src=%s) failed: %s", src_addr, strerror(berr));
+                    close(fd);
+                    fd = -1;
+                    continue;
                 }
             }
 
@@ -1512,7 +1632,7 @@ fail:
     return NULL;
 }
 
-static int32_t tcp_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
+static int32_t tcp_tx_commit_timeout(valkey_rdma_conn_t *conn, uint32_t length, int32_t timeout_ms) {
     if (UNLIKELY(!conn || !conn->state.connected || conn->tcp_fd < 0)) {
         return VALKEY_RDMA_FFM_EOF;
     }
@@ -1524,6 +1644,9 @@ static int32_t tcp_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
                        length, conn->state.tx_length - conn->state.tx_offset);
         return VALKEY_RDMA_FFM_ERR;
     }
+
+    int32_t tmo = timeout_ms > 0 ? timeout_ms : (conn->io_timeout_ms > 0 ? conn->io_timeout_ms : 5000);
+    int64_t deadline = monotonic_ms() + tmo;
 
     const uint8_t *p = conn->send_buf + conn->state.tx_offset;
     uint32_t rem = length;
@@ -1538,15 +1661,26 @@ static int32_t tcp_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int64_t rem_ms = deadline - monotonic_ms();
+            if (rem_ms <= 0) {
+                /*
+                 * Mark disconnected on send timeout so a half-written command
+                 * can never desynchronize or corrupt subsequent commands (CE-1).
+                 */
+                conn->state.connected = 0;
+                conn_set_error(conn, "TCP: send timeout");
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
             struct pollfd pfd;
             pfd.fd = conn->tcp_fd;
             pfd.events = POLLOUT;
             pfd.revents = 0;
-            int pr = poll(&pfd, 1, 5000);
+            int pr = poll(&pfd, 1, (int)rem_ms);
             if (pr > 0) {
                 continue;
             }
             if (pr == 0) {
+                conn->state.connected = 0;
                 conn_set_error(conn, "TCP: send timeout");
                 return VALKEY_RDMA_FFM_TIMEOUT;
             }
@@ -1563,6 +1697,10 @@ static int32_t tcp_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
     conn->m_tx_bytes += length;
     conn->m_tx_ops++;
     return VALKEY_RDMA_FFM_OK;
+}
+
+static int32_t tcp_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
+    return tcp_tx_commit_timeout(conn, length, conn ? conn->io_timeout_ms : 5000);
 }
 
 static int64_t tcp_rx_poll(valkey_rdma_conn_t *conn) {
@@ -1663,6 +1801,7 @@ static int64_t tcp_rx_wait_more(valkey_rdma_conn_t *conn, uint32_t previous_avai
         if (UNLIKELY(tcp_uring_submit_and_reap(conn, tail + n_sqes, n_sqes,
                                                use_link_tmo ? 0 : tmo,
                                                NULL, &recv_res, &timed_out) != VALKEY_RDMA_FFM_OK)) {
+            conn->state.connected = 0;
             return VALKEY_RDMA_FFM_ERR;
         }
         if (LIKELY(recv_res > 0)) {
@@ -1700,6 +1839,7 @@ static int64_t tcp_rx_wait_more(valkey_rdma_conn_t *conn, uint32_t previous_avai
             if (errno == EINTR) {
                 continue;
             }
+            conn->state.connected = 0;
             conn_set_error(conn, "TCP: epoll_wait failed: %s", strerror(errno));
             return VALKEY_RDMA_FFM_ERR;
         }
@@ -1748,7 +1888,7 @@ int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
 
     /* If unread RX bytes already exist (pipelined/push), just send and return them. */
     if (UNLIKELY(conn->state.recv_offset < conn->state.rx_offset)) {
-        int32_t rc = tcp_tx_commit(conn, length);
+        int32_t rc = tcp_tx_commit_timeout(conn, length, timeout_ms);
         if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
             return (int64_t)rc;
         }
@@ -1758,22 +1898,19 @@ int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
     conn->state.recv_offset = 0;
     conn->state.rx_offset = 0;
 
+    int32_t eff_tmo = timeout_ms > 0 ? timeout_ms : (conn->io_timeout_ms > 0 ? conn->io_timeout_ms : 30000);
+    int64_t deadline = monotonic_ms() + eff_tmo;
+
 #if VK_HAVE_IO_URING
     /*
-     * Fast path: collapse SEND + RECV + LINK_TIMEOUT into ONE io_uring_enter()
-     * syscall when payload fits comfortably inside SO_SNDBUF (<= 16 KiB).
+     * Fast path: collapse SEND + RECV into ONE io_uring_enter() syscall with
+     * IORING_ENTER_EXT_ARG timeout when payload fits inside SO_SNDBUF (<= 16 KiB).
      */
     if (LIKELY(conn->uring_fd >= 0 && length <= 16384U && conn->state.recv_length > 0)) {
-        int32_t tmo = timeout_ms > 0 ? timeout_ms : 30000;
-        struct __kernel_timespec ts;
-        ts.tv_sec = tmo / 1000;
-        ts.tv_nsec = (long long)(tmo % 1000) * 1000000LL;
-
         uint32_t tail = atomic_load_explicit(conn->uring_sq_tail, memory_order_relaxed);
         uint32_t mask = conn->uring_sq_mask;
         uint8_t fixed_flag = conn->uring_fixed_file ? IOSQE_FIXED_FILE : 0;
         int fd = conn->uring_fixed_file ? 0 : conn->tcp_fd;
-        int use_link_tmo = !conn->uring_ext_arg;
 
         struct io_uring_sqe *sqe0 = &conn->uring_sqes[tail & mask];
         memset(sqe0, 0, sizeof(*sqe0));
@@ -1788,30 +1925,20 @@ int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
         struct io_uring_sqe *sqe1 = &conn->uring_sqes[(tail + 1U) & mask];
         memset(sqe1, 0, sizeof(*sqe1));
         sqe1->opcode = IORING_OP_RECV;
-        sqe1->flags = (use_link_tmo ? IOSQE_IO_LINK : 0) | fixed_flag;
+        sqe1->flags = fixed_flag;
         sqe1->fd = fd;
         sqe1->addr = (uint64_t)(uintptr_t)conn->recv_buf;
         sqe1->len = conn->state.recv_length;
         sqe1->msg_flags = 0;
         sqe1->user_data = 2;
 
-        uint32_t n_sqes = 2U;
-        if (use_link_tmo) {
-            struct io_uring_sqe *sqe2 = &conn->uring_sqes[(tail + 2U) & mask];
-            memset(sqe2, 0, sizeof(*sqe2));
-            sqe2->opcode = IORING_OP_LINK_TIMEOUT;
-            sqe2->addr = (uint64_t)(uintptr_t)&ts;
-            sqe2->len = 1;
-            sqe2->user_data = 3;
-            n_sqes = 3U;
-        }
-
         int32_t send_res = -EIO;
         int32_t recv_res = -ECANCELED;
         int timed_out = 0;
-        if (UNLIKELY(tcp_uring_submit_and_reap(conn, tail + n_sqes, n_sqes,
-                                               use_link_tmo ? 0 : tmo,
+        if (UNLIKELY(tcp_uring_submit_and_reap(conn, tail + 2U, 2U,
+                                               eff_tmo,
                                                &send_res, &recv_res, &timed_out) != VALKEY_RDMA_FFM_OK)) {
+            conn->state.connected = 0;
             return VALKEY_RDMA_FFM_ERR;
         }
 
@@ -1825,6 +1952,7 @@ int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
                 return (int64_t)recv_res;
             }
             if (timed_out || recv_res == -ECANCELED || recv_res == -ETIME) {
+                conn->state.connected = 0;
                 return VALKEY_RDMA_FFM_TIMEOUT;
             }
             if (recv_res == 0) {
@@ -1833,19 +1961,37 @@ int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
                 return VALKEY_RDMA_FFM_EOF;
             }
             if (recv_res == -EAGAIN || recv_res == -EINTR) {
-                return tcp_rx_wait_more(conn, 0, timeout_ms);
+                int64_t rem = deadline - monotonic_ms();
+                if (rem <= 0) {
+                    conn->state.connected = 0;
+                    return VALKEY_RDMA_FFM_TIMEOUT;
+                }
+                return tcp_rx_wait_more(conn, 0, (int32_t)rem);
             }
             conn->state.connected = 0;
             conn_set_error(conn, "TCP io_uring recv failed: %s", strerror(-recv_res));
             return VALKEY_RDMA_FFM_EOF;
         }
 
+        if (timed_out) {
+            conn->state.connected = 0;
+            conn_set_error(conn, "TCP io_uring send timeout");
+            return VALKEY_RDMA_FFM_TIMEOUT;
+        }
+
         if (send_res > 0 && (uint32_t)send_res < length) {
-            /* Rare partial send: finish remaining bytes, then read reply. */
+            /* Rare partial send within deadline: finish remaining bytes, then read reply. */
             conn->state.tx_offset += (uint32_t)send_res;
             conn->m_tx_bytes += (uint64_t)send_res;
-            int32_t rc = tcp_tx_commit(conn, length - (uint32_t)send_res);
+            int64_t rem = deadline - monotonic_ms();
+            if (rem <= 0) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "TCP send timeout after partial write");
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            int32_t rc = tcp_tx_commit_timeout(conn, length - (uint32_t)send_res, (int32_t)rem);
             if (rc != VALKEY_RDMA_FFM_OK) {
+                conn->state.connected = 0;
                 return (int64_t)rc;
             }
             if (recv_res > 0) {
@@ -1853,22 +1999,37 @@ int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
                 conn->m_rx_bytes += (uint64_t)recv_res;
                 return (int64_t)recv_res;
             }
-            return tcp_rx_wait_more(conn, 0, timeout_ms);
+            rem = deadline - monotonic_ms();
+            if (rem <= 0) {
+                conn->state.connected = 0;
+                return VALKEY_RDMA_FFM_TIMEOUT;
+            }
+            return tcp_rx_wait_more(conn, 0, (int32_t)rem);
         }
 
         conn->state.connected = 0;
+        if (send_res == -ECANCELED || send_res == -ETIME) {
+            conn_set_error(conn, "TCP io_uring send timeout");
+            return VALKEY_RDMA_FFM_TIMEOUT;
+        }
         conn_set_error(conn, "TCP io_uring send failed: %s",
                        send_res < 0 ? strerror(-send_res) : "peer closed");
         return VALKEY_RDMA_FFM_EOF;
     }
 #endif
 
-    /* Large TX (> 16 KiB) or epoll fallback: send first, then wait without wasted recv(EAGAIN). */
-    int32_t rc = tcp_tx_commit(conn, length);
+    /* Large TX (> 16 KiB) or epoll fallback: single deadline across send + recv (CE-5). */
+    int32_t rc = tcp_tx_commit_timeout(conn, length, eff_tmo);
     if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
         return (int64_t)rc;
     }
-    return tcp_rx_wait_more(conn, 0, timeout_ms);
+    int64_t rem = deadline - monotonic_ms();
+    if (rem <= 0) {
+        conn->state.connected = 0;
+        conn_set_error(conn, "TCP: I/O timeout");
+        return VALKEY_RDMA_FFM_TIMEOUT;
+    }
+    return tcp_rx_wait_more(conn, 0, (int32_t)rem);
 }
 
 /*-------------------------------------------------------------------------
@@ -2197,6 +2358,12 @@ int32_t valkey_rdma_conn_uses_iouring(valkey_rdma_conn_t *conn) {
 #endif
 }
 
+void valkey_rdma_conn_set_io_timeout(valkey_rdma_conn_t *conn, int32_t timeout_ms) {
+    if (conn && timeout_ms > 0) {
+        conn->io_timeout_ms = timeout_ms;
+    }
+}
+
 int32_t valkey_rdma_conn_get_metrics(valkey_rdma_conn_t *conn, valkey_rdma_metrics_t *out) {
     if (!conn || !out) {
         return VALKEY_RDMA_FFM_ERR;
@@ -2431,17 +2598,31 @@ int64_t valkey_rdma_write(valkey_rdma_conn_t *conn, const void *data, uint32_t l
         return 0;
     }
 
+    int32_t tmo = timeout_ms > 0 ? timeout_ms : (conn->io_timeout_ms > 0 ? conn->io_timeout_ms : 5000);
+    int64_t deadline = monotonic_ms() + tmo;
+
     const uint8_t *src = (const uint8_t *)data;
     uint32_t written = 0;
 
     while (written < length) {
-        void *dst = NULL;
-        int64_t avail = valkey_rdma_tx_acquire(conn, &dst, timeout_ms);
-        if (avail < 0) {
-            return avail;
+        int64_t rem_ms = deadline - monotonic_ms();
+        if (rem_ms <= 0) {
+            conn->state.connected = 0;
+            conn_set_error(conn, "write timeout after %u/%u bytes", written, length);
+            return VALKEY_RDMA_FFM_TIMEOUT;
         }
-        if (avail == 0) {
-            return (int64_t)written;
+        int32_t chunk_tmo = rem_ms > INT32_MAX ? INT32_MAX : (int32_t)rem_ms;
+
+        void *dst = NULL;
+        int64_t avail = valkey_rdma_tx_acquire(conn, &dst, chunk_tmo);
+        if (avail <= 0) {
+            conn->state.connected = 0;
+            if (conn->last_error[0] == '\0') {
+                conn_set_error(conn, "TX acquire %s after %u/%u bytes",
+                               avail == VALKEY_RDMA_FFM_TIMEOUT || avail == 0 ? "timeout" : "failed",
+                               written, length);
+            }
+            return avail < 0 ? avail : VALKEY_RDMA_FFM_TIMEOUT;
         }
 
         uint32_t chunk = length - written;
@@ -2450,8 +2631,14 @@ int64_t valkey_rdma_write(valkey_rdma_conn_t *conn, const void *data, uint32_t l
         }
 
         memcpy(dst, src + written, chunk);
-        int rc = valkey_rdma_tx_commit(conn, chunk);
+        int rc;
+        if (conn->transport != VALKEY_TRANSPORT_RDMA) {
+            rc = tcp_tx_commit_timeout(conn, chunk, chunk_tmo);
+        } else {
+            rc = valkey_rdma_tx_commit(conn, chunk);
+        }
         if (rc != VALKEY_RDMA_FFM_OK) {
+            conn->state.connected = 0;
             return rc;
         }
 
@@ -2516,6 +2703,7 @@ int64_t valkey_rdma_rx_wait(valkey_rdma_conn_t *conn, int32_t timeout_ms, int32_
     int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 30000);
     for (;;) {
         if (ibv_req_notify_cq(conn->cq, 0) != 0) {
+            conn->state.connected = 0;
             conn_set_error(conn, "RDMA: ibv_req_notify_cq failed");
             return VALKEY_RDMA_FFM_ERR;
         }
@@ -2537,6 +2725,93 @@ int64_t valkey_rdma_rx_wait(valkey_rdma_conn_t *conn, int32_t timeout_ms, int32_
 
         if (conn->state.recv_offset < conn->state.rx_offset) {
             return (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+        }
+        if (!conn->state.connected) {
+            return VALKEY_RDMA_FFM_EOF;
+        }
+    }
+}
+
+/*
+ * valkey_rdma_rx_wait_more
+ *      Wait until unread RX bytes strictly exceed `previous_avail`, honouring
+ *      a single deadline of `timeout_ms` ms across CQ spin + epoll waits (CE-4).
+ */
+int64_t valkey_rdma_rx_wait_more(valkey_rdma_conn_t *conn,
+                                 uint32_t previous_avail,
+                                 int32_t timeout_ms,
+                                 int32_t spin_us) {
+    if (UNLIKELY(!conn)) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    if (UNLIKELY(conn->transport != VALKEY_TRANSPORT_RDMA)) {
+        return tcp_rx_wait_more(conn, previous_avail, timeout_ms);
+    }
+
+    int64_t avail = valkey_rdma_rx_poll(conn);
+    if (avail < 0 || avail > (int64_t)previous_avail) {
+        return avail;
+    }
+    if (!conn->state.connected) {
+        return VALKEY_RDMA_FFM_EOF;
+    }
+
+    if (spin_us > 0) {
+        int64_t spin_deadline = monotonic_us() + spin_us;
+        for (;;) {
+            for (int i = 0; i < 64; i++) {
+                int rc = poll_cq_drain(conn);
+                if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+                    return rc;
+                }
+                int64_t cur = (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+                if (cur > (int64_t)previous_avail) {
+                    return cur;
+                }
+                if (UNLIKELY(!conn->state.connected)) {
+                    return VALKEY_RDMA_FFM_EOF;
+                }
+                CPU_RELAX();
+            }
+            if (monotonic_us() >= spin_deadline) {
+                break;
+            }
+        }
+    }
+
+    if (timeout_ms == 0) {
+        return 0;
+    }
+
+    int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 30000);
+    for (;;) {
+        if (ibv_req_notify_cq(conn->cq, 0) != 0) {
+            conn->state.connected = 0;
+            conn_set_error(conn, "RDMA: ibv_req_notify_cq failed");
+            return VALKEY_RDMA_FFM_ERR;
+        }
+
+        avail = valkey_rdma_rx_poll(conn);
+        if (avail < 0 || avail > (int64_t)previous_avail) {
+            return avail;
+        }
+        if (!conn->state.connected) {
+            return VALKEY_RDMA_FFM_EOF;
+        }
+
+        int64_t rem = deadline - monotonic_ms();
+        if (rem <= 0) {
+            return VALKEY_RDMA_FFM_TIMEOUT;
+        }
+
+        int rc = wait_epoll_events(conn, (int32_t)rem);
+        if (rc != VALKEY_RDMA_FFM_OK) {
+            return rc;
+        }
+
+        int64_t cur = (int64_t)(conn->state.rx_offset - conn->state.recv_offset);
+        if (cur > (int64_t)previous_avail) {
+            return cur;
         }
         if (!conn->state.connected) {
             return VALKEY_RDMA_FFM_EOF;

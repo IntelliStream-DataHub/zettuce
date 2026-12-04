@@ -25,6 +25,9 @@
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
+#include <locale.h>
+#include <poll.h>
+#include <sys/prctl.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -215,6 +218,7 @@ static pid_t spawn_mock_server(const char *ip, int port) {
     pid_t pid = fork();
     CHECK(pid >= 0, "fork");
     if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
         dup2(pipefd[1], STDOUT_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
@@ -656,12 +660,544 @@ static void test_unix_socket_transport(void) {
     printf("  [PASS] test_unix_socket_transport (AF_UNIX direct path + unix:// URI + batch + reconnect)\n");
 }
 
+/*-------------------------------------------------------------------------
+ * 5. Phase 1 C Engine Integrity Regression Tests (CE-1..CE-10)
+ *-------------------------------------------------------------------------
+ */
+
+static int64_t test_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static pid_t spawn_fake_resp_server(int *out_port) {
+    int pipefd[2];
+    CHECK(pipe(pipefd) == 0, "pipe for fake_resp_server");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork for fake_resp_server");
+    if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        const char *script = access("../tests/fake_resp_server.py", R_OK) == 0
+                                 ? "../tests/fake_resp_server.py"
+                                 : "./tests/fake_resp_server.py";
+        execlp("python3", "python3", script, "--host", "127.0.0.1", "--port", "0", (char *)NULL);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    char ready[256] = {0};
+    size_t pos = 0;
+    while (pos + 1 < sizeof(ready)) {
+        ssize_t n = read(pipefd[0], ready + pos, 1);
+        if (n <= 0) break;
+        if (ready[pos] == '\n') {
+            ready[pos] = '\0';
+            break;
+        }
+        pos++;
+    }
+    close(pipefd[0]);
+    char host[64] = {0};
+    int port = 0;
+    CHECK(sscanf(ready, "FAKE_RESP_SERVER_READY %63s %d", host, &port) == 2 && port > 0,
+          "fake_resp_server failed to report READY port");
+    *out_port = port;
+    return pid;
+}
+
+static void fake_cmd(valkey_rdma_engine_t *eng, int argc, const char *const *args) {
+    const void *argv[8];
+    uint32_t lens[8];
+    CHECK(argc <= 8, "fake_cmd argc <= 8");
+    for (int i = 0; i < argc; i++) {
+        argv[i] = args[i];
+        lens[i] = (uint32_t)strlen(args[i]);
+    }
+    valkey_rdma_reply_t rep;
+    int32_t rc = valkey_rdma_cmd_exec(eng, argc, argv, lens, &rep);
+    CHECK(rc == VALKEY_RDMA_FFM_OK && rep.type != VK_REPLY_ERROR, "FAKE control command failed");
+}
+
+static void test_ce1_dead_on_failed_write_and_bad_reply(int port) {
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 600, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+
+    /* 1a. Stall server reads for 2500ms while client sends a 12 MiB SET with 600ms timeout. */
+    size_t big_len = 12U * 1024U * 1024U;
+    uint8_t *big_val = (uint8_t *)malloc(big_len);
+    CHECK(big_val != NULL, "malloc 12 MiB value");
+    for (size_t i = 0; i < big_len; i++) {
+        big_val[i] = (uint8_t)('A' + (i % 26));
+    }
+
+    const char *stall_args[] = {"FAKE", "STALL_READ", "2500"};
+    fake_cmd(eng, 3, stall_args);
+
+    int64_t t0 = test_now_ms();
+    int32_t rc = valkey_rdma_cmd_set(eng, "big12m", 6, big_val, (uint32_t)big_len, 0, VK_SET_FLAG_NONE);
+    int64_t elapsed = test_now_ms() - t0;
+    CHECK(rc < 0, "stalled 12 MiB SET must fail on send/read timeout");
+    CHECK(elapsed >= 450 && elapsed < 2000, "stalled 12 MiB SET must honour 600ms io_timeout_ms (not 5s)");
+    CHECK(!valkey_rdma_engine_is_connected(eng), "CE-1: connection MUST be marked dead after send timeout");
+
+    /* Reconnect and retry the 12 MiB SET: must succeed and store exact bytes. */
+    valkey_rdma_engine_close(eng);
+    eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 5000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    CHECK(valkey_rdma_cmd_set(eng, "big12m", 6, big_val, (uint32_t)big_len, 0, VK_SET_FLAG_NONE) == 1,
+          "retried 12 MiB SET must succeed");
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "big12m", 6, &gp, &gl) == 1 && gl == (uint32_t)big_len &&
+              memcmp(gp, big_val, big_len) == 0,
+          "retried 12 MiB value must match byte-for-byte");
+    free(big_val);
+
+    /* 1b. Hostile reply (*5000000) rejected by parser MUST mark connection dead. */
+    const char *raw_args[] = {"FAKE", "RAW_REPLY", "*5000000\r\n", "PING"};
+    fake_cmd(eng, 4, raw_args);
+    CHECK(valkey_rdma_cmd_ping(eng) < 0, "oversized array reply must fail");
+    CHECK(!valkey_rdma_engine_is_connected(eng), "CE-1: bad reply must mark connection disconnected");
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK, "reconnect after bad reply");
+    CHECK(valkey_rdma_cmd_ping(eng) == VALKEY_RDMA_FFM_OK, "PING after reconnect works");
+
+    /* 1c. Normal timeout in valkey_rdma_pubsub_poll MUST NOT mark connection dead. */
+    CHECK(valkey_rdma_pubsub_subscribe(eng, "ce1ch", 5) == VALKEY_RDMA_FFM_OK, "SUBSCRIBE ce1ch");
+    valkey_rdma_pubsub_msg_t pmsg;
+    int32_t prc = valkey_rdma_pubsub_poll(eng, 80, &pmsg);
+    CHECK(prc == 0, "pubsub_poll timeout returns 0");
+    CHECK(valkey_rdma_engine_is_connected(eng) == 1, "CE-1: pubsub_poll timeout must NOT disconnect");
+
+    valkey_rdma_engine_close(eng);
+    printf("  [PASS] test_ce1_dead_on_failed_write_and_bad_reply\n");
+}
+
+static void test_ce2_leftover_batch_bytes(int port) {
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+
+    CHECK(valkey_rdma_cmd_set(eng, "alice", 5, "VAL_ALICE", 9, 0, VK_SET_FLAG_NONE) == 1, "SET alice");
+    CHECK(valkey_rdma_cmd_set(eng, "bob", 3, "VAL_BOB", 7, 0, VK_SET_FLAG_NONE) == 1, "SET bob");
+
+    /* Queue GET alice in a batch, abandon it, then run plain GET bob -> MUST return VAL_BOB. */
+    valkey_rdma_batch_reset(eng);
+    CHECK(valkey_rdma_batch_add_get(eng, "alice", 5) == VALKEY_RDMA_FFM_OK, "batch_add_get alice");
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "bob", 3, &gp, &gl) == 1 && gl == 7 && memcmp(gp, "VAL_BOB", 7) == 0,
+          "CE-2: plain GET bob after abandoned batch must return VAL_BOB");
+    CHECK(valkey_rdma_engine_is_connected(eng) == 1, "unsent abandoned batch does not need disconnect");
+
+    /* Queue >256 KiB so batch_add flushes part of the batch on the wire, then batch_reset -> MUST disconnect. */
+    char chunk[4096];
+    memset(chunk, 'x', sizeof(chunk));
+    valkey_rdma_batch_reset(eng);
+    for (int i = 0; i < 80; i++) {
+        CHECK(valkey_rdma_batch_add_set(eng, "tmpk", 4, chunk, sizeof(chunk)) == VALKEY_RDMA_FFM_OK,
+              "large batch_add_set");
+    }
+    valkey_rdma_batch_reset(eng);
+    CHECK(!valkey_rdma_engine_is_connected(eng),
+          "CE-2: resetting a partially flushed batch must mark connection disconnected");
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK, "reconnect after flushed batch reset");
+    CHECK(valkey_rdma_cmd_get(eng, "bob", 3, &gp, &gl) == 1 && gl == 7 && memcmp(gp, "VAL_BOB", 7) == 0,
+          "CE-2: GET bob clean after reconnect");
+
+    valkey_rdma_engine_close(eng);
+    printf("  [PASS] test_ce2_leftover_batch_bytes\n");
+}
+
+static void test_ce3_oversized_64bit_cmd(int port) {
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+
+    /* 4096 args sharing one 1 MiB buffer = 4 GiB total (wraps 32-bit length without CE-3). */
+    const int argc = 4096;
+    uint8_t *one_mb = (uint8_t *)calloc(1, 1024U * 1024U);
+    const void **argv = (const void **)malloc((size_t)argc * sizeof(void *));
+    uint32_t *lens = (uint32_t *)malloc((size_t)argc * sizeof(uint32_t));
+    CHECK(one_mb && argv && lens, "alloc CE-3 vectors");
+    argv[0] = "MSET";
+    lens[0] = 4;
+    for (int i = 1; i < argc; i++) {
+        argv[i] = one_mb;
+        lens[i] = 1024U * 1024U;
+    }
+
+    valkey_rdma_reply_t rep;
+    CHECK(valkey_rdma_cmd_exec(eng, argc, argv, lens, &rep) == VALKEY_RDMA_FFM_ERR,
+          "CE-3: 4 GiB cmd_exec must fail cleanly without overflow");
+    CHECK(valkey_rdma_batch_add(eng, argc, argv, lens) == VALKEY_RDMA_FFM_ERR,
+          "CE-3: 4 GiB batch_add must fail cleanly without overflow");
+    /* Connection must still be healthy because rejection happened before sending. */
+    CHECK(valkey_rdma_cmd_ping(eng) == VALKEY_RDMA_FFM_OK, "CE-3: PING succeeds after rejected oversized cmd");
+
+    free(lens);
+    free(argv);
+    free(one_mb);
+    valkey_rdma_engine_close(eng);
+    printf("  [PASS] test_ce3_oversized_64bit_cmd\n");
+}
+
+static void test_ce5_single_io_timeout(int port) {
+    for (int mode = 0; mode < 2; mode++) {
+        if (mode == 0) {
+            unsetenv("ZETTUCE_TCP_NO_IOURING");
+        } else {
+            setenv("ZETTUCE_TCP_NO_IOURING", "1", 1);
+        }
+        char err[256] = {0};
+        valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+            "127.0.0.1", port, NULL, 65536, 3000, 500, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+        CHECK(eng != NULL, err);
+
+        const char *delay_args[] = {"FAKE", "DELAY_REPLY", "2000", "PING"};
+        fake_cmd(eng, 4, delay_args);
+
+        int64_t t0 = test_now_ms();
+        int32_t rc = valkey_rdma_cmd_ping(eng);
+        int64_t elapsed = test_now_ms() - t0;
+        CHECK(rc == VALKEY_RDMA_FFM_TIMEOUT, "CE-5: delayed PING must time out");
+        /* Must fire once (~500ms), NOT twice (~1000ms). */
+        CHECK(elapsed >= 450 && elapsed < 800, "CE-5: TCP timeout must fire once, not 2x configured timeout");
+        valkey_rdma_engine_close(eng);
+    }
+    unsetenv("ZETTUCE_TCP_NO_IOURING");
+
+    /*
+     * Exercise io_uring SEND cancellation (CE-5): stall server reads, saturate
+     * kernel loopback buffers via raw writes on the connection, then submit a
+     * <= 16 KiB SET through io_uring SEND+RECV so SEND itself blocks and must
+     * be cancelled at the 500ms deadline rather than hanging forever.
+     */
+    {
+        char err[256] = {0};
+        valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+            "127.0.0.1", port, NULL, 65536, 3000, 500, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+        CHECK(eng != NULL, err);
+        if (valkey_rdma_conn_uses_iouring(valkey_rdma_engine_conn(eng))) {
+            const char *stall_args[] = {"FAKE", "STALL_READ", "2500"};
+            fake_cmd(eng, 3, stall_args);
+
+            /* Fill TCP send+recv buffers with large batched SETs (>16 KiB) until stalled, then a small <=16 KiB SET. */
+            char pad[12000];
+            memset(pad, 'S', sizeof(pad));
+            int hit_timeout = 0;
+            for (int i = 0; i < 600; i++) {
+                int64_t t0 = test_now_ms();
+                int32_t rc = valkey_rdma_cmd_set(eng, "sk", 2, pad, sizeof(pad), 0, VK_SET_FLAG_NONE);
+                int64_t elapsed = test_now_ms() - t0;
+                if (rc == VALKEY_RDMA_FFM_TIMEOUT) {
+                    CHECK(elapsed >= 400 && elapsed < 1200, "CE-5: io_uring stalled SEND/RECV timeout bounded");
+                    CHECK(!valkey_rdma_engine_is_connected(eng), "CE-5: stalled io_uring op disconnects");
+                    hit_timeout = 1;
+                    break;
+                }
+            }
+            CHECK(hit_timeout, "CE-5: expected io_uring stalled SEND/RECV timeout");
+        }
+        valkey_rdma_engine_close(eng);
+    }
+    printf("  [PASS] test_ce5_single_io_timeout (io_uring + epoll + SEND cancel)\n");
+}
+
+static void test_ce6_locale_independent_double(int port) {
+    char *saved = setlocale(LC_NUMERIC, NULL);
+    char saved_copy[128] = "C";
+    if (saved) {
+        snprintf(saved_copy, sizeof(saved_copy), "%s", saved);
+    }
+    const char *locales[] = {"nb_NO.utf8", "nb_NO.UTF-8", "de_DE.utf8", "de_DE.UTF-8", "fr_FR.utf8", NULL};
+    const char *chosen = NULL;
+    for (int i = 0; locales[i]; i++) {
+        if (setlocale(LC_NUMERIC, locales[i]) != NULL) {
+            chosen = locales[i];
+            break;
+        }
+    }
+    if (!chosen) {
+        printf("  [SKIP] test_ce6_locale_independent_double (no comma-decimal locale installed)\n");
+        return;
+    }
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+
+    const char *raw_args[] = {"FAKE", "RAW_REPLY", ",3.14159\r\n", "PING"};
+    fake_cmd(eng, 4, raw_args);
+
+    const void *pargv[1] = {"PING"};
+    uint32_t plens[1] = {4};
+    valkey_rdma_reply_t rep;
+    CHECK(valkey_rdma_cmd_exec(eng, 1, pargv, plens, &rep) == VALKEY_RDMA_FFM_OK, "exec double reply");
+    CHECK(rep.type == VK_REPLY_DOUBLE, "reply is RESP3 double");
+    double diff = rep.dbl - 3.14159;
+    CHECK(diff > -1e-9 && diff < 1e-9, "CE-6: ,3.14159 must parse to 3.14159 under comma-decimal locale");
+
+    valkey_rdma_engine_close(eng);
+    setlocale(LC_NUMERIC, saved_copy);
+    printf("  [PASS] test_ce6_locale_independent_double (locale=%s)\n", chosen);
+}
+
+static void test_ce7_session_state_tracking(int port) {
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+
+    const char *reset_srv[] = {"FAKE", "RESET"};
+    fake_cmd(eng, 2, reset_srv);
+    valkey_rdma_engine_clear_session_changed(eng);
+    CHECK(valkey_rdma_engine_session_changed(eng) == 0, "fresh session not changed");
+
+    /* 7a. EXEC answered with -EXECABORT must clear in_transaction. */
+    valkey_rdma_reply_t rep;
+    const void *m_argv[1] = {"MULTI"}; uint32_t m_lens[1] = {5};
+    CHECK(valkey_rdma_cmd_exec(eng, 1, m_argv, m_lens, &rep) == VALKEY_RDMA_FFM_OK, "MULTI");
+    CHECK(valkey_rdma_engine_in_transaction(eng) == 1, "in_transaction == 1 after MULTI");
+    const char *ea_args[] = {"FAKE", "EXECABORT_NEXT"};
+    fake_cmd(eng, 2, ea_args);
+    const void *e_argv[1] = {"EXEC"}; uint32_t e_lens[1] = {4};
+    CHECK(valkey_rdma_cmd_exec(eng, 1, e_argv, e_lens, &rep) == VALKEY_RDMA_FFM_OK, "EXEC");
+    CHECK(rep.type == VK_REPLY_ERROR, "EXEC got -EXECABORT");
+    CHECK(valkey_rdma_engine_in_transaction(eng) == 0, "CE-7: -EXECABORT must clear in_transaction");
+
+    /* 7b. Batched SELECT 2 must be tracked and replayed on reconnect. */
+    valkey_rdma_batch_reset(eng);
+    const void *sel2[2] = {"SELECT", "2"}; uint32_t sel2_l[2] = {6, 1};
+    CHECK(valkey_rdma_batch_add(eng, 2, sel2, sel2_l) == VALKEY_RDMA_FFM_OK, "batch SELECT 2");
+    CHECK(valkey_rdma_batch_add_set(eng, "db2key", 6, "db2val", 6) == VALKEY_RDMA_FFM_OK, "batch SET db2key");
+    valkey_rdma_reply_t breps[2];
+    CHECK(valkey_rdma_batch_exec(eng, breps, 2) == 2, "batch_exec(2)");
+    CHECK(valkey_rdma_engine_session_changed(eng) == 1, "batched SELECT marks session_changed");
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK, "reconnect after batched SELECT");
+    const void *gp = NULL; uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "db2key", 6, &gp, &gl) == 1 && gl == 6 && memcmp(gp, "db2val", 6) == 0,
+          "CE-7: batched SELECT 2 replayed on reconnect");
+
+    /* 7c. SELECT inside MULTI that is DISCARDed must NOT stick. */
+    CHECK(valkey_rdma_cmd_exec(eng, 1, m_argv, m_lens, &rep) == VALKEY_RDMA_FFM_OK, "MULTI 2");
+    const void *sel5[2] = {"SELECT", "5"}; uint32_t sel5_l[2] = {6, 1};
+    CHECK(valkey_rdma_cmd_exec(eng, 2, sel5, sel5_l, &rep) == VALKEY_RDMA_FFM_OK, "queued SELECT 5");
+    const void *d_argv[1] = {"DISCARD"}; uint32_t d_lens[1] = {7};
+    CHECK(valkey_rdma_cmd_exec(eng, 1, d_argv, d_lens, &rep) == VALKEY_RDMA_FFM_OK, "DISCARD");
+    CHECK(valkey_rdma_engine_in_transaction(eng) == 0, "DISCARD clears in_transaction");
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK, "reconnect after discarded SELECT 5");
+    CHECK(valkey_rdma_cmd_get(eng, "db2key", 6, &gp, &gl) == 1 && gl == 6 && memcmp(gp, "db2val", 6) == 0,
+          "CE-7: discarded SELECT 5 must not be replayed");
+
+    /* 7d. Batched MULTI is visible to pool/engine. */
+    valkey_rdma_batch_reset(eng);
+    CHECK(valkey_rdma_batch_add(eng, 1, m_argv, m_lens) == VALKEY_RDMA_FFM_OK, "batch MULTI");
+    CHECK(valkey_rdma_batch_exec(eng, breps, 1) == 1, "batch_exec MULTI");
+    CHECK(valkey_rdma_engine_in_transaction(eng) == 1, "CE-7: batched MULTI sets in_transaction");
+    CHECK(valkey_rdma_cmd_exec(eng, 1, d_argv, d_lens, &rep) == VALKEY_RDMA_FFM_OK, "DISCARD batched MULTI");
+
+    /* 7e. WATCH / UNWATCH tracking (stray EXEC without MULTI must keep WATCH). */
+    const void *w_argv[2] = {"WATCH", "db2key"}; uint32_t w_lens[2] = {5, 6};
+    CHECK(valkey_rdma_cmd_exec(eng, 2, w_argv, w_lens, &rep) == VALKEY_RDMA_FFM_OK, "WATCH");
+    CHECK(valkey_rdma_engine_has_watch(eng) == 1, "CE-7: WATCH sets has_watch");
+    CHECK(valkey_rdma_cmd_exec(eng, 1, e_argv, e_lens, &rep) == VALKEY_RDMA_FFM_OK && rep.type == VK_REPLY_ERROR,
+          "stray EXEC without MULTI");
+    CHECK(valkey_rdma_engine_has_watch(eng) == 1, "CE-7: stray EXEC without MULTI preserves has_watch");
+    const void *uw_argv[1] = {"UNWATCH"}; uint32_t uw_lens[1] = {7};
+    CHECK(valkey_rdma_cmd_exec(eng, 1, uw_argv, uw_lens, &rep) == VALKEY_RDMA_FFM_OK, "UNWATCH");
+    CHECK(valkey_rdma_engine_has_watch(eng) == 0, "CE-7: UNWATCH clears has_watch");
+
+    /* 7f. HELLO 3 AUTH ... + RESET tracking. */
+    const char *req_auth[] = {"FAKE", "REQUIRE_AUTH", "alice", "s3cr3t"};
+    fake_cmd(eng, 4, req_auth);
+    const void *h_argv[5] = {"HELLO", "3", "AUTH", "alice", "s3cr3t"};
+    uint32_t h_lens[5] = {5, 1, 4, 5, 6};
+    CHECK(valkey_rdma_cmd_exec(eng, 5, h_argv, h_lens, &rep) == VALKEY_RDMA_FFM_OK && rep.type != VK_REPLY_ERROR,
+          "HELLO 3 AUTH");
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK,
+          "CE-7: HELLO 3 AUTH credentials replayed on reconnect");
+    const void *r_argv[1] = {"RESET"}; uint32_t r_lens[1] = {5};
+    CHECK(valkey_rdma_cmd_exec(eng, 1, r_argv, r_lens, &rep) == VALKEY_RDMA_FFM_OK, "RESET");
+    const char *clear_auth[] = {"FAKE", "REQUIRE_AUTH"};
+    fake_cmd(eng, 2, clear_auth);
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK, "reconnect after RESET");
+    CHECK(valkey_rdma_cmd_get(eng, "db2key", 6, &gp, &gl) == 0, "CE-7: RESET reset DB back to 0");
+
+    /* 7g. SUBSCRIBE / UNSUBSCRIBE tracking. */
+    CHECK(valkey_rdma_pubsub_subscribe(eng, "subch", 5) == VALKEY_RDMA_FFM_OK, "SUBSCRIBE subch");
+    CHECK(valkey_rdma_engine_is_subscribed(eng) == 1, "CE-7: SUBSCRIBE sets is_subscribed");
+    CHECK(valkey_rdma_pubsub_unsubscribe(eng, "subch", 5) == VALKEY_RDMA_FFM_OK, "UNSUBSCRIBE subch");
+    CHECK(valkey_rdma_engine_is_subscribed(eng) == 0, "CE-7: UNSUBSCRIBE clears is_subscribed");
+
+    valkey_rdma_engine_close(eng);
+    printf("  [PASS] test_ce7_session_state_tracking\n");
+}
+
+static void test_ce8_arbitrary_length_credentials_and_seeds(int port) {
+    char long_pw[321];
+    memset(long_pw, 'P', 320);
+    long_pw[319] = 'Z'; /* sentinel beyond old 256-byte limit */
+    long_pw[320] = '\0';
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+
+    const char *req_auth[] = {"FAKE", "REQUIRE_AUTH", "default", long_pw};
+    fake_cmd(eng, 4, req_auth);
+
+    const void *a_argv[3] = {"AUTH", "default", long_pw};
+    uint32_t a_lens[3] = {4, 7, 320};
+    valkey_rdma_reply_t rep;
+    CHECK(valkey_rdma_cmd_exec(eng, 3, a_argv, a_lens, &rep) == VALKEY_RDMA_FFM_OK && rep.type != VK_REPLY_ERROR,
+          "CE-8: initial AUTH with 320-byte password");
+    CHECK(valkey_rdma_engine_reconnect(eng) == VALKEY_RDMA_FFM_OK,
+          "CE-8: reconnect must succeed with full 320-byte password");
+    CHECK(valkey_rdma_cmd_ping(eng) == VALKEY_RDMA_FFM_OK, "CE-8: PING after long-password reconnect");
+
+    /* Also test cluster with >1200-byte seed list and 320-byte password. */
+    char seeds[2048];
+    size_t pos = 0;
+    for (int i = 0; i < 90; i++) {
+        pos += (size_t)snprintf(seeds + pos, sizeof(seeds) - pos, "127.0.0.1:%d,", 1 + (i % 50));
+    }
+    snprintf(seeds + pos, sizeof(seeds) - pos, "127.0.0.1:%d", port);
+    CHECK(strlen(seeds) > 1024, "seed list exceeds old 1024-byte limit");
+
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seeds, 65536, 200, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, "default", long_pw, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_set(cl, "clkey", 5, "clval", 5, 0, VK_SET_FLAG_NONE) == 1, "CE-8: cluster SET with long seeds+pw");
+    valkey_rdma_cluster_close(cl);
+
+    /* Clear auth on fake server for any subsequent tests. */
+    const char *clr_auth[] = {"FAKE", "REQUIRE_AUTH"};
+    fake_cmd(eng, 2, clr_auth);
+    valkey_rdma_engine_close(eng);
+    printf("  [PASS] test_ce8_arbitrary_length_credentials_and_seeds\n");
+}
+
+typedef struct unix_backlog_ctx {
+    int lfd;
+    volatile int ready;
+} unix_backlog_ctx_t;
+
+static void *unix_backlog_accept_thread(void *arg) {
+    unix_backlog_ctx_t *ctx = (unix_backlog_ctx_t *)arg;
+    ctx->ready = 1;
+    /* Keep backlog full for 80ms so client connect() hits EAGAIN first. */
+    struct timespec ts = {0, 80 * 1000 * 1000L};
+    nanosleep(&ts, NULL);
+    for (int i = 0; i < 32; i++) {
+        int cfd = accept(ctx->lfd, NULL, NULL);
+        if (cfd < 0) break;
+        struct pollfd pfd = {.fd = cfd, .events = POLLIN, .revents = 0};
+        if (poll(&pfd, 1, 200) > 0) {
+            char buf[64];
+            ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+            if (n > 0) {
+                (void)send(cfd, "+PONG\r\n", 7, MSG_NOSIGNAL);
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_ce9_unix_backlog_retry(void) {
+    char sock_path[96];
+    snprintf(sock_path, sizeof(sock_path), "/tmp/zettuce_ce9_%d.sock", (int)getpid());
+    unlink(sock_path);
+
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(lfd >= 0, "AF_UNIX socket");
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", sock_path);
+    CHECK(bind(lfd, (struct sockaddr *)&sun, sizeof(sun)) == 0, "bind AF_UNIX");
+    CHECK(listen(lfd, 1) == 0, "listen(1)");
+
+    /* Saturate the AF_UNIX backlog so the next non-blocking connect() gets EAGAIN. */
+    int fillers[16];
+    int nfill = 0;
+    for (int i = 0; i < 16; i++) {
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (s < 0) break;
+        if (connect(s, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
+            fillers[nfill++] = s;
+        } else {
+            close(s);
+            break;
+        }
+    }
+
+    unix_backlog_ctx_t ctx = {.lfd = lfd, .ready = 0};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, unix_backlog_accept_thread, &ctx) == 0, "spawn accept thread");
+    while (!ctx.ready) {
+        struct timespec ts = {0, 1000000L};
+        nanosleep(&ts, NULL);
+    }
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        sock_path, 0, NULL, 16384, 2000, 2000, 0, 0, VALKEY_TRANSPORT_UNIX, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    CHECK(valkey_rdma_cmd_ping(eng) == VALKEY_RDMA_FFM_OK,
+          "CE-9: PING must succeed after retrying AF_UNIX connect on EAGAIN");
+    valkey_rdma_engine_close(eng);
+
+    for (int i = 0; i < nfill; i++) {
+        close(fillers[i]);
+    }
+    shutdown(lfd, SHUT_RDWR);
+    pthread_join(th, NULL);
+    close(lfd);
+    unlink(sock_path);
+    printf("  [PASS] test_ce9_unix_backlog_retry (saturated %d fillers)\n", nfill);
+}
+
+static void test_ce10_tcp_src_addr_bind_error(int port) {
+    char err[256] = {0};
+    /* 203.0.113.1 (TEST-NET-3) is not assigned locally; bind() MUST fail and return NULL. */
+    valkey_rdma_conn_t *conn = valkey_rdma_connect_ex(
+        "127.0.0.1", port, "203.0.113.1", 16384, 1000, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(conn == NULL, "CE-10: invalid src_addr bind must fail instead of connecting unbound");
+    CHECK(strstr(err, "bind") != NULL, "CE-10: error message should report bind failure");
+    printf("  [PASS] test_ce10_tcp_src_addr_bind_error\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
     test_crc16_exhaustive();
     test_tcp_transport_session_replay_and_metrics();
     test_unix_socket_transport();
+
+    int fake_port = 0;
+    pid_t fake_srv = spawn_fake_resp_server(&fake_port);
+    test_ce1_dead_on_failed_write_and_bad_reply(fake_port);
+    test_ce2_leftover_batch_bytes(fake_port);
+    test_ce3_oversized_64bit_cmd(fake_port);
+    test_ce5_single_io_timeout(fake_port);
+    test_ce6_locale_independent_double(fake_port);
+    test_ce7_session_state_tracking(fake_port);
+    test_ce8_arbitrary_length_credentials_and_seeds(fake_port);
+    test_ce9_unix_backlog_retry();
+    test_ce10_tcp_src_addr_bind_error(fake_port);
+    kill(fake_srv, SIGTERM);
+    waitpid(fake_srv, NULL, 0);
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

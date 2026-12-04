@@ -431,8 +431,11 @@ class ValkeyRdmaConnection:
     # ------------------------------------------------------------------
 
     def batch(self) -> "ValkeyRdmaBatch":
-        eng = self._ensure_connected()
-        _ext.batch_reset(eng)
+        if self._closed:
+            raise RdmaError("Connection is closed")
+        if self._eng is not None:
+            _ext.batch_reset(self._eng)
+        self._ensure_connected()
         return ValkeyRdmaBatch(self)
 
     def ping_burst(self, count: int) -> int:

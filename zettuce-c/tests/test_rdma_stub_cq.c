@@ -155,12 +155,94 @@ static void test_stub_cq_idle_timeout(void) {
     printf("  [PASS] test_stub_cq_idle_timeout (%lld ms)\n", (long long)elapsed);
 }
 
+static void test_stub_cq_partial_frame_timeout_ce4(void) {
+    /*
+     * CE-4 regression: peer delivers only the first 8 bytes of a 17-byte bulk
+     * string ("$10\r\nhel") and then goes silent. valkey_rdma_engine_read_one_reply
+     * must wait for MORE than previous_avail (8) bytes and return TIMEOUT in
+     * ~200-450 ms instead of spinning forever at 100% CPU.
+     */
+    const char *wire = "$10\r\nhelloWORLD\r\n";
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 64, 250) == 0, "rdma_stub_init");
+    rdma_stub_set_stream(&ctx, (const uint8_t *)wire, strlen(wire), 8);
+    ctx.stop_at_stream_pos = 8;
+
+    valkey_rdma_reply_t rep;
+    int64_t t0 = monotonic_ms();
+    int32_t rc = valkey_rdma_engine_read_one_reply(ctx.eng, 250, &rep);
+    int64_t elapsed = monotonic_ms() - t0;
+    CHECK(rc == VALKEY_RDMA_FFM_TIMEOUT, "partial RDMA frame must return TIMEOUT");
+    CHECK(elapsed >= 200 && elapsed < 1000, "partial RDMA frame timeout must honour configured deadline");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_partial_frame_timeout_ce4 (%lld ms)\n", (long long)elapsed);
+}
+
+static void test_stub_cq_exact_wrap_nested_array_ce10(void) {
+    /*
+     * CE-10 regression: a 32-byte array reply filling a 32-byte RDMA RX buffer
+     * triggers RegisterXferMemory on consume. Strings inside the array must be
+     * deep-copied into the engine arena before recv_buf is recycled.
+     */
+    const char *wire = "*2\r\n$8\r\nAAAAAAAA\r\n$8\r\nBBBBBBBB\r\n";
+    CHECK(strlen(wire) == 32, "array wire frame is exactly 32 bytes");
+
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 32, 500) == 0, "rdma_stub_init");
+    rdma_stub_set_stream(&ctx, (const uint8_t *)wire, 32, 32);
+
+    valkey_rdma_reply_t rep;
+    valkey_rdma_engine_reset_arena(ctx.eng);
+    CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep) == VALKEY_RDMA_FFM_OK, "read exact-wrap array");
+    CHECK(ctx.register_xfer_calls == 1, "exact 32B array must trigger RegisterXferMemory");
+
+    /* Clobber recv_buf to prove nested elements do not alias recv_buf. */
+    memset(ctx.conn->recv_buf, 'Z', 32);
+    CHECK(rep.type == VK_REPLY_ARRAY && rep.str_len == 2, "reply is array[2]");
+    const valkey_rdma_reply_t *elems = (const valkey_rdma_reply_t *)rep.ptr;
+    CHECK(elems[0].type == VK_REPLY_STRING && elems[0].str_len == 8 &&
+              memcmp(elems[0].ptr, "AAAAAAAA", 8) == 0,
+          "nested elem 0 preserved across RX wrap");
+    CHECK(elems[1].type == VK_REPLY_STRING && elems[1].str_len == 8 &&
+              memcmp(elems[1].ptr, "BBBBBBBB", 8) == 0,
+          "nested elem 1 preserved across RX wrap");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_exact_wrap_nested_array_ce10\n");
+}
+
+static void test_stub_cq_reject_oversized_remote_tx_ce10(void) {
+    /*
+     * CE-10 regression: a malicious server advertising a TX buffer larger than
+     * VK_RDMA_MAX_REMOTE_TX_LEN (64 MiB) must be rejected by handle_recv_cmd().
+     */
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 64, 500) == 0, "rdma_stub_init");
+
+    valkey_rdma_cmd_t *slot = &ctx.conn->cmd_buf[0];
+    memset(slot, 0, sizeof(*slot));
+    slot->memory.opcode = htons(VK_RDMA_OP_REGISTER_XFER_MEMORY);
+    slot->memory.addr = htobe64(0x100000ULL);
+    slot->memory.length = htonl(VK_RDMA_MAX_REMOTE_TX_LEN + 4096U);
+    slot->memory.key = htonl(0x1234U);
+
+    int rc = handle_recv_cmd(ctx.conn, 0, sizeof(valkey_rdma_cmd_t));
+    CHECK(rc == VALKEY_RDMA_FFM_ERR, "oversized server RegisterXferMemory must be rejected");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_reject_oversized_remote_tx_ce10\n");
+}
+
 int main(void) {
     printf("=== Zettuce RDMA Stub CQ Read-Path Test Suite (TH-2) ===\n");
     test_stub_cq_tiny_chunks_and_wraps();
     test_stub_cq_exact_wrap_scalar_stability();
     test_stub_cq_eof_on_wr_flush();
     test_stub_cq_idle_timeout();
+    test_stub_cq_partial_frame_timeout_ce4();
+    test_stub_cq_exact_wrap_nested_array_ce10();
+    test_stub_cq_reject_oversized_remote_tx_ce10();
     printf("=== RDMA STUB CQ SUITE PASSED ===\n");
     return 0;
 }

@@ -200,6 +200,7 @@ void valkey_rdma_mark_disconnected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_uses_iouring(valkey_rdma_conn_t *conn);
+void valkey_rdma_conn_set_io_timeout(valkey_rdma_conn_t *conn, int32_t timeout_ms);
 int32_t valkey_rdma_conn_get_metrics(valkey_rdma_conn_t *conn, valkey_rdma_metrics_t *out);
 const char *valkey_rdma_last_error(valkey_rdma_conn_t *conn);
 
@@ -223,6 +224,16 @@ int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
 int64_t valkey_rdma_tcp_rx_wait_more(valkey_rdma_conn_t *conn,
                                      uint32_t previous_avail,
                                      int32_t timeout_ms);
+
+/*
+ * valkey_rdma_rx_wait_more
+ *      Wait until unread RX bytes exceed `previous_avail` over RDMA or TCP/Unix,
+ *      honouring a single deadline of `timeout_ms` ms (CE-4).
+ */
+int64_t valkey_rdma_rx_wait_more(valkey_rdma_conn_t *conn,
+                                 uint32_t previous_avail,
+                                 int32_t timeout_ms,
+                                 int32_t spin_us);
 
 /*
  * -------------------------------------------------------------------------
