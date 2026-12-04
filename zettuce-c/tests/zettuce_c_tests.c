@@ -1178,6 +1178,69 @@ static void test_ce10_tcp_src_addr_bind_error(int port) {
     printf("  [PASS] test_ce10_tcp_src_addr_bind_error\n");
 }
 
+static void test_rt2_cluster_retry_policy(int port) {
+    char err[256] = {0};
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port);
+
+    /* Helper control connection to script faults & verify server-side state. */
+    valkey_rdma_engine_t *ctl = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl != NULL, err);
+    const char *reset_args[] = {"FAKE", "RESET"};
+    fake_cmd(ctl, 2, reset_args);
+
+    /* 1. SAFE_ONLY (default): INCR applied + drop MUST NOT retry (value == 1). */
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_set_retry_policy(cl, VK_RETRY_SAFE_ONLY) == VALKEY_RDMA_FFM_OK, "set SAFE_ONLY");
+
+    const char *ad_incr[] = {"FAKE", "APPLY_AND_DROP", "INCRBY"};
+    fake_cmd(ctl, 3, ad_incr);
+    int64_t out_v = -1;
+    CHECK(valkey_rdma_cluster_incrby(cl, "rt2:cnt", 7, 1, &out_v) < 0, "RT-2: INCR must fail on drop under SAFE_ONLY");
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(ctl, "rt2:cnt", 7, &gp, &gl) == 1 && gl == 1 && memcmp(gp, "1", 1) == 0,
+          "RT-2: INCR must have been applied EXACTLY ONCE under SAFE_ONLY");
+
+    /* GET under SAFE_ONLY IS safe to retry after drop. */
+    CHECK(valkey_rdma_cluster_set(cl, "rt2:k", 5, "v1", 2, 0, VK_SET_FLAG_NONE) == 1, "cluster SET");
+    const char *ad_get[] = {"FAKE", "APPLY_AND_DROP", "GET"};
+    fake_cmd(ctl, 3, ad_get);
+    CHECK(valkey_rdma_cluster_get(cl, "rt2:k", 5, &gp, &gl) == 1 && gl == 2 && memcmp(gp, "v1", 2) == 0,
+          "RT-2: GET retries cleanly under SAFE_ONLY");
+
+    /* 2. NONE: even GET does NOT retry on mid-flight drop, while TRYAGAIN still retries. */
+    CHECK(valkey_rdma_cluster_set_retry_policy(cl, VK_RETRY_NONE) == VALKEY_RDMA_FFM_OK, "set NONE");
+    fake_cmd(ctl, 3, ad_get);
+    CHECK(valkey_rdma_cluster_get(cl, "rt2:k", 5, &gp, &gl) < 0, "RT-2: GET must NOT retry under NONE");
+    const char *tryagain[] = {"FAKE", "REDIRECT", "TRYAGAIN slot migrating", "INCRBY", "1"};
+    fake_cmd(ctl, 5, tryagain);
+    CHECK(valkey_rdma_cluster_incrby(cl, "rt2:cnt", 7, 1, &out_v) == VALKEY_RDMA_FFM_OK && out_v == 2,
+          "RT-2: TRYAGAIN stays retryable even under NONE");
+
+    /* 3. Epoll partial reply + abrupt peer close must return EOF promptly, not spin until timeout. */
+    setenv("ZETTUCE_TCP_NO_IOURING", "1", 1);
+    valkey_rdma_engine_t *ep = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 1500, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ep != NULL, err);
+    const char *raw_close[] = {"FAKE", "RAW_REPLY", "$10\r\nabc", "PING", "CLOSE"};
+    fake_cmd(ctl, 5, raw_close);
+    int64_t t0 = test_now_ms();
+    int32_t prc = valkey_rdma_cmd_ping(ep);
+    int64_t elapsed = test_now_ms() - t0;
+    CHECK(prc == VALKEY_RDMA_FFM_EOF, "epoll partial frame + close must return EOF");
+    CHECK(elapsed < 500, "epoll partial frame + close must not spin until timeout");
+    valkey_rdma_engine_close(ep);
+    unsetenv("ZETTUCE_TCP_NO_IOURING");
+
+    valkey_rdma_cluster_close(cl);
+    valkey_rdma_engine_close(ctl);
+    printf("  [PASS] test_rt2_cluster_retry_policy\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -1196,6 +1259,7 @@ int main(void) {
     test_ce8_arbitrary_length_credentials_and_seeds(fake_port);
     test_ce9_unix_backlog_retry();
     test_ce10_tcp_src_addr_bind_error(fake_port);
+    test_rt2_cluster_retry_policy(fake_port);
     kill(fake_srv, SIGTERM);
     waitpid(fake_srv, NULL, 0);
 

@@ -108,6 +108,132 @@ fn start_mock_server(bin: &Path, host: &str, port: u16, extra: &[&str]) -> MockS
     MockServer { child }
 }
 
+fn start_fake_resp_server() -> (MockServer, u16) {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest.join("../tests/fake_resp_server.py");
+    let mut cmd = Command::new("python3");
+    cmd.arg(&script).args(["--host", "127.0.0.1", "--port", "0"]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let mut child = cmd.spawn().expect("spawn fake_resp_server.py");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read fake ready line");
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert!(
+        parts.len() >= 3 && parts[0] == "FAKE_RESP_SERVER_READY",
+        "unexpected fake_resp_server output: {line}"
+    );
+    let port: u16 = parts[2].parse().expect("parse fake server port");
+    (MockServer { child }, port)
+}
+
+#[test]
+fn phase2_retries_cluster_and_transactions() {
+    use zettuce::{RetryPolicy, Transport};
+
+    let (_srv, port) = start_fake_resp_server();
+    let ctl_opts = RdmaOptions {
+        transport: Transport::Tcp,
+        io_timeout_ms: 3000,
+        ..RdmaOptions::defaults()
+    };
+    let mut ctl = Client::with_options("127.0.0.1", port, ctl_opts).connect().expect("connect ctl");
+
+    // RT-1: SAFE_ONLY and NONE must not duplicate INCR, LPUSH, or HSET on drop or late reply.
+    for pol in [RetryPolicy::SafeOnly, RetryPolicy::None] {
+        ctl.execute(&["FAKE", "RESET"]).expect("reset");
+        let opts = RdmaOptions {
+            transport: Transport::Tcp,
+            retry_policy: pol,
+            io_timeout_ms: 250,
+            ..RdmaOptions::defaults()
+        };
+        let mut c = Client::with_options("127.0.0.1", port, opts).connect().expect("connect c");
+
+        let k_incr = format!("rt1:incr:{pol:?}");
+        ctl.execute(&["FAKE", "APPLY_AND_DROP", "INCR"]).unwrap();
+        assert!(c.incr(&k_incr).is_err(), "INCR must fail on drop ({pol:?})");
+        assert_eq!(ctl.get(&k_incr).unwrap().as_deref(), Some("1"));
+
+        let k_list = format!("rt1:list:{pol:?}");
+        ctl.execute(&["FAKE", "APPLY_AND_DROP", "LPUSH"]).unwrap();
+        assert!(c.lpush(&k_list, &["a"]).is_err(), "LPUSH must fail on drop ({pol:?})");
+        assert_eq!(ctl.execute(&["LLEN", &k_list]).unwrap().as_i64(), Some(1));
+
+        let k_hash = format!("rt1:h:{pol:?}");
+        ctl.execute(&["FAKE", "APPLY_AND_DROP", "HSET"]).unwrap();
+        assert!(c.hset(&k_hash, "f", "v").is_err(), "HSET must fail on drop ({pol:?})");
+        assert_eq!(ctl.execute(&["FAKE", "COUNT", "HSET"]).unwrap().as_i64(), Some(1));
+
+        // Late reply after timeout
+        let k_late = format!("rt1:late:{pol:?}");
+        ctl.execute(&["FAKE", "DELAY_REPLY", "600", "LPUSH"]).unwrap();
+        assert!(c.lpush(&k_late, &["x"]).is_err(), "late LPUSH must time out ({pol:?})");
+        assert_eq!(ctl.execute(&["LLEN", &k_late]).unwrap().as_i64(), Some(1));
+
+        if matches!(pol, RetryPolicy::None) {
+            ctl.execute(&["FAKE", "APPLY_AND_DROP", "PING"]).unwrap();
+            assert!(c.ping().is_err(), "PING must not retry under None");
+            ctl.execute(&["FAKE", "APPLY_AND_DROP", "HGET"]).unwrap();
+            assert!(c.hget(&k_hash, "f").is_err(), "HGET must not retry under None");
+            ctl.execute(&["FAKE", "APPLY_AND_DROP", "PING"]).unwrap();
+            assert!(c.ping_burst(1).is_err(), "ping_burst must not retry under None");
+        }
+    }
+
+    // RT-2: ClusterClient honours retry_policy.
+    ctl.execute(&["FAKE", "RESET"]).unwrap();
+    let cl_opts = RdmaOptions {
+        transport: Transport::Tcp,
+        retry_policy: RetryPolicy::SafeOnly,
+        io_timeout_ms: 2000,
+        ..RdmaOptions::defaults()
+    };
+    let mut cl = ClusterClient::connect_with_options("127.0.0.1", port, cl_opts).expect("cluster connect");
+    ctl.execute(&["FAKE", "APPLY_AND_DROP", "INCRBY"]).unwrap();
+    assert!(cl.incr_by("rt2:rcnt", 1).is_err(), "cluster INCRBY must fail on drop under SafeOnly");
+    assert_eq!(ctl.get("rt2:rcnt").unwrap().as_deref(), Some("1"));
+
+    // RT-3 (D2): Never continue MULTI or WATCH on a new connection.
+    ctl.execute(&["FAKE", "RESET"]).unwrap();
+    let tx_opts = RdmaOptions {
+        transport: Transport::Tcp,
+        retry_policy: RetryPolicy::Always,
+        io_timeout_ms: 2000,
+        ..RdmaOptions::defaults()
+    };
+    let mut c = Client::with_options("127.0.0.1", port, tx_opts).connect().expect("connect tx");
+    c.multi().unwrap();
+    ctl.execute(&["FAKE", "DROP_NEXT", "SET"]).unwrap();
+    assert!(c.set("rt3:a", "1").is_err());
+    assert!(c.set("rt3:b", "2").is_err());
+    assert_eq!(ctl.get("rt3:a").unwrap(), None);
+    assert_eq!(ctl.get("rt3:b").unwrap(), None);
+    assert!(c.discard().is_err());
+    c.set("rt3:c", "3").unwrap();
+    assert_eq!(ctl.get("rt3:c").unwrap().as_deref(), Some("3"));
+
+    // Repeat with WATCH and no MULTI.
+    c.execute(&["WATCH", "rt3:c"]).unwrap();
+    ctl.execute(&["FAKE", "DROP_NEXT", "GET"]).unwrap();
+    assert!(c.get("rt3:c").is_err());
+    assert!(c.set("rt3:after_watch", "bad").is_err());
+    assert_eq!(ctl.get("rt3:after_watch").unwrap(), None);
+    assert!(c.discard().is_err());
+    c.set("rt3:ok", "yes").unwrap();
+    assert_eq!(ctl.get("rt3:ok").unwrap().as_deref(), Some("yes"));
+
+    // Dropped EXEC under Always must NOT retry EXEC on a fresh connection.
+    ctl.execute(&["FAKE", "CLEAR_LOG"]).unwrap();
+    c.multi().unwrap();
+    c.set("rt3:exec_k", "exec_v").unwrap();
+    ctl.execute(&["FAKE", "APPLY_AND_DROP", "EXEC"]).unwrap();
+    assert!(c.exec().is_err(), "dropped EXEC must fail with transport error under Always");
+    assert_eq!(ctl.execute(&["FAKE", "COUNT", "EXEC"]).unwrap().as_i64(), Some(1));
+    c.set("rt3:after_exec", "ok").unwrap();
+}
+
 #[test]
 fn end_to_end_rust_rdma_client_pool_reconnect_pubsub_sentinel_and_cluster() {
     if !zettuce::is_available() {

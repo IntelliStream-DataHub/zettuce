@@ -117,6 +117,7 @@ struct valkey_rdma_cluster {
     char *auth_pass;
     size_t auth_pass_len;
     int32_t has_auth;
+    int32_t retry_policy;
 
     char last_error[256];
 };
@@ -407,6 +408,7 @@ valkey_rdma_cluster_t *valkey_rdma_cluster_connect_ex(const char *seed_endpoints
     cl->spin_us = spin_us;
     cl->transport = transport;
     cl->rdma_port_offset = rdma_port_offset;
+    cl->retry_policy = VK_RETRY_SAFE_ONLY;
     if (password && password[0] != '\0') {
         size_t plen = strlen(password);
         cl->auth_pass = (char *)malloc(plen + 1U);
@@ -522,6 +524,22 @@ void valkey_rdma_cluster_close(valkey_rdma_cluster_t *cl) {
     free(cl);
 }
 
+/*
+ * valkey_rdma_cluster_set_retry_policy
+ *      Configure the mid-flight retry policy (VK_RETRY_NONE, VK_RETRY_SAFE_ONLY,
+ *      or VK_RETRY_ALWAYS) for cluster node transport failures. Cluster redirects
+ *      (MOVED, ASK, TRYAGAIN, CLUSTERDOWN) always remain retryable.
+ */
+int32_t valkey_rdma_cluster_set_retry_policy(valkey_rdma_cluster_t *cl, int32_t policy) {
+    if (!cl || policy < VK_RETRY_NONE || policy > VK_RETRY_ALWAYS) {
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    pthread_mutex_lock(&cl->lock);
+    cl->retry_policy = policy;
+    pthread_mutex_unlock(&cl->lock);
+    return VALKEY_RDMA_FFM_OK;
+}
+
 int32_t valkey_rdma_cluster_node_count(valkey_rdma_cluster_t *cl) {
     if (!cl) return 0;
     pthread_mutex_lock(&cl->lock);
@@ -552,6 +570,45 @@ static valkey_rdma_engine_t *ensure_node_connected(valkey_rdma_cluster_t *cl, in
     return node->eng;
 }
 
+/*
+ * is_cluster_cmd_idempotent
+ *      Return 1 only for read-only / idempotent commands safe to replay after
+ *      a mid-flight transport drop or timeout under VK_RETRY_SAFE_ONLY.
+ */
+static int is_cluster_cmd_idempotent(int32_t argc, const void *const *argv, const uint32_t *argv_lens) {
+    if (argc <= 0 || !argv || !argv[0] || !argv_lens) {
+        return 0;
+    }
+    const char *c = (const char *)argv[0];
+    uint32_t n = argv_lens[0];
+    static const char *const safe_cmds[] = {
+        "PING", "ECHO", "GET", "MGET", "STRLEN", "EXISTS", "TTL", "PTTL",
+        "TYPE", "HGET", "HMGET", "HGETALL", "HEXISTS", "HLEN", "HKEYS", "HVALS",
+        "LLEN", "LRANGE", "LINDEX", "SCARD", "SMEMBERS", "SISMEMBER",
+        "ZCARD", "ZSCORE", "ZRANGE", "ZRANK", "ZCOUNT", "GETRANGE", "BITCOUNT", "GETBIT"
+    };
+    for (size_t i = 0; i < sizeof(safe_cmds) / sizeof(safe_cmds[0]); i++) {
+        size_t slen = strlen(safe_cmds[i]);
+        if (n == slen && strncasecmp(c, safe_cmds[i], slen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cluster_can_retry_after_send(const valkey_rdma_cluster_t *cl,
+                                        int32_t argc,
+                                        const void *const *argv,
+                                        const uint32_t *argv_lens) {
+    if (cl->retry_policy == VK_RETRY_NONE) {
+        return 0;
+    }
+    if (cl->retry_policy == VK_RETRY_ALWAYS) {
+        return 1;
+    }
+    return is_cluster_cmd_idempotent(argc, argv, argv_lens);
+}
+
 int32_t valkey_rdma_cluster_exec(valkey_rdma_cluster_t *cl,
                                  const void *routing_key,
                                  uint32_t routing_key_len,
@@ -571,7 +628,7 @@ int32_t valkey_rdma_cluster_exec(valkey_rdma_cluster_t *cl,
     for (int attempt = 0; attempt <= MAX_REDIRECTS; attempt++) {
         valkey_rdma_engine_t *eng = ensure_node_connected(cl, node_idx);
         if (!eng) {
-            /* Dead master failover: refresh topology from any healthy seed/peer and retry. */
+            /* Nothing was sent to the server: refreshing slots and retrying is always safe. */
             if (attempt < MAX_REDIRECTS && cluster_refresh_slots_locked(cl) == VALKEY_RDMA_FFM_OK) {
                 node_idx = cl->slot_to_node[slot];
                 cluster_sleep_ms(10 << (attempt < 4 ? attempt : 4));
@@ -601,9 +658,26 @@ int32_t valkey_rdma_cluster_exec(valkey_rdma_cluster_t *cl,
         int32_t rc = valkey_rdma_cmd_exec(eng, argc, argv, argv_lens, &rep);
         if (rc != VALKEY_RDMA_FFM_OK) {
             cluster_set_error(cl, "%s", valkey_rdma_engine_last_error(eng));
+            /*
+             * If the engine is still connected, the failure occurred locally
+             * before any wire transmit (e.g. oversized command rejection).
+             * Return immediately without closing the node or retrying.
+             */
+            if (valkey_rdma_engine_is_connected(eng)) {
+                pthread_mutex_unlock(&cl->lock);
+                return rc;
+            }
             if (cl->nodes[node_idx].eng) {
                 valkey_rdma_engine_close(cl->nodes[node_idx].eng);
                 cl->nodes[node_idx].eng = NULL;
+            }
+            /*
+             * Mid-flight drop or timeout: the server may already have applied
+             * the command. Honour the configured retry policy before resending.
+             */
+            if (!cluster_can_retry_after_send(cl, argc, argv, argv_lens)) {
+                pthread_mutex_unlock(&cl->lock);
+                return rc;
             }
             if (attempt < MAX_REDIRECTS && cluster_refresh_slots_locked(cl) == VALKEY_RDMA_FFM_OK) {
                 node_idx = cl->slot_to_node[slot];

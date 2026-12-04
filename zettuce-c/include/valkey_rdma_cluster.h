@@ -84,6 +84,8 @@ void valkey_rdma_cluster_close(valkey_rdma_cluster_t *cluster);
 
 int32_t valkey_rdma_cluster_refresh_slots(valkey_rdma_cluster_t *cluster);
 
+int32_t valkey_rdma_cluster_set_retry_policy(valkey_rdma_cluster_t *cluster, int32_t policy);
+
 int32_t valkey_rdma_cluster_node_count(valkey_rdma_cluster_t *cluster);
 
 const char *valkey_rdma_cluster_last_error(valkey_rdma_cluster_t *cluster);

@@ -1458,6 +1458,20 @@ int32_t valkey_rdma_engine_has_watch(valkey_rdma_engine_t *eng) {
     return eng ? eng->has_watch : 0;
 }
 
+/*
+ * valkey_rdma_engine_clear_tx_state
+ *      Clear active MULTI/WATCH transaction tracking and any queued
+ *      transaction session effects (used when EXEC/DISCARD terminates a
+ *      dropped transaction).
+ */
+void valkey_rdma_engine_clear_tx_state(valkey_rdma_engine_t *eng) {
+    if (!eng) return;
+    eng->in_transaction = 0;
+    eng->has_watch = 0;
+    eng->tx_queued_count = 0;
+    tracked_list_clear(&eng->tx_tracked);
+}
+
 int32_t valkey_rdma_engine_is_subscribed(valkey_rdma_engine_t *eng) {
     return (eng && (eng->subscribed_std || eng->subscribed_shard)) ? 1 : 0;
 }
@@ -2241,15 +2255,18 @@ int32_t valkey_rdma_cmd_exec(valkey_rdma_engine_t *eng,
         rc = valkey_rdma_engine_send_raw(eng, eng->tx_staging, (uint32_t)total);
         if (rc != VALKEY_RDMA_FFM_OK) {
             eng->m_commands_failed++;
-            return rc;
-        }
-        rc = read_command_reply(eng, eng->io_timeout_ms, allow_push, target_rep);
-        if (rc != VALKEY_RDMA_FFM_OK) {
-            eng->m_commands_failed++;
+        } else {
+            rc = read_command_reply(eng, eng->io_timeout_ms, allow_push, target_rep);
+            if (rc != VALKEY_RDMA_FFM_OK) {
+                eng->m_commands_failed++;
+            }
         }
     }
     if (LIKELY(rc == VALKEY_RDMA_FFM_OK)) {
         sniff_session_command(eng, argc, argv, argv_lens, target_rep);
+    } else if (argv[0] && ((argv_lens[0] == 4 && strncasecmp((const char *)argv[0], "EXEC", 4) == 0) ||
+                           (argv_lens[0] == 7 && strncasecmp((const char *)argv[0], "DISCARD", 7) == 0))) {
+        valkey_rdma_engine_clear_tx_state(eng);
     }
     return rc;
 }
@@ -2373,6 +2390,19 @@ int32_t valkey_rdma_batch_add_set(valkey_rdma_engine_t *eng,
     return valkey_rdma_batch_add(eng, 3, argv, lens);
 }
 
+static int batch_tracked_has_tx_end_from(const valkey_rdma_engine_t *eng, size_t start_pos) {
+    for (size_t j = start_pos; j < eng->batch_tracked.count; j++) {
+        const tracked_cmd_t *tc = &eng->batch_tracked.items[j];
+        if (tc->argc > 0 && tc->argv && tc->argv[0] && tc->lens) {
+            if ((tc->lens[0] == 4 && strncasecmp(tc->argv[0], "EXEC", 4) == 0) ||
+                (tc->lens[0] == 7 && strncasecmp(tc->argv[0], "DISCARD", 7) == 0)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
                                valkey_rdma_reply_t *out_replies,
                                int32_t max_replies) {
@@ -2391,6 +2421,9 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
         eng->batch_flushed = 1;
         int64_t rc = engine_tx_and_poll(eng, bytes);
         if (UNLIKELY(rc < 0)) {
+            if (batch_tracked_has_tx_end_from(eng, 0)) {
+                valkey_rdma_engine_clear_tx_state(eng);
+            }
             eng->batch_count = 0;
             eng->batch_flushed = 0;
             tracked_list_clear(&eng->batch_tracked);
@@ -2410,6 +2443,7 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
     size_t track_pos = 0;
     for (uint32_t i = 0; i < count; i++) {
         const tracked_cmd_t *tc = NULL;
+        size_t cur_track_pos = track_pos;
         if (UNLIKELY(track_pos < eng->batch_tracked.count && eng->batch_tracked.items[track_pos].index == i)) {
             tc = &eng->batch_tracked.items[track_pos++];
         }
@@ -2418,6 +2452,9 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
         valkey_rdma_reply_t *slot = (out_replies && (int32_t)i < max_replies) ? &out_replies[i] : &local_rep;
         int32_t rc = read_command_reply(eng, eng->io_timeout_ms, allow_push, slot);
         if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+            if (batch_tracked_has_tx_end_from(eng, cur_track_pos)) {
+                valkey_rdma_engine_clear_tx_state(eng);
+            }
             eng->batch_count = 0;
             eng->batch_flushed = 0;
             tracked_list_clear(&eng->batch_tracked);

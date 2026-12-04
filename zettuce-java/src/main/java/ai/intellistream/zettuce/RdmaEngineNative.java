@@ -137,6 +137,16 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_ENG_IN_TX;
 
+    private static final MethodHandle MH_ENG_HAS_WATCH;
+
+    private static final MethodHandle MH_ENG_CLEAR_TX_STATE;
+
+    private static final MethodHandle MH_ENG_IS_SUBSCRIBED;
+
+    private static final MethodHandle MH_ENG_SESSION_CHANGED;
+
+    private static final MethodHandle MH_ENG_CLEAR_SESSION_CHANGED;
+
     private static final MethodHandle MH_ENG_SET_AUTH;
 
     private static final MethodHandle MH_ENG_SET_DB;
@@ -196,6 +206,8 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_CLUSTER_REFRESH;
 
+    private static final MethodHandle MH_CLUSTER_SET_RETRY;
+
     private static final MethodHandle MH_CLUSTER_NODE_COUNT;
 
     private static final MethodHandle MH_CLUSTER_LAST_ERROR;
@@ -247,6 +259,16 @@ public final class RdmaEngineNative {
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
         MH_ENG_IN_TX = bind(linker, lookup, "valkey_rdma_engine_in_transaction",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_ENG_HAS_WATCH = bind(linker, lookup, "valkey_rdma_engine_has_watch",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_ENG_CLEAR_TX_STATE = bind(linker, lookup, "valkey_rdma_engine_clear_tx_state",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_ENG_IS_SUBSCRIBED = bind(linker, lookup, "valkey_rdma_engine_is_subscribed",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_ENG_SESSION_CHANGED = bind(linker, lookup, "valkey_rdma_engine_session_changed",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
+        MH_ENG_CLEAR_SESSION_CHANGED = bind(linker, lookup, "valkey_rdma_engine_clear_session_changed",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), critical);
         MH_ENG_SET_AUTH = bind(linker, lookup, "valkey_rdma_engine_set_auth",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         MH_ENG_SET_DB = bind(linker, lookup, "valkey_rdma_engine_set_db",
@@ -311,6 +333,8 @@ public final class RdmaEngineNative {
         MH_CLUSTER_CLOSE = bind(linker, lookup, "valkey_rdma_cluster_close", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_CLUSTER_REFRESH = bind(linker, lookup, "valkey_rdma_cluster_refresh_slots",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_CLUSTER_SET_RETRY = bind(linker, lookup, "valkey_rdma_cluster_set_retry_policy",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CLUSTER_NODE_COUNT = bind(linker, lookup, "valkey_rdma_cluster_node_count",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
         MH_CLUSTER_LAST_ERROR = bind(linker, lookup, "valkey_rdma_cluster_last_error",
@@ -453,6 +477,61 @@ public final class RdmaEngineNative {
             return ((int) MH_ENG_IN_TX.invokeExact(eng)) != 0;
         } catch (Throwable t) {
             throw new RdmaException("engineInTransaction error", t);
+        }
+    }
+
+    public static boolean engineHasWatch(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return false;
+        }
+        try {
+            return ((int) MH_ENG_HAS_WATCH.invokeExact(eng)) != 0;
+        } catch (Throwable t) {
+            throw new RdmaException("engineHasWatch error", t);
+        }
+    }
+
+    public static void engineClearTxState(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_ENG_CLEAR_TX_STATE.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("engineClearTxState error", t);
+        }
+    }
+
+    public static boolean engineIsSubscribed(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return false;
+        }
+        try {
+            return ((int) MH_ENG_IS_SUBSCRIBED.invokeExact(eng)) != 0;
+        } catch (Throwable t) {
+            throw new RdmaException("engineIsSubscribed error", t);
+        }
+    }
+
+    public static boolean engineSessionChanged(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return false;
+        }
+        try {
+            return ((int) MH_ENG_SESSION_CHANGED.invokeExact(eng)) != 0;
+        } catch (Throwable t) {
+            throw new RdmaException("engineSessionChanged error", t);
+        }
+    }
+
+    public static void engineClearSessionChanged(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_ENG_CLEAR_SESSION_CHANGED.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("engineClearSessionChanged error", t);
         }
     }
 
@@ -648,6 +727,11 @@ public final class RdmaEngineNative {
                     user, pass, err, 256);
             if (cl.equals(MemorySegment.NULL)) {
                 throw new RdmaException("Zettuce cluster connect failed: " + err.getString(0));
+            }
+            int prc = (int) MH_CLUSTER_SET_RETRY.invokeExact(cl, opts.getRetryPolicy().code());
+            if (prc != RdmaNative.OK) {
+                clusterClose(cl);
+                throw new RdmaException("Zettuce cluster setRetryPolicy failed");
             }
             return cl;
         } catch (RdmaException e) {

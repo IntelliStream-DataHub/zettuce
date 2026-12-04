@@ -52,6 +52,8 @@ final class JavaTcpRespBackend implements AutoCloseable {
 
     private final ByteArrayOutputStream batchBuffer = new ByteArrayOutputStream(1024);
 
+    private final List<String> batchCommands = new ArrayList<>();
+
     private int batchCount;
 
     private volatile boolean open;
@@ -59,6 +61,8 @@ final class JavaTcpRespBackend implements AutoCloseable {
     private volatile boolean closed;
 
     private volatile boolean inTransaction;
+
+    private volatile boolean hasWatch;
 
     private long txBytes;
 
@@ -142,7 +146,16 @@ final class JavaTcpRespBackend implements AutoCloseable {
     }
 
     boolean inTransaction() {
-        return !closed && open && inTransaction;
+        return !closed && inTransaction;
+    }
+
+    boolean hasWatch() {
+        return !closed && hasWatch;
+    }
+
+    void clearTxState() {
+        inTransaction = false;
+        hasWatch = false;
     }
 
     ValkeyRdmaConnection.Metrics metrics() {
@@ -154,6 +167,8 @@ final class JavaTcpRespBackend implements AutoCloseable {
         if (closed) {
             throw new RdmaException("ValkeyRdmaConnection is closed");
         }
+        inTransaction = false;
+        hasWatch = false;
         openTransport();
         reconnects++;
         replaySession();
@@ -186,17 +201,30 @@ final class JavaTcpRespBackend implements AutoCloseable {
         if (closed) {
             throw new RdmaException("ValkeyRdmaConnection is closed");
         }
+        String cmdUpper = args.length > 0 && args[0] != null
+                ? new String(args[0], StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT)
+                : "";
         if (!open) {
+            if (inTransaction || hasWatch) {
+                if ("EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper)) {
+                    clearTxState();
+                    throw new RdmaException("Connection dropped during MULTI/WATCH transaction; transaction aborted");
+                }
+                throw new RdmaException(
+                        "Connection dropped during MULTI/WATCH transaction; send EXEC, DISCARD, or call reconnect()");
+            }
             if (allowRetry) {
                 reconnect();
             } else {
                 throw new RdmaException("ValkeyRdmaConnection is disconnected");
             }
         }
+        boolean wasInTx = inTransaction || hasWatch;
+        boolean isTxEnd = "EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper);
         try {
             return executeInternal(raw, true, args);
         } catch (RdmaException e) {
-            if (allowRetry && canRetry(idempotent) && !open) {
+            if (allowRetry && !wasInTx && !isTxEnd && canRetry(idempotent) && !open) {
                 retries++;
                 reconnect();
                 return executeInternal(raw, true, args);
@@ -206,7 +234,7 @@ final class JavaTcpRespBackend implements AutoCloseable {
     }
 
     private boolean canRetry(boolean idempotent) {
-        if (inTransaction) {
+        if (inTransaction || hasWatch) {
             return false;
         }
         return switch (options.getRetryPolicy()) {
@@ -228,11 +256,30 @@ final class JavaTcpRespBackend implements AutoCloseable {
             Object reply = readReply(raw);
             if ("MULTI".equals(cmdUpper)) {
                 inTransaction = true;
-            } else if ("EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper)) {
+            } else if ("EXEC".equals(cmdUpper)) {
+                if (inTransaction) {
+                    hasWatch = false;
+                }
                 inTransaction = false;
+            } else if ("DISCARD".equals(cmdUpper)) {
+                inTransaction = false;
+                hasWatch = false;
+            } else if ("WATCH".equals(cmdUpper)) {
+                hasWatch = true;
+            } else if ("UNWATCH".equals(cmdUpper)) {
+                hasWatch = false;
+            } else if ("RESET".equals(cmdUpper)) {
+                inTransaction = false;
+                hasWatch = false;
             }
             return reply;
         } catch (ValkeyCommandException e) {
+            if ("EXEC".equals(cmdUpper)) {
+                if (inTransaction) {
+                    hasWatch = false;
+                }
+                inTransaction = false;
+            }
             if (trackStats) {
                 commandsFailed++;
             }
@@ -241,21 +288,56 @@ final class JavaTcpRespBackend implements AutoCloseable {
             if (trackStats) {
                 commandsFailed++;
             }
+            /*
+             * Preserve inTransaction / hasWatch across the drop so canRetry()
+             * and subsequent commands refuse to auto-reconnect into a broken
+             * transaction (RT-3 / D2).
+             */
             open = false;
-            inTransaction = false;
+            if ("EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper)) {
+                clearTxState();
+            }
             closeTransportOnly();
             throw new RdmaException("I/O error on fallback transport: " + e.getMessage(), e);
         }
     }
 
+    private void applyTxStateTransition(String cmdUpper, boolean isError) {
+        if ("EXEC".equals(cmdUpper)) {
+            if (inTransaction) {
+                hasWatch = false;
+            }
+            inTransaction = false;
+            return;
+        }
+        if (isError) {
+            return;
+        }
+        if ("MULTI".equals(cmdUpper)) {
+            inTransaction = true;
+        } else if ("DISCARD".equals(cmdUpper)) {
+            inTransaction = false;
+            hasWatch = false;
+        } else if ("WATCH".equals(cmdUpper)) {
+            hasWatch = true;
+        } else if ("UNWATCH".equals(cmdUpper)) {
+            hasWatch = false;
+        } else if ("RESET".equals(cmdUpper)) {
+            inTransaction = false;
+            hasWatch = false;
+        }
+    }
+
     void batchReset() {
         batchBuffer.reset();
+        batchCommands.clear();
         batchCount = 0;
     }
 
     void batchAdd(String... args) {
         try {
             writeCommandToBuffer(batchBuffer, toUtf8(args));
+            batchCommands.add(args.length > 0 && args[0] != null ? args[0].toUpperCase(Locale.ROOT) : "");
             batchCount++;
         } catch (IOException e) {
             throw new RdmaException("Failed to encode batch command", e);
@@ -268,20 +350,26 @@ final class JavaTcpRespBackend implements AutoCloseable {
         }
         int n = batchCount;
         byte[] payload = batchBuffer.toByteArray();
+        List<String> cmds = new ArrayList<>(batchCommands);
         batchBuffer.reset();
+        batchCommands.clear();
         batchCount = 0;
         if (n == 0) {
             return List.of();
         }
         commandsTotal += n;
+        int readIdx = 0;
         try {
             out.write(payload);
             out.flush();
             txBytes += payload.length;
             txOps++;
             List<Object> results = discard ? null : new ArrayList<>(n);
-            for (int i = 0; i < n; i++) {
+            for (readIdx = 0; readIdx < n; readIdx++) {
                 Object r = readReplyAllowError();
+                if (readIdx < cmds.size()) {
+                    applyTxStateTransition(cmds.get(readIdx), r instanceof ValkeyCommandException);
+                }
                 if (!discard) {
                     results.add(r);
                 }
@@ -290,7 +378,13 @@ final class JavaTcpRespBackend implements AutoCloseable {
         } catch (IOException e) {
             commandsFailed += n;
             open = false;
-            inTransaction = false;
+            for (int j = readIdx; j < cmds.size(); j++) {
+                String c = cmds.get(j);
+                if ("EXEC".equals(c) || "DISCARD".equals(c)) {
+                    clearTxState();
+                    break;
+                }
+            }
             closeTransportOnly();
             throw new RdmaException("Batch execution failed: " + e.getMessage(), e);
         }
@@ -535,7 +629,6 @@ final class JavaTcpRespBackend implements AutoCloseable {
 
     private void closeTransportOnly() {
         open = false;
-        inTransaction = false;
         try {
             if (tcpSocket != null) {
                 tcpSocket.close();

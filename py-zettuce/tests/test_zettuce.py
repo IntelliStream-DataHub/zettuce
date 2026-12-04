@@ -104,6 +104,106 @@ class UnitTests(unittest.TestCase):
         self.assertTrue(zt.RdmaOptions.low_latency().busy_poll)
 
 
+class Phase2RetriesAndTransactionsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import sys
+        tests_dir = str(Path(__file__).resolve().parents[2] / "tests")
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from fake_resp_server import FakeRespServer, FaultRule
+        self._FaultRule = FaultRule
+        self.srv = FakeRespServer()
+        self.host, self.port = self.srv.start()
+
+    def tearDown(self) -> None:
+        self.srv.stop()
+
+    def test_rt1_retry_policy_single_apply(self) -> None:
+        FaultRule = self._FaultRule
+        for pol in (zt.RETRY_SAFE_ONLY, zt.RETRY_NONE):
+            self.srv.reset()
+            opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, retry_policy=pol, io_timeout_ms=250)
+            with zt.ValkeyRdmaConnection(self.host, self.port, opts) as c:
+                self.srv.add_fault(FaultRule(kind="apply_and_drop", cmd="INCR"))
+                with self.assertRaises(zt.RdmaError):
+                    c.incr("rt1:incr")
+                self.assertEqual(self.srv.get_db_value(b"rt1:incr"), b"1")
+
+                self.srv.add_fault(FaultRule(kind="apply_and_drop", cmd="LPUSH"))
+                with self.assertRaises(zt.RdmaError):
+                    c.lpush("rt1:list", "x")
+                self.assertEqual(self.srv.get_db_value(b"rt1:list"), [b"x"])
+
+                self.srv.add_fault(FaultRule(kind="apply_and_drop", cmd="HSET"))
+                with self.assertRaises(zt.RdmaError):
+                    c.hset("rt1:h", "f", "v")
+                self.assertEqual(self.srv.count_command("HSET"), 1)
+
+                if pol == zt.RETRY_SAFE_ONLY:
+                    self.srv.add_fault(FaultRule(kind="apply_and_drop", cmd="HGET"))
+                    self.assertEqual(c.hget("rt1:h", "f"), "v")
+
+                # Late reply after timeout
+                self.srv.add_fault(FaultRule(kind="delay_reply", cmd="LPUSH", delay_ms=600))
+                with self.assertRaises(zt.RdmaError):
+                    c.lpush("rt1:late", "y")
+                self.assertEqual(self.srv.get_db_value(b"rt1:late"), [b"y"])
+
+                if pol == zt.RETRY_NONE:
+                    self.srv.add_fault(FaultRule(kind="apply_and_drop", cmd="PING"))
+                    with self.assertRaises(zt.RdmaError):
+                        c.ping_burst(1)
+
+    def test_rt2_cluster_retry_policy(self) -> None:
+        FaultRule = self._FaultRule
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, retry_policy=zt.RETRY_SAFE_ONLY, io_timeout_ms=2000)
+        with zt.ValkeyRdmaClusterClient(self.host, self.port, opts) as cl:
+            self.srv.add_fault(FaultRule(kind="apply_and_drop", cmd="INCRBY"))
+            with self.assertRaises(zt.RdmaError):
+                cl.incrby("rt2:pcnt", 1)
+            self.assertEqual(self.srv.get_db_value(b"rt2:pcnt"), b"1")
+
+    def test_rt3_never_continue_transaction_or_watch_after_drop(self) -> None:
+        FaultRule = self._FaultRule
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, retry_policy=zt.RETRY_ALWAYS, io_timeout_ms=2000)
+        with zt.ValkeyRdmaConnection(self.host, self.port, opts) as c:
+            c.multi()
+            self.srv.add_fault(FaultRule(kind="drop_next", cmd="SET"))
+            with self.assertRaises(zt.RdmaError):
+                c.set("rt3:a", "1")
+            with self.assertRaises(zt.RdmaError):
+                c.set("rt3:b", "2")
+            self.assertIsNone(self.srv.get_db_value(b"rt3:a"))
+            self.assertIsNone(self.srv.get_db_value(b"rt3:b"))
+            with self.assertRaises(zt.RdmaError):
+                c.discard()
+            self.assertTrue(c.set("rt3:c", "3"))
+            self.assertEqual(self.srv.get_db_value(b"rt3:c"), b"3")
+
+            # Repeat with WATCH and no MULTI
+            c.execute("WATCH", "rt3:c")
+            self.srv.add_fault(FaultRule(kind="drop_next", cmd="GET"))
+            with self.assertRaises(zt.RdmaError):
+                c.get("rt3:c")
+            with self.assertRaises(zt.RdmaError):
+                c.set("rt3:after_watch", "bad")
+            self.assertIsNone(self.srv.get_db_value(b"rt3:after_watch"))
+            with self.assertRaises(zt.RdmaError):
+                c.discard()
+            self.assertTrue(c.set("rt3:ok", "yes"))
+            self.assertEqual(self.srv.get_db_value(b"rt3:ok"), b"yes")
+
+            # Dropped EXEC under RETRY_ALWAYS must NOT retry EXEC on a fresh connection.
+            self.srv.clear_log()
+            c.multi()
+            c.set("rt3:exec_k", "exec_v")
+            self.srv.add_fault(FaultRule(kind="apply_and_drop", cmd="EXEC"))
+            with self.assertRaises(zt.RdmaError):
+                c.exec()
+            self.assertEqual(self.srv.count_command("EXEC"), 1)
+            self.assertTrue(c.set("rt3:after_exec", "ok"))
+
+
 class LiveRdmaIntegrationTests(unittest.TestCase):
     host: str | None = None
     server_bin: Path | None = None

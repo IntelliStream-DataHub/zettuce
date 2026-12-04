@@ -176,6 +176,11 @@ extern "C" {
     pub fn valkey_rdma_engine_is_connected(eng: *mut valkey_rdma_engine_t) -> i32;
     pub fn valkey_rdma_engine_transport(eng: *mut valkey_rdma_engine_t) -> i32;
     pub fn valkey_rdma_engine_in_transaction(eng: *mut valkey_rdma_engine_t) -> i32;
+    pub fn valkey_rdma_engine_has_watch(eng: *mut valkey_rdma_engine_t) -> i32;
+    pub fn valkey_rdma_engine_clear_tx_state(eng: *mut valkey_rdma_engine_t);
+    pub fn valkey_rdma_engine_is_subscribed(eng: *mut valkey_rdma_engine_t) -> i32;
+    pub fn valkey_rdma_engine_session_changed(eng: *mut valkey_rdma_engine_t) -> i32;
+    pub fn valkey_rdma_engine_clear_session_changed(eng: *mut valkey_rdma_engine_t);
     pub fn valkey_rdma_engine_last_error(eng: *mut valkey_rdma_engine_t) -> *const c_char;
     pub fn valkey_rdma_engine_set_auth(
         eng: *mut valkey_rdma_engine_t,
@@ -326,6 +331,10 @@ extern "C" {
 
     pub fn valkey_rdma_cluster_close(cluster: *mut valkey_rdma_cluster_t);
     pub fn valkey_rdma_cluster_refresh_slots(cluster: *mut valkey_rdma_cluster_t) -> i32;
+    pub fn valkey_rdma_cluster_set_retry_policy(
+        cluster: *mut valkey_rdma_cluster_t,
+        policy: i32,
+    ) -> i32;
     pub fn valkey_rdma_cluster_node_count(cluster: *mut valkey_rdma_cluster_t) -> i32;
     pub fn valkey_rdma_cluster_last_error(cluster: *mut valkey_rdma_cluster_t) -> *const c_char;
 

@@ -1855,6 +1855,9 @@ static int64_t tcp_rx_wait_more(valkey_rdma_conn_t *conn, uint32_t previous_avai
         if (avail < 0 || avail > (int64_t)previous_avail) {
             return avail;
         }
+        if (!conn->state.connected) {
+            return VALKEY_RDMA_FFM_EOF;
+        }
     }
 }
 

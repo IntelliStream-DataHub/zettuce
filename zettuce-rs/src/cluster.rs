@@ -82,6 +82,13 @@ impl ClusterClient {
                 "cluster connect({seed_endpoints}) failed: {msg}"
             )));
         }
+        let prc = unsafe {
+            ffi::valkey_rdma_cluster_set_retry_policy(handle, options.retry_policy.as_c_int())
+        };
+        if prc != ffi::VALKEY_RDMA_FFM_OK {
+            unsafe { ffi::valkey_rdma_cluster_close(handle) };
+            return Err(Error::Rdma("cluster set_retry_policy failed".into()));
+        }
         Ok(Self { handle })
     }
 

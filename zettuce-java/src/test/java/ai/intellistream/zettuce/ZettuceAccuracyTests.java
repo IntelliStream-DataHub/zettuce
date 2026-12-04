@@ -40,6 +40,7 @@ public class ZettuceAccuracyTests {
             testPureJavaTcpFallback(tcpServer.port());
             testPoolAsyncCommandsOnBlockingExecutor(tcpServer.port());
         }
+        testPhase2RetriesAndTransactions();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -246,6 +247,173 @@ public class ZettuceAccuracyTests {
             blockingExec.shutdownNow();
         }
         System.out.println("  [PASS] testPoolAsyncCommandsOnBlockingExecutor (64 concurrent futures off caller thread)");
+    }
+
+    private static Process startFakeRespServer(int[] outPort) throws Exception {
+        Path script = Path.of("tests/fake_resp_server.py");
+        if (!Files.exists(script)) {
+            script = Path.of("../tests/fake_resp_server.py");
+        }
+        ProcessBuilder pb = new ProcessBuilder("python3", script.toAbsolutePath().toString(), "--host", "127.0.0.1", "--port", "0");
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+        String line = br.readLine();
+        if (line == null || !line.startsWith("FAKE_RESP_SERVER_READY ")) {
+            p.destroyForcibly();
+            throw new IllegalStateException("fake_resp_server failed to start: " + line);
+        }
+        String[] parts = line.trim().split("\\s+");
+        outPort[0] = Integer.parseInt(parts[2]);
+        return p;
+    }
+
+    private static void testPhase2RetriesAndTransactions() throws Exception {
+        int[] portHolder = new int[1];
+        Process fakeSrv = startFakeRespServer(portHolder);
+        int port = portHolder[0];
+        try {
+            RdmaConnectionOptions ctlOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(3))
+                    .build();
+            try (ValkeyRdmaConnection ctl = Zettuce.connect("127.0.0.1", port, ctlOpts)) {
+                // RT-1: SAFE_ONLY and NONE must NEVER duplicate INCR, LPUSH, or HSET on drop or late reply.
+                for (RdmaConnectionOptions.RetryPolicy pol : new RdmaConnectionOptions.RetryPolicy[] {
+                        RdmaConnectionOptions.RetryPolicy.SAFE_ONLY, RdmaConnectionOptions.RetryPolicy.NONE }) {
+                    ctl.execute("FAKE", "RESET");
+                    RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+                            .transport(RdmaConnectionOptions.Transport.TCP)
+                            .retryPolicy(pol)
+                            .ioTimeout(Duration.ofMillis(250))
+                            .build();
+                    try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", port, opts)) {
+                        // Drop after apply: INCR, LPUSH, HSET (native sends INCR, pure-Java sends INCRBY)
+                        ctl.execute("FAKE", "APPLY_AND_DROP", "*");
+                        boolean failed = false;
+                        try { c.incr("rt1:incr:" + pol); } catch (RdmaException expected) { failed = true; }
+                        check("RT-1 INCR fails on drop (" + pol + ")", failed);
+                        check("RT-1 INCR applied once (" + pol + ")", "1".equals(ctl.get("rt1:incr:" + pol)));
+
+                        ctl.execute("FAKE", "APPLY_AND_DROP", "LPUSH");
+                        failed = false;
+                        try { c.lpush("rt1:list:" + pol, "item1"); } catch (RdmaException expected) { failed = true; }
+                        check("RT-1 LPUSH fails on drop (" + pol + ")", failed);
+                        check("RT-1 LPUSH applied once (" + pol + ")", Long.valueOf(1L).equals(ctl.execute("LLEN", "rt1:list:" + pol)));
+
+                        ctl.execute("FAKE", "APPLY_AND_DROP", "HSET");
+                        failed = false;
+                        try { c.hset("rt1:h:" + pol, "f", "v"); } catch (RdmaException expected) { failed = true; }
+                        check("RT-1 HSET fails on drop (" + pol + ")", failed);
+                        check("RT-1 HSET count==1 (" + pol + ")", Long.valueOf(1L).equals(ctl.execute("FAKE", "COUNT", "HSET")));
+
+                        // Late reply after timeout: LPUSH applied once
+                        ctl.execute("FAKE", "DELAY_REPLY", "600", "LPUSH");
+                        failed = false;
+                        try { c.lpush("rt1:late:" + pol, "x"); } catch (RdmaException expected) { failed = true; }
+                        check("RT-1 late LPUSH fails on timeout (" + pol + ")", failed);
+                        check("RT-1 late LPUSH applied once (" + pol + ")", Long.valueOf(1L).equals(ctl.execute("LLEN", "rt1:late:" + pol)));
+
+                        // Under NONE, even HGET and pingBurst must NOT retry mid-flight
+                        if (pol == RdmaConnectionOptions.RetryPolicy.NONE) {
+                            ctl.execute("FAKE", "APPLY_AND_DROP", "HGET");
+                            failed = false;
+                            try { c.hget("rt1:h:" + pol, "f"); } catch (RdmaException expected) { failed = true; }
+                            check("RT-1 HGET does not retry under NONE", failed);
+
+                            ctl.execute("FAKE", "APPLY_AND_DROP", "PING");
+                            failed = false;
+                            try { c.pingBurst(1); } catch (RdmaException expected) { failed = true; }
+                            check("RT-1 pingBurst does not retry under NONE", failed);
+                        }
+                    }
+                }
+
+                // RT-2: Cluster client honours retry policy (native only).
+                if (RdmaNative.isNativeAvailable()) {
+                    ctl.execute("FAKE", "RESET");
+                    RdmaConnectionOptions clOpts = RdmaConnectionOptions.builder()
+                            .transport(RdmaConnectionOptions.Transport.TCP)
+                            .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY)
+                            .ioTimeout(Duration.ofSeconds(2))
+                            .build();
+                    try (ValkeyRdmaClusterClient cl = ValkeyRdmaClusterClient.connect("127.0.0.1", port, clOpts)) {
+                        ctl.execute("FAKE", "APPLY_AND_DROP", "INCRBY");
+                        boolean failed = false;
+                        try { cl.incrBy("rt2:jcnt", 1); } catch (RdmaException expected) { failed = true; }
+                        check("RT-2 Java cluster INCRBY fails on drop under SAFE_ONLY", failed);
+                        check("RT-2 Java cluster INCRBY applied once", "1".equals(ctl.get("rt2:jcnt")));
+                    }
+                }
+
+                // RT-3 (D2): Never continue MULTI or WATCH on a new connection.
+                ctl.execute("FAKE", "RESET");
+                RdmaConnectionOptions txOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .retryPolicy(RdmaConnectionOptions.RetryPolicy.ALWAYS)
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .build();
+                try (ValkeyRdmaConnection c = Zettuce.connect("127.0.0.1", port, txOpts)) {
+                    c.multi();
+                    ctl.execute("FAKE", "DROP_NEXT", "SET");
+                    boolean f1 = false, f2 = false, f3 = false;
+                    try { c.set("rt3:a", "1"); } catch (RdmaException expected) { f1 = true; }
+                    try { c.set("rt3:b", "2"); } catch (RdmaException expected) { f2 = true; }
+                    check("RT-3 dropped MULTI cmd fails", f1);
+                    check("RT-3 subsequent cmd in broken MULTI fails", f2);
+                    check("RT-3 key a not committed", ctl.get("rt3:a") == null);
+                    check("RT-3 key b not committed", ctl.get("rt3:b") == null);
+                    try { c.discard(); } catch (RdmaException expected) { f3 = true; }
+                    check("RT-3 DISCARD fails and clears broken tx state", f3);
+                    check("RT-3 plain SET works after DISCARD", "OK".equals(c.set("rt3:c", "3")));
+                    check("RT-3 key c stored", "3".equals(ctl.get("rt3:c")));
+
+                    // Repeat with WATCH and no MULTI
+                    c.execute("WATCH", "rt3:c");
+                    ctl.execute("FAKE", "DROP_NEXT", "GET");
+                    boolean w1 = false, w2 = false, w3 = false;
+                    try { c.get("rt3:c"); } catch (RdmaException expected) { w1 = true; }
+                    try { c.set("rt3:after_watch", "bad"); } catch (RdmaException expected) { w2 = true; }
+                    check("RT-3 dropped WATCH cmd fails", w1);
+                    check("RT-3 subsequent cmd after WATCH drop fails", w2);
+                    check("RT-3 key after WATCH drop not committed", ctl.get("rt3:after_watch") == null);
+                    try { c.discard(); } catch (RdmaException expected) { w3 = true; }
+                    check("RT-3 DISCARD clears WATCH drop state", w3);
+                    check("RT-3 plain SET works after WATCH DISCARD", "OK".equals(c.set("rt3:ok", "yes")));
+
+                    // Dropped EXEC under ALWAYS must NOT retry EXEC on a fresh connection.
+                    ctl.execute("FAKE", "CLEAR_LOG");
+                    c.multi();
+                    c.set("rt3:exec_k", "exec_v");
+                    ctl.execute("FAKE", "APPLY_AND_DROP", "EXEC");
+                    boolean execFailed = false;
+                    try { c.exec(); } catch (RdmaException expected) { execFailed = true; }
+                    check("RT-3 dropped EXEC fails with transport error under ALWAYS", execFailed);
+                    check("RT-3 dropped EXEC sent exactly once", Long.valueOf(1L).equals(ctl.execute("FAKE", "COUNT", "EXEC")));
+                    check("RT-3 plain SET works after failed EXEC", "OK".equals(c.set("rt3:after_exec", "ok")));
+
+                    // Batched MULTI/EXEC/WATCH tracking (exercises both C engine and pure-Java fallback).
+                    c.execute("WATCH", "rt3:after_exec");
+                    c.batch().command("MULTI").set("rt3:btx", "1").command("EXEC").execute();
+                    check("RT-3 batched MULTI+EXEC clears WATCH", !c.hasWatch() && !c.inTransaction());
+
+                    c.batch().command("MULTI").execute();
+                    check("RT-3 batched MULTI sets inTransaction", c.inTransaction());
+                    ctl.execute("FAKE", "DROP_NEXT", "SET");
+                    boolean bf1 = false, bf2 = false, bf3 = false;
+                    try { c.set("rt3:ba", "1"); } catch (RdmaException expected) { bf1 = true; }
+                    try { c.set("rt3:bb", "2"); } catch (RdmaException expected) { bf2 = true; }
+                    check("RT-3 batched MULTI drop fails cmd", bf1);
+                    check("RT-3 batched MULTI drop blocks next cmd", bf2);
+                    try { c.discard(); } catch (RdmaException expected) { bf3 = true; }
+                    check("RT-3 batched MULTI DISCARD clears state", bf3);
+                    check("RT-3 plain SET works after batched MULTI DISCARD", "OK".equals(c.set("rt3:bc", "3")));
+                }
+            }
+        } finally {
+            stopServer(fakeSrv);
+        }
+        System.out.println("  [PASS] testPhase2RetriesAndTransactions (RT-1, RT-2, RT-3)");
     }
 
     private static void testBinaryEmptyVsNullAndUtf8(String host, int port) {

@@ -358,6 +358,55 @@ static PyObject *py_engine_in_transaction(PyObject *self, PyObject *cap) {
     return PyBool_FromLong(eng && valkey_rdma_engine_in_transaction(eng) != 0);
 }
 
+static PyObject *py_engine_has_watch(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (!PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        Py_RETURN_FALSE;
+    }
+    valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+    return PyBool_FromLong(eng && valkey_rdma_engine_has_watch(eng) != 0);
+}
+
+static PyObject *py_engine_clear_tx_state(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+        if (eng) {
+            valkey_rdma_engine_clear_tx_state(eng);
+        }
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_engine_is_subscribed(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (!PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        Py_RETURN_FALSE;
+    }
+    valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+    return PyBool_FromLong(eng && valkey_rdma_engine_is_subscribed(eng) != 0);
+}
+
+static PyObject *py_engine_session_changed(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (!PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        Py_RETURN_FALSE;
+    }
+    valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+    return PyBool_FromLong(eng && valkey_rdma_engine_session_changed(eng) != 0);
+}
+
+static PyObject *py_engine_clear_session_changed(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (PyCapsule_IsValid(cap, ENGINE_CAPSULE_NAME)) {
+        valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)PyCapsule_GetPointer(cap, ENGINE_CAPSULE_NAME);
+        if (eng) {
+            valkey_rdma_engine_clear_session_changed(eng);
+        }
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_engine_get_metrics(PyObject *self, PyObject *cap) {
     (void)self;
     valkey_rdma_engine_t *eng = get_engine(cap);
@@ -1017,6 +1066,24 @@ static PyObject *py_cluster_refresh_slots(PyObject *self, PyObject *cap) {
     Py_RETURN_NONE;
 }
 
+static PyObject *py_cluster_set_retry_policy(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "cluster_set_retry_policy(cl, policy)");
+        return NULL;
+    }
+    valkey_rdma_cluster_t *cl = get_cluster(args[0]);
+    if (!cl) return NULL;
+    long policy_long = PyLong_AsLong(args[1]);
+    if (PyErr_Occurred()) return NULL;
+    if (policy_long < VK_RETRY_NONE || policy_long > VK_RETRY_ALWAYS ||
+        valkey_rdma_cluster_set_retry_policy(cl, (int32_t)policy_long) != VALKEY_RDMA_FFM_OK) {
+        PyErr_SetString(PyExc_ValueError, "Invalid cluster retry policy");
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_cluster_get(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 3) {
@@ -1463,6 +1530,11 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"engine_reconnect", py_engine_reconnect, METH_O, "Reconnect with backoff+jitter and replay session state."},
     {"engine_transport", py_engine_transport, METH_O, "Return active transport (0=RDMA, 1=TCP)."},
     {"engine_in_transaction", py_engine_in_transaction, METH_O, "Check whether inside MULTI transaction."},
+    {"engine_has_watch", py_engine_has_watch, METH_O, "Check whether WATCH is active."},
+    {"engine_clear_tx_state", py_engine_clear_tx_state, METH_O, "Clear broken MULTI/WATCH state."},
+    {"engine_is_subscribed", py_engine_is_subscribed, METH_O, "Check whether connection has active subscriptions."},
+    {"engine_session_changed", py_engine_session_changed, METH_O, "Check whether session state changed from pool baseline."},
+    {"engine_clear_session_changed", py_engine_clear_session_changed, METH_O, "Mark current session state as clean baseline."},
     {"engine_get_metrics", py_engine_get_metrics, METH_O, "Read transport and command observability metrics dict."},
     {"engine_close", py_engine_close, METH_O, "Close a native valkey_rdma_engine_t."},
     {"engine_is_connected", py_engine_is_connected, METH_O, "Check whether the native RDMA engine is connected."},
@@ -1487,6 +1559,7 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"cluster_close", py_cluster_close, METH_O, "Close a C Valkey Cluster RDMA client."},
     {"cluster_node_count", py_cluster_node_count, METH_O, "Return active cluster master node count."},
     {"cluster_refresh_slots", py_cluster_refresh_slots, METH_O, "Refresh CLUSTER SLOTS topology."},
+    {"cluster_set_retry_policy", FASTCALL_CAST(py_cluster_set_retry_policy), METH_FASTCALL, "Set cluster retry safety policy."},
     {"cluster_get", FASTCALL_CAST(py_cluster_get), METH_FASTCALL, "Execute cluster-routed GET with MOVED/ASK."},
     {"cluster_set", FASTCALL_CAST(py_cluster_set), METH_FASTCALL, "Execute cluster-routed SET with MOVED/ASK."},
     {"cluster_del", FASTCALL_CAST(py_cluster_del), METH_FASTCALL, "Execute cluster-routed DEL with MOVED/ASK."},

@@ -191,10 +191,18 @@ impl Connection {
         })
     }
 
+    pub fn has_watch(&self) -> bool {
+        !self.eng.is_null() && unsafe { ffi::valkey_rdma_engine_has_watch(self.eng) != 0 }
+    }
+
     #[inline]
-    #[allow(dead_code)]
+    fn in_tx_or_watch(&self) -> bool {
+        self.in_transaction() || self.has_watch()
+    }
+
+    #[inline]
     fn can_retry_mid_flight(&self, idempotent: bool) -> bool {
-        if !self.options.auto_reconnect || self.in_transaction() {
+        if !self.options.auto_reconnect || self.in_tx_or_watch() {
             return false;
         }
         match self.options.retry_policy {
@@ -206,14 +214,36 @@ impl Connection {
 
     #[inline]
     fn ensure_connected(&mut self) -> Result<()> {
-        if !self.is_connected() {
-            if self.options.auto_reconnect {
-                self.reconnect()?;
-            } else {
-                return Err(Error::Rdma("connection is disconnected".into()));
-            }
+        self.ensure_connected_for_cmd(None)
+    }
+
+    fn ensure_connected_for_cmd(&mut self, cmd: Option<&[u8]>) -> Result<()> {
+        if self.is_connected() {
+            return Ok(());
         }
-        Ok(())
+        if self.in_tx_or_watch() {
+            let is_end = cmd.map_or(false, |c| {
+                c.eq_ignore_ascii_case(b"EXEC") || c.eq_ignore_ascii_case(b"DISCARD")
+            });
+            if is_end {
+                if !self.eng.is_null() {
+                    unsafe { ffi::valkey_rdma_engine_clear_tx_state(self.eng) };
+                }
+                return Err(Error::Rdma(
+                    "connection dropped during MULTI/WATCH transaction; transaction aborted".into(),
+                ));
+            }
+            return Err(Error::Rdma(
+                "connection dropped during MULTI/WATCH transaction; send EXEC, DISCARD, or call reconnect()"
+                    .into(),
+            ));
+        }
+        if self.options.auto_reconnect {
+            self.reconnect()?;
+            Ok(())
+        } else {
+            Err(Error::Rdma("connection is disconnected".into()))
+        }
     }
 
     pub(crate) fn raw_engine(&mut self) -> *mut ffi::valkey_rdma_engine_t {
@@ -241,7 +271,7 @@ impl Connection {
     pub fn ping(&mut self) -> Result<()> {
         self.ensure_connected()?;
         let mut rc = unsafe { ffi::valkey_rdma_cmd_ping(self.eng) };
-        if rc != ffi::VALKEY_RDMA_FFM_OK && self.options.auto_reconnect && !self.is_connected() {
+        if rc != ffi::VALKEY_RDMA_FFM_OK && self.can_retry_mid_flight(true) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe { ffi::valkey_rdma_cmd_ping(self.eng) };
         }
@@ -413,7 +443,7 @@ impl Connection {
                 &mut out_val,
             )
         };
-        if rc != ffi::VALKEY_RDMA_FFM_OK && self.options.auto_reconnect && !self.is_connected() {
+        if rc != ffi::VALKEY_RDMA_FFM_OK && self.can_retry_mid_flight(false) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_incrby(
@@ -499,7 +529,7 @@ impl Connection {
                 vb.len() as u32,
             )
         };
-        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+        if rc < 0 && self.can_retry_mid_flight(false) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_hset(
@@ -535,7 +565,7 @@ impl Connection {
                 &mut out_len,
             )
         };
-        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+        if rc < 0 && self.can_retry_mid_flight(true) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_hget(
@@ -783,7 +813,10 @@ impl Connection {
         if args.is_empty() {
             return Err(Error::InvalidArg("command args must not be empty".into()));
         }
-        self.ensure_connected()?;
+        self.ensure_connected_for_cmd(Some(args[0]))?;
+        let was_in_tx = self.in_tx_or_watch();
+        let is_tx_end =
+            args[0].eq_ignore_ascii_case(b"EXEC") || args[0].eq_ignore_ascii_case(b"DISCARD");
 
         let mut ptrs: Vec<*const c_void> = Vec::with_capacity(args.len());
         let mut lens: Vec<u32> = Vec::with_capacity(args.len());
@@ -802,7 +835,12 @@ impl Connection {
                 &mut reply,
             )
         };
-        if rc != ffi::VALKEY_RDMA_FFM_OK && self.options.auto_reconnect && !self.is_connected() {
+        if rc != ffi::VALKEY_RDMA_FFM_OK
+            && !was_in_tx
+            && !is_tx_end
+            && self.can_retry_mid_flight(false)
+            && !self.is_connected()
+        {
             self.reconnect()?;
             rc = unsafe {
                 ffi::valkey_rdma_cmd_exec(
@@ -837,7 +875,7 @@ impl Connection {
     pub fn ping_burst(&mut self, count: usize) -> Result<usize> {
         self.ensure_connected()?;
         let mut rc = unsafe { ffi::valkey_rdma_batch_ping_exec(self.eng, count as i32) };
-        if rc < 0 && self.options.auto_reconnect && !self.is_connected() {
+        if rc < 0 && self.can_retry_mid_flight(true) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe { ffi::valkey_rdma_batch_ping_exec(self.eng, count as i32) };
         }

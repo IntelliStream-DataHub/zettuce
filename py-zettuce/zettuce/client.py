@@ -195,6 +195,13 @@ class ValkeyRdmaConnection:
     def in_transaction(self) -> bool:
         return (not self._closed) and (self._eng is not None) and bool(_ext.engine_in_transaction(self._eng))
 
+    @property
+    def has_watch(self) -> bool:
+        return (not self._closed) and (self._eng is not None) and bool(_ext.engine_has_watch(self._eng))
+
+    def _in_tx_or_watch(self) -> bool:
+        return self.in_transaction or self.has_watch
+
     def metrics(self) -> Dict[str, int]:
         if self._closed or self._eng is None:
             raise RdmaError("Connection is closed")
@@ -208,10 +215,17 @@ class ValkeyRdmaConnection:
             return
         _ext.engine_reconnect(self._eng)
 
-    def _ensure_connected(self) -> Any:
+    def _ensure_connected(self, cmd_name: Optional[str] = None) -> Any:
         if self._closed:
             raise RdmaError("Connection is closed")
         if self._eng is None or not _ext.engine_is_connected(self._eng):
+            if self._eng is not None and self._in_tx_or_watch():
+                if cmd_name in ("EXEC", "DISCARD"):
+                    _ext.engine_clear_tx_state(self._eng)
+                    raise RdmaError("Connection dropped during MULTI/WATCH transaction; transaction aborted")
+                raise RdmaError(
+                    "Connection dropped during MULTI/WATCH transaction; send EXEC, DISCARD, or call reconnect()"
+                )
             if self.auto_reconnect:
                 self.reconnect()
             else:
@@ -219,7 +233,7 @@ class ValkeyRdmaConnection:
         return self._eng
 
     def _can_retry_mid_flight(self, idempotent: bool) -> bool:
-        if (not self.auto_reconnect) or self.in_transaction:
+        if (not self.auto_reconnect) or self._in_tx_or_watch():
             return False
         pol = self.options.retry_policy
         if pol == RETRY_NONE:
@@ -228,14 +242,27 @@ class ValkeyRdmaConnection:
             return True
         return idempotent
 
-    def _call_with_reconnect(self, fn: Callable[[Any], Any], *, idempotent: bool = False) -> Any:
-        eng = self._ensure_connected()
+    def _call_with_reconnect(
+        self,
+        fn: Callable[[Any], Any],
+        *,
+        idempotent: bool = False,
+        cmd_name: Optional[str] = None,
+    ) -> Any:
+        eng = self._ensure_connected(cmd_name)
+        was_in_tx = self._in_tx_or_watch()
+        is_tx_end = cmd_name in ("EXEC", "DISCARD")
         try:
             return fn(eng)
         except ValkeyCommandError:
             raise
         except RdmaError:
-            if self._can_retry_mid_flight(idempotent) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
+            if (
+                (not was_in_tx)
+                and (not is_tx_end)
+                and self._can_retry_mid_flight(idempotent)
+                and (self._eng is None or not _ext.engine_is_connected(self._eng))
+            ):
                 self.reconnect()
                 return fn(self._eng)
             raise
@@ -340,7 +367,7 @@ class ValkeyRdmaConnection:
 
     def hget(self, key: BytesOrStr, field: BytesOrStr, *, decode: Optional[bool] = None) -> Any:
         dec = self.decode_responses if decode is None else decode
-        return self._call_with_reconnect(lambda e: _ext.cmd_hget(e, key, field, dec))
+        return self._call_with_reconnect(lambda e: _ext.cmd_hget(e, key, field, dec), idempotent=True)
 
     def hdel(self, key: BytesOrStr, *fields: BytesOrStr) -> int:
         return int(self.execute("HDEL", key, *fields))
@@ -424,7 +451,14 @@ class ValkeyRdmaConnection:
 
     def execute(self, *args: Any, decode: Optional[bool] = None) -> Any:
         dec = self.decode_responses if decode is None else decode
-        return self._call_with_reconnect(lambda e: _ext.cmd_exec(e, args, dec))
+        cmd_name: Optional[str] = None
+        if args:
+            a0 = args[0]
+            if isinstance(a0, str):
+                cmd_name = a0.upper()
+            elif isinstance(a0, (bytes, bytearray)):
+                cmd_name = bytes(a0).decode("latin-1").upper()
+        return self._call_with_reconnect(lambda e: _ext.cmd_exec(e, args, dec), cmd_name=cmd_name)
 
     # ------------------------------------------------------------------
     # C-Side Zero-Copy Pipelined Batching
@@ -441,13 +475,11 @@ class ValkeyRdmaConnection:
     def ping_burst(self, count: int) -> int:
         if self._closed:
             raise RdmaError("Connection is closed")
-        eng = self._eng
-        if eng is None:
-            eng = self._ensure_connected()
+        eng = self._ensure_connected()
         try:
             return int(_ext.batch_ping_exec(eng, int(count)))
         except RdmaError:
-            if self.auto_reconnect and (self._eng is None or not _ext.engine_is_connected(self._eng)):
+            if self._can_retry_mid_flight(True) and (self._eng is None or not _ext.engine_is_connected(self._eng)):
                 self.reconnect()
                 return int(_ext.batch_ping_exec(self._eng, int(count)))
             raise
@@ -648,6 +680,7 @@ class ValkeyRdmaClusterClient:
             opts.username,
             opts.password,
         )
+        _ext.cluster_set_retry_policy(self._handle, int(opts.retry_policy))
 
     @classmethod
     def from_seeds(cls, seed_endpoints: str, options: Optional[RdmaOptions] = None) -> "ValkeyRdmaClusterClient":
