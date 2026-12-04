@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased (1.0.0)
+
+### Major Features
+- **TLS 1.2 / 1.3 & mTLS over TCP + Dynamic Credential Rotation**: Added `TlsOptions` (`FULL`/`CA_ONLY`/`NONE`, SNI & IP SAN verification, client certificates, `dlopen` OpenSSL in C/Rust/Python/Java-FFM + zero-dependency JSSE fallback in Java, refusing cleartext downgrade to RDMA/Unix) and `CredentialsProvider` / `valkey_rdma_cred_cb_t` dynamic credential rotation across standalone, pool, Cluster, Sentinel, and `asyncio`.
+- **Read-from-Replicas & Live Sentinel Failover**: Added `ReadFrom` routing (`MASTER`, `MASTER_PREFERRED`, `REPLICA_PREFERRED`, `REPLICA`, `ANY`, `LOWEST_LATENCY` with EWMA RTT tracking & periodic re-probing) across Cluster (`READONLY`/`READWRITE`), standalone `MasterReplicaPool` (`INFO REPLICATION` discovery), and live `SentinelPool` backed by a native `+switch-master` Pub/Sub + polling watcher.
+- **Cluster Scaling**: Added per-node connection pooling (`connectionsPerNode` 1–16), shard-grouped Cluster pipelining (`cluster.batch()`) with transparent mid-batch `MOVED`/`ASK` retries, cross-slot scatter-gather `mget`/`mset`/`del`, periodic background topology refresh, and pure-Java `JavaClusterBackend` parity.
+- **Built-In Latency Histograms, Tracing SPI & RESP3 Client-Side Caching**: Added zero-dependency fixed-footprint `LatencyHistogram` across Java/Rust/Python, zero-overhead `CommandListener` SPI + `LatencyRecorder` in Java, `valkey_rdma_engine_poll_push` & `valkey_rdma_engine_send_ping`, and `ZettuceClientCache` / `ClientCache` (`CLIENT TRACKING ON BCAST`) with push-safe heartbeats, epoch guards, bounded eviction, and disconnect-flush safety. Also tuned TCP keepalive (`TCP_KEEPIDLE=30s`, `TCP_KEEPINTVL=10s`, `TCP_KEEPCNT=3`) in both the C11 engine and pure-Java fallback.
+- **Expanded Valkey Commands & Pluggable Java Codecs**: Added typed Geo, HyperLogLog, Bitmaps, Functions & Scripting, Streams Consumer Groups, Hash Field Expiry (`HEXPIRE`/`HTTL`), Scans (`HSCAN`/`SSCAN`/`ZSCAN`), Extended Keys/Strings (`GETDEL`/`GETEX`/`SET ... GET`/`COPY`/`UNLINK`/`PERSIST`/`PEXPIRE`/`PTTL`), and ACL (`ACL WHOAMI`/`LIST`) across Java, Rust, and Python, plus pluggable `ZettuceCodec<K, V>` (`StringCodec`, `ByteArrayCodec`, `Utf8ByteBufferCodec`), `ZettuceTypedConnection`, `ZettuceTypedPool`, and `ZettuceClientCache.forTyped` in Java.
+- **Multi-Module Java Ecosystem (`zettuce-observability`, `zettuce-spring`, `zettuce-micronaut`)**: Added root aggregator `pom.xml` while keeping `zettuce-java` 100% zero-dependency:
+  - `zettuce-observability`: Micrometer `ZettuceMicrometerBinder`, OpenTelemetry `ZettuceOpenTelemetryListener`, and `CompositeCommandListener`.
+  - `zettuce-spring`: `ZettuceConnectionFactory` & `ZettuceRedisConnection` (`RedisTemplate`, `StringRedisTemplate`, `@Cacheable`/`RedisCacheManager`), Spring Boot AutoConfiguration, and Actuator `ZettuceHealthIndicator`.
+  - `zettuce-micronaut`: `ZettuceSyncCache`, `ZettuceAsyncCache`, `ZettuceCacheManager` & `ZettuceCacheConfiguration` (`@Cacheable`/`@CachePut`/`@CacheInvalidate`), `ZettuceTemplate<K, V>`, and Management `ZettuceHealthIndicator`.
+- **GraalVM 25+ Native Image Support**: Added deterministic FFM metadata generator/checker (`scripts/gen_graalvm_metadata.py`), bundled `reachability-metadata.json` and `native-image.properties` (including `-H:+ForeignAPISupport -H:+SharedArenaSupport`), smoke test (`tests/test_graalvm_native.sh`), and `graalvm-native` CI job.
+
 ## 0.9.3 — Hardening, Performance & Packaging Release
 
 ### Behaviour & API Changes
