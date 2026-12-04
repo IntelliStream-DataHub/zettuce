@@ -1,0 +1,38 @@
+{
+  "reflection": [
+    {
+      "type": "io.micronaut.cache.interceptor.ParametersKey",
+      "fields": [
+        { "name": "params" }
+      ]
+    },
+    { "type": "java.lang.Boolean", "serializable": true },
+    { "type": "java.lang.Byte", "serializable": true },
+    { "type": "java.lang.Character", "serializable": true },
+    { "type": "java.lang.Double", "serializable": true },
+    { "type": "java.lang.Enum", "serializable": true },
+    { "type": "java.lang.Float", "serializable": true },
+    { "type": "java.lang.Integer", "serializable": true },
+    { "type": "java.lang.Long", "serializable": true },
+    { "type": "java.lang.Number", "serializable": true },
+    { "type": "java.lang.Short", "serializable": true },
+    { "type": "java.time.DayOfWeek", "serializable": true },
+    { "type": "java.time.Duration", "serializable": true },
+    { "type": "java.time.Instant", "serializable": true },
+    { "type": "java.time.LocalDate", "serializable": true },
+    { "type": "java.time.LocalDateTime", "serializable": true },
+    { "type": "java.time.LocalTime", "serializable": true },
+    { "type": "java.time.Month", "serializable": true },
+    { "type": "java.time.MonthDay", "serializable": true },
+    { "type": "java.time.OffsetDateTime", "serializable": true },
+    { "type": "java.time.OffsetTime", "serializable": true },
+    { "type": "java.time.Period", "serializable": true },
+    { "type": "java.time.Ser", "serializable": true },
+    { "type": "java.time.Year", "serializable": true },
+    { "type": "java.time.YearMonth", "serializable": true },
+    { "type": "java.time.ZoneOffset", "serializable": true },
+    { "type": "java.time.ZoneRegion", "serializable": true },
+    { "type": "java.time.ZonedDateTime", "serializable": true },
+    { "type": "java.util.UUID", "serializable": true }
+  ]
+}

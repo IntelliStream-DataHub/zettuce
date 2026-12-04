@@ -1,0 +1,125 @@
+{
+  "reflection": [
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisKeyCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisStringCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisHashCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisListCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisSetCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisZSetCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisServerCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisScriptingCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisGeoCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisHyperLogLogCommands"] }
+    },
+    {
+      "type": { "proxy": ["org.springframework.data.redis.connection.RedisStreamCommands"] }
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisKeyCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisStringCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisHashCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisListCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisSetCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisZSetCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisServerCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisScriptingCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisGeoCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisHyperLogLogCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "org.springframework.data.redis.connection.RedisStreamCommands",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$KeyCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$StringCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$HashCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$ListCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$SetCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$ZSetCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$ServerCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$ScriptingCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$GeoCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$HyperLogLogCommandsImpl",
+      "allPublicMethods": true
+    },
+    {
+      "type": "ai.intellistream.zettuce.spring.ZettuceRedisConnection$StreamCommandsImpl",
+      "allPublicMethods": true
+    }
+  ]
+}

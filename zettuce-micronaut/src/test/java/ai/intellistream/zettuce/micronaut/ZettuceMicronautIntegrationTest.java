@@ -187,6 +187,21 @@ class ZettuceMicronautIntegrationTest {
             org.junit.jupiter.api.Assertions.assertThrows(
                     IllegalArgumentException.class,
                     () -> keyCache.put(new Object(), "bad"));
+            // Key overriding hashCode/equals without overriding toString() is also rejected
+            Object hashOnlyKey = new Object() {
+                @Override public int hashCode() { return 42; }
+                @Override public boolean equals(Object o) { return o == this; }
+            };
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    IllegalArgumentException.class,
+                    () -> keyCache.put(hashOnlyKey, "bad"));
+            // Key returning null from toString() throws IllegalArgumentException (not NPE)
+            Object nullToStringKey = new Object() {
+                @Override public String toString() { return null; }
+            };
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    IllegalArgumentException.class,
+                    () -> keyCache.put(nullToStringKey, "bad"));
 
             // Verify Serializable value round-trip (e.g. UUID) works under the conservative default filter
             java.util.UUID id = java.util.UUID.randomUUID();

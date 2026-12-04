@@ -305,3 +305,38 @@ jobs:
               assert c.ping() == "PONG"
           print("NO_RDMA_RUNTIME_OK")
           PY
+
+  graalvm-native:
+    name: GraalVM 25 Native Image (FFM + pure-Java fallback + TLS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (SHA-1 / SHA-256 compatible)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          git config --global --add safe.directory '*'
+          FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
+          git init -q --object-format="$FMT" .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Set up GraalVM 25 CE
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: "25"
+          distribution: "graalvm-community"
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make libibverbs-dev librdmacm-dev maven python3 openssl
+
+      - name: Build C library and zettuce-java JAR
+        run: make java
+
+      - name: Build & verify GraalVM native binary (FFM + fallback + TLS)
+        run: bash tests/test_graalvm_native.sh --require-native-image

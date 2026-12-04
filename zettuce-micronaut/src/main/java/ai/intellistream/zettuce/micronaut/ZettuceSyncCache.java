@@ -335,15 +335,16 @@ public final class ZettuceSyncCache implements SyncCache<ValkeyRdmaPool> {
                 || key instanceof Enum<?> || key instanceof UUID) {
             return "v:" + key.getClass().getName() + ":" + key;
         }
-        try {
-            if (key.getClass().getMethod("toString").getDeclaringClass() == Object.class) {
-                throw new IllegalArgumentException(
-                        "Cache key type " + key.getClass().getName()
-                                + " must override toString() or be String/byte[]/Number/Date/List/Set/Map/ParametersKey");
-            }
-        } catch (NoSuchMethodException ignored) {
+        String str = key.toString();
+        String clsName = key.getClass().getName();
+        if (str == null
+                || str.equals(clsName + "@" + Integer.toHexString(System.identityHashCode(key)))
+                || str.equals(clsName + "@" + Integer.toHexString(key.hashCode()))) {
+            throw new IllegalArgumentException(
+                    "Cache key type " + clsName
+                            + " must override toString() with a non-null deterministic value or be String/byte[]/Number/Date/List/Set/Map/ParametersKey");
         }
-        return "o:" + key.getClass().getName() + ":" + key;
+        return "o:" + clsName + ":" + str;
     }
 
     private byte[] serialize(Object value) {

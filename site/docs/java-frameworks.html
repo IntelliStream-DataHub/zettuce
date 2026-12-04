@@ -585,7 +585,7 @@ public class OrderResource {
 }</code></pre>
 
 <div class="note">
-<p><strong>Quarkus note:</strong> Zettuce relies on Java 22+ Panama FFM (<code>java.lang.foreign</code>) and bundled <code>libvalkey_rdma_ffm.so</code> on Linux, so run Quarkus in <strong>JVM mode</strong> (<code>fast-jar</code> on JDK 22+/25 with <code>--enable-native-access=ALL-UNNAMED</code>) rather than GraalVM native-image.</p>
+<p><strong>GraalVM Native Image support:</strong> <code>zettuce-java</code> ships built-in <code>META-INF/native-image/.../reachability-metadata.json</code> and <code>native-image.properties</code> for <strong>GraalVM 25+</strong> (registering all Panama FFM downcalls/upcalls, shared arenas, and bundled <code>libvalkey_rdma_ffm.so</code> resources, verified in CI). Build native images with <code>-H:+UnlockExperimentalVMOptions -H:+ForeignAPISupport -H:+SharedArenaSupport --enable-native-access=ALL-UNNAMED</code>, or run in JVM mode on JDK 22+/25. Native-image metadata for <code>zettuce-spring</code> and <code>zettuce-micronaut</code> is included as experimental; register any custom serialized cache value classes in your application's serialization metadata.</p>
 </div>
 
 <h2 id="cluster-and-jvm">Cluster bean &amp; production JVM flags</h2>

@@ -14,7 +14,7 @@
 Cargo.lock
 
 # Generated native resource copies & release-vendored C sources
-zettuce-java/src/main/resources/META-INF/
+zettuce-java/src/main/resources/META-INF/native/
 zettuce-rs/vendor/
 py-zettuce/vendor/
 

@@ -31,6 +31,7 @@ test-c:
 	$(MAKE) -C zettuce-c check
 
 test-java: java
+	$(PYTHON) scripts/gen_graalvm_metadata.py --check
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
 		-cp zettuce-java/target/zettuce-java-0.9.3.jar:zettuce-java/target/test-classes \
 		ai.intellistream.zettuce.ZettuceAccuracyTests
