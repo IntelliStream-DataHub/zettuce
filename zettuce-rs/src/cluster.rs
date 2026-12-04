@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use crate::error::{checked_arg_len, checked_argc, Error, Result};
 use crate::ffi;
-use crate::options::{rust_cred_trampoline, CredentialsProvider, OwnedCTlsConfig, RdmaOptions};
+use crate::options::{
+    rust_cred_trampoline, CredentialsProvider, OwnedCTlsConfig, RdmaOptions, ReadFrom,
+};
 use crate::value::{decode_reply, Value};
 
 /// Compute the Valkey Cluster CRC-16/XMODEM hash slot (0..16383), honoring `{hash-tag}` semantics.
@@ -189,10 +191,32 @@ impl ClusterClient {
             unsafe { ffi::valkey_rdma_cluster_close(handle) };
             return Err(Error::Rdma("cluster set_retry_policy failed".into()));
         }
+        if options.read_from != ReadFrom::Master {
+            let rfc = unsafe {
+                ffi::valkey_rdma_cluster_set_read_from(handle, options.read_from.as_c_int())
+            };
+            if rfc != ffi::VALKEY_RDMA_FFM_OK {
+                unsafe { ffi::valkey_rdma_cluster_close(handle) };
+                return Err(Error::Rdma("cluster set_read_from failed".into()));
+            }
+        }
         Ok(Self {
             handle,
             _cred_box: cred_box,
         })
+    }
+
+    pub fn set_read_from(&self, read_from: ReadFrom) -> Result<()> {
+        let rc =
+            unsafe { ffi::valkey_rdma_cluster_set_read_from(self.handle, read_from.as_c_int()) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma("cluster set_read_from failed".into()));
+        }
+        Ok(())
+    }
+
+    pub fn read_from(&self) -> ReadFrom {
+        ReadFrom::from_c_int(unsafe { ffi::valkey_rdma_cluster_get_read_from(self.handle) })
     }
 
     pub fn node_count(&self) -> usize {

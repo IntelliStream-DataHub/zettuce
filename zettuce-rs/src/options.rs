@@ -8,8 +8,10 @@ use crate::error::{Error, Result};
 use crate::ffi::{
     ValkeyRdmaTlsConfig, VALKEY_RDMA_DEFAULT_RX_LEN, VALKEY_TRANSPORT_AUTO, VALKEY_TRANSPORT_RDMA,
     VALKEY_TRANSPORT_TCP, VALKEY_TRANSPORT_UNIX, VK_RETRY_ALWAYS, VK_RETRY_NONE,
-    VK_RETRY_SAFE_ONLY, VK_TLS_VERIFY_CA, VK_TLS_VERIFY_FULL, VK_TLS_VERIFY_NONE,
-    VK_TLS_VERSION_1_2, VK_TLS_VERSION_1_3, VK_TLS_VERSION_DEFAULT,
+    VK_RETRY_SAFE_ONLY, VK_READ_FROM_ANY, VK_READ_FROM_LOWEST_LATENCY, VK_READ_FROM_MASTER,
+    VK_READ_FROM_MASTER_PREFERRED, VK_READ_FROM_REPLICA, VK_READ_FROM_REPLICA_PREFERRED,
+    VK_TLS_VERIFY_CA, VK_TLS_VERIFY_FULL, VK_TLS_VERIFY_NONE, VK_TLS_VERSION_1_2,
+    VK_TLS_VERSION_1_3, VK_TLS_VERSION_DEFAULT,
 };
 
 /// Underlying wire transport selection.
@@ -37,6 +39,41 @@ impl Transport {
             VALKEY_TRANSPORT_AUTO => Transport::Auto,
             VALKEY_TRANSPORT_UNIX => Transport::Unix,
             _ => Transport::Rdma,
+        }
+    }
+}
+
+/// Read routing preference for Valkey Cluster, Sentinel, and Master-Replica topologies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFrom {
+    Master,
+    MasterPreferred,
+    ReplicaPreferred,
+    Replica,
+    Any,
+    LowestLatency,
+}
+
+impl ReadFrom {
+    pub(crate) fn as_c_int(self) -> i32 {
+        match self {
+            ReadFrom::Master => VK_READ_FROM_MASTER,
+            ReadFrom::MasterPreferred => VK_READ_FROM_MASTER_PREFERRED,
+            ReadFrom::ReplicaPreferred => VK_READ_FROM_REPLICA_PREFERRED,
+            ReadFrom::Replica => VK_READ_FROM_REPLICA,
+            ReadFrom::Any => VK_READ_FROM_ANY,
+            ReadFrom::LowestLatency => VK_READ_FROM_LOWEST_LATENCY,
+        }
+    }
+
+    pub(crate) fn from_c_int(v: i32) -> Self {
+        match v {
+            VK_READ_FROM_MASTER_PREFERRED => ReadFrom::MasterPreferred,
+            VK_READ_FROM_REPLICA_PREFERRED => ReadFrom::ReplicaPreferred,
+            VK_READ_FROM_REPLICA => ReadFrom::Replica,
+            VK_READ_FROM_ANY => ReadFrom::Any,
+            VK_READ_FROM_LOWEST_LATENCY => ReadFrom::LowestLatency,
+            _ => ReadFrom::Master,
         }
     }
 }
@@ -327,6 +364,7 @@ pub struct RdmaOptions {
     pub rdma_port_offset: i32,
     pub tls: Option<TlsOptions>,
     pub credentials_provider: Option<CredentialsProvider>,
+    pub read_from: ReadFrom,
 }
 
 impl std::fmt::Debug for RdmaOptions {
@@ -355,6 +393,7 @@ impl std::fmt::Debug for RdmaOptions {
                 "credentials_provider",
                 &self.credentials_provider.as_ref().map(|_| "<fn>"),
             )
+            .field("read_from", &self.read_from)
             .finish()
     }
 }
@@ -389,6 +428,7 @@ impl RdmaOptions {
             rdma_port_offset: 0,
             tls: None,
             credentials_provider: None,
+            read_from: ReadFrom::Master,
         }
     }
 
@@ -512,6 +552,11 @@ impl RdmaOptions {
         F: Fn() -> Result<Credentials> + Send + Sync + 'static,
     {
         self.credentials_provider = Some(Arc::new(provider));
+        self
+    }
+
+    pub fn read_from(mut self, read_from: ReadFrom) -> Self {
+        self.read_from = read_from;
         self
     }
 }

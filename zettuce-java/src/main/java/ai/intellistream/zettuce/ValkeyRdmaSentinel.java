@@ -68,6 +68,34 @@ public final class ValkeyRdmaSentinel {
         }
     }
 
+    public static List<HostPort> resolveReplicas(String sentinelHost, int sentinelPort, String masterName, Duration timeout,
+            RdmaConnectionOptions.Transport transport, String username, String password, TlsOptions tls,
+            CredentialsProvider credentialsProvider) {
+        Preconditions.notEmpty(sentinelHost, "Sentinel host must not be empty");
+        Preconditions.notEmpty(masterName, "Master name must not be empty");
+        int timeoutMs = timeout != null ? Math.toIntExact(timeout.toMillis()) : 5000;
+        RdmaConnectionOptions.Transport effectiveTransport = transport != null ? transport
+                : RdmaConnectionOptions.Transport.AUTO;
+        try (Arena arena = Arena.ofConfined()) {
+            int maxReps = 64;
+            MemorySegment outReps = arena.allocate(RdmaEngineNative.ENDPOINT_SIZE * maxReps, 8L);
+            MemorySegment errBuf = arena.allocate(256);
+            int cnt = RdmaEngineNative.sentinelGetReplicasTls(sentinelHost, sentinelPort, masterName, timeoutMs,
+                    effectiveTransport.code(), username, password, tls, credentialsProvider, outReps, maxReps, errBuf, 256);
+            if (cnt < 0) {
+                throw new RdmaException("Sentinel replicas lookup failed (" + sentinelHost + ":" + sentinelPort + ", master="
+                        + masterName + "): " + errBuf.getString(0));
+            }
+            java.util.ArrayList<HostPort> list = new java.util.ArrayList<>(cnt);
+            for (int i = 0; i < cnt; i++) {
+                long off = i * RdmaEngineNative.ENDPOINT_SIZE;
+                list.add(new HostPort(outReps.getString(off + RdmaEngineNative.EP_OFF_HOST),
+                        outReps.get(ValueLayout.JAVA_INT, off + RdmaEngineNative.EP_OFF_PORT)));
+            }
+            return list;
+        }
+    }
+
     public static ValkeyRdmaConnection connectMaster(List<HostPort> sentinels, String masterName,
             RdmaConnectionOptions options) {
         return connectMaster(sentinels, masterName, options, null, null, null, null);

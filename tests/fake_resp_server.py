@@ -100,6 +100,7 @@ class _ConnState:
         self.subscribed_channels: set[bytes] = set()
         self.subscribed_patterns: set[bytes] = set()
         self.asking = False
+        self.readonly = False
         self.stall_read_until = 0.0
         self.stall_after_flush_ms = 0
         self.delayed_replies: List[Tuple[float, bytes, bool]] = []
@@ -264,7 +265,11 @@ class FakeRespServer:
         self.faults: List[FaultRule] = []
         self.next_conn_stall_ms: int = 0
         self.cluster_slots_table: Optional[List[Tuple[int, int, Optional[bytes], int]]] = None
+        self.cluster_slot_replicas: Dict[Tuple[int, int], List[Tuple[bytes, int]]] = {}
+        self.replica_of: Optional[Tuple[bytes, int]] = None
         self.sentinel_masters: Dict[bytes, Tuple[bytes, int]] = {}
+        self.sentinel_replicas: Dict[bytes, List[Tuple[bytes, int, bytes]]] = {}
+        self.info_replicas: List[Tuple[bytes, int]] = []
         self.last_asking_seen: int = 0
 
     def _wake(self) -> None:
@@ -364,7 +369,11 @@ class FakeRespServer:
             self.require_auth_pass = None
             self.next_conn_stall_ms = 0
             self.cluster_slots_table = None
+            self.cluster_slot_replicas.clear()
+            self.replica_of = None
             self.sentinel_masters.clear()
+            self.sentinel_replicas.clear()
+            self.info_replicas.clear()
             self.last_asking_seen = 0
         self._wake()
 
@@ -398,6 +407,41 @@ class FakeRespServer:
     def set_sentinel_master(self, name: bytes, host: bytes, port: int) -> None:
         with self._lock:
             self.sentinel_masters[name] = (host, port)
+
+    def set_sentinel_replicas(self, name: bytes, replicas: List[Tuple[bytes, int, bytes]]) -> None:
+        with self._lock:
+            self.sentinel_replicas[name] = list(replicas)
+
+    def set_cluster_slot_replicas(self, start: int, end: int, replicas: List[Tuple[bytes, int]]) -> None:
+        with self._lock:
+            self.cluster_slot_replicas[(start, end)] = list(replicas)
+
+    def set_replica_of(self, master: Optional[Tuple[bytes, int]]) -> None:
+        with self._lock:
+            self.replica_of = master
+
+    def set_info_replicas(self, replicas: List[Tuple[bytes, int]]) -> None:
+        with self._lock:
+            self.info_replicas = list(replicas)
+
+    def switch_sentinel_master(self, name: bytes, new_host: bytes, new_port: int) -> int:
+        with self._lock:
+            old = self.sentinel_masters.get(name, (b"127.0.0.1", 0))
+            self.sentinel_masters[name] = (new_host, new_port)
+            payload = (
+                name
+                + b" "
+                + old[0]
+                + b" "
+                + str(old[1]).encode("ascii")
+                + b" "
+                + new_host
+                + b" "
+                + str(new_port).encode("ascii")
+            )
+            delivered = self._publish_locked(b"+switch-master", payload, time.monotonic())
+        self._wake()
+        return delivered
 
     def get_db_value(self, key: bytes, db: int = 0) -> Any:
         with self._lock:
@@ -847,6 +891,7 @@ class FakeRespServer:
             st.watched_keys.clear()
             st.subscribed_channels.clear()
             st.subscribed_patterns.clear()
+            st.readonly = False
             return encode_simple("RESET")
 
         if cmd == "AUTH":
@@ -942,6 +987,34 @@ class FakeRespServer:
             st.asking = True
             self.last_asking_seen += 1
             return encode_simple("OK")
+
+        if cmd == "READONLY":
+            st.readonly = True
+            return encode_simple("OK")
+
+        if cmd == "READWRITE":
+            st.readonly = False
+            return encode_simple("OK")
+
+        if cmd == "INFO":
+            if self.replica_of is not None:
+                mhost = self.replica_of[0].decode("latin-1")
+                mport = self.replica_of[1]
+                body = f"# Replication\r\nrole:slave\r\nmaster_host:{mhost}\r\nmaster_port:{mport}\r\n"
+            else:
+                lines = ["# Replication", "role:master", f"connected_slaves:{len(self.info_replicas)}"]
+                for idx, (rh, rp) in enumerate(self.info_replicas):
+                    lines.append(f"slave{idx}:ip={rh.decode('latin-1')},port={rp},state=online,offset=1,lag=0")
+                body = "\r\n".join(lines) + "\r\n"
+            return encode_bulk(body.encode("ascii"))
+
+        if self.replica_of is not None:
+            if cmd in ("SET", "DEL", "INCR", "INCRBY", "DECR", "DECRBY", "HSET", "LPUSH", "FLUSHDB", "FLUSHALL"):
+                return encode_error("READONLY You can't write against a read only replica.")
+            if cmd in ("GET", "HGET", "LRANGE", "TTL", "PTTL") and not st.readonly:
+                mh = self.replica_of[0].decode("latin-1")
+                mp = self.replica_of[1]
+                return encode_error(f"MOVED 0 {mh}:{mp}")
 
         if cmd == "GET":
             if len(argv) != 2:
@@ -1208,22 +1281,7 @@ class FakeRespServer:
             if len(argv) != 3:
                 return encode_error("ERR wrong number of arguments for 'publish' command")
             ch, payload = argv[1], argv[2]
-            delivered = 0
-            for other in list(self._conns.values()):
-                if other.closed:
-                    continue
-                if ch in other.subscribed_channels:
-                    frame = [encode_bulk(b"message"), encode_bulk(ch), encode_bulk(payload)]
-                    other.queue_out(encode_push(frame) if other.resp_version == 3 else encode_array(frame))
-                    self._update_interest(other, now)
-                    delivered += 1
-                for pat in other.subscribed_patterns:
-                    if self._glob_match(pat, ch):
-                        frame = [encode_bulk(b"pmessage"), encode_bulk(pat), encode_bulk(ch), encode_bulk(payload)]
-                        other.queue_out(encode_push(frame) if other.resp_version == 3 else encode_array(frame))
-                        self._update_interest(other, now)
-                        delivered += 1
-            return encode_int(delivered)
+            return encode_int(self._publish_locked(ch, payload, now))
 
         if cmd == "CLUSTER":
             if len(argv) >= 2 and argv[1].decode("latin-1").upper() == "SLOTS":
@@ -1239,17 +1297,38 @@ class FakeRespServer:
                         b"$-1\r\n" if host_b is None else encode_bulk(host_b),
                         encode_int(port_i),
                     ])
-                    entries.append(encode_array([encode_int(start_slot), encode_int(end_slot), node_arr]))
+                    slot_items = [encode_int(start_slot), encode_int(end_slot), node_arr]
+                    for rhost_b, rport_i in self.cluster_slot_replicas.get((start_slot, end_slot), []):
+                        slot_items.append(encode_array([encode_bulk(rhost_b), encode_int(rport_i)]))
+                    entries.append(encode_array(slot_items))
                 return encode_array(entries)
             return encode_simple("OK")
 
         if cmd == "SENTINEL":
-            if len(argv) >= 3 and argv[1].decode("latin-1").upper() == "GET-MASTER-ADDR-BY-NAME":
-                name = argv[2]
-                info = self.sentinel_masters.get(name)
-                if info is None:
-                    return b"*-1\r\n"
-                return encode_array([encode_bulk(info[0]), encode_bulk(str(info[1]).encode("ascii"))])
+            if len(argv) >= 3:
+                sub = argv[1].decode("latin-1").upper()
+                if sub == "GET-MASTER-ADDR-BY-NAME":
+                    name = argv[2]
+                    info = self.sentinel_masters.get(name)
+                    if info is None:
+                        return b"*-1\r\n"
+                    return encode_array([encode_bulk(info[0]), encode_bulk(str(info[1]).encode("ascii"))])
+                if sub in ("REPLICAS", "SLAVES"):
+                    name = argv[2]
+                    reps = self.sentinel_replicas.get(name, [])
+                    out_reps = []
+                    for rhost, rport, rflags in reps:
+                        flag_parts = [p for p in rflags.split(b",") if p]
+                        link_status = b"err" if b"link_err" in flag_parts else b"ok"
+                        clean_flags = b",".join(p for p in flag_parts if p != b"link_err")
+                        out_reps.append(encode_array([
+                            encode_bulk(b"name"), encode_bulk(rhost + b":" + str(rport).encode("ascii")),
+                            encode_bulk(b"ip"), encode_bulk(rhost),
+                            encode_bulk(b"port"), encode_bulk(str(rport).encode("ascii")),
+                            encode_bulk(b"flags"), encode_bulk(clean_flags),
+                            encode_bulk(b"master-link-status"), encode_bulk(link_status),
+                        ]))
+                    return encode_array(out_reps)
             return encode_error("ERR unknown sentinel subcommand")
 
         if cmd == "FLUSHDB":
@@ -1271,6 +1350,24 @@ class FakeRespServer:
 
         return encode_error(f"ERR unknown command '{cmd}'")
 
+    def _publish_locked(self, ch: bytes, payload: bytes, now: float) -> int:
+        delivered = 0
+        for other in list(self._conns.values()):
+            if other.closed:
+                continue
+            if ch in other.subscribed_channels:
+                frame = [encode_bulk(b"message"), encode_bulk(ch), encode_bulk(payload)]
+                other.queue_out(encode_push(frame) if other.resp_version == 3 else encode_array(frame))
+                self._update_interest(other, now)
+                delivered += 1
+            for pat in other.subscribed_patterns:
+                if self._glob_match(pat, ch):
+                    frame = [encode_bulk(b"pmessage"), encode_bulk(pat), encode_bulk(ch), encode_bulk(payload)]
+                    other.queue_out(encode_push(frame) if other.resp_version == 3 else encode_array(frame))
+                    self._update_interest(other, now)
+                    delivered += 1
+        return delivered
+
     @staticmethod
     def _glob_match(pat: bytes, text: bytes) -> bool:
         import fnmatch
@@ -1289,6 +1386,11 @@ class FakeRespServer:
 
         if sub == "CLEAR_LOG":
             self.command_log.clear()
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "CLEAR_FAULTS":
+            self.faults.clear()
             st.queue_out(encode_simple("OK"))
             return
 
@@ -1435,6 +1537,75 @@ class FakeRespServer:
             # FAKE SET_SENTINEL_MASTER <name> <host> <port>
             if len(argv) >= 5:
                 self.sentinel_masters[argv[2]] = (argv[3], int(argv[4]))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "SET_SENTINEL_REPLICAS":
+            # FAKE SET_SENTINEL_REPLICAS <name> [host port flags ...]
+            if len(argv) >= 3:
+                reps: List[Tuple[bytes, int, bytes]] = []
+                i = 3
+                while i + 2 < len(argv):
+                    reps.append((argv[i], int(argv[i + 1]), argv[i + 2]))
+                    i += 3
+                self.sentinel_replicas[argv[2]] = reps
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "SWITCH_MASTER":
+            # FAKE SWITCH_MASTER <name> <new_host> <new_port>
+            if len(argv) >= 5:
+                name = argv[2]
+                old = self.sentinel_masters.get(name, (b"127.0.0.1", 0))
+                new_h, new_p = argv[3], int(argv[4])
+                self.sentinel_masters[name] = (new_h, new_p)
+                payload = (
+                    name
+                    + b" "
+                    + old[0]
+                    + b" "
+                    + str(old[1]).encode("ascii")
+                    + b" "
+                    + new_h
+                    + b" "
+                    + str(new_p).encode("ascii")
+                )
+                delivered = self._publish_locked(b"+switch-master", payload, now)
+                st.queue_out(encode_int(delivered))
+                return
+            st.queue_out(encode_error("ERR FAKE SWITCH_MASTER requires name new_host new_port"))
+            return
+
+        if sub == "SET_CLUSTER_SLOT_REPLICAS":
+            # FAKE SET_CLUSTER_SLOT_REPLICAS start end [host port ...]
+            if len(argv) >= 4:
+                s, e = int(argv[2]), int(argv[3])
+                reps_c: List[Tuple[bytes, int]] = []
+                i = 4
+                while i + 1 < len(argv):
+                    reps_c.append((argv[i], int(argv[i + 1])))
+                    i += 2
+                self.cluster_slot_replicas[(s, e)] = reps_c
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "SET_REPLICA":
+            # FAKE SET_REPLICA OFF | FAKE SET_REPLICA <master_host> <master_port>
+            if len(argv) >= 3 and argv[2].decode("latin-1").upper() == "OFF":
+                self.replica_of = None
+            elif len(argv) >= 4:
+                self.replica_of = (argv[2], int(argv[3]))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "SET_INFO_REPLICAS":
+            # FAKE SET_INFO_REPLICAS [host port ...]
+            ireps: List[Tuple[bytes, int]] = []
+            i = 2
+            while i + 1 < len(argv):
+                ireps.append((argv[i], int(argv[i + 1])))
+                i += 2
+            self.info_replicas = ireps
             st.queue_out(encode_simple("OK"))
             return
 

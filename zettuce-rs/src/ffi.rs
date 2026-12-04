@@ -58,6 +58,37 @@ pub const VK_TLS_VERSION_DEFAULT: i32 = 0;
 pub const VK_TLS_VERSION_1_2: i32 = 0x0303;
 pub const VK_TLS_VERSION_1_3: i32 = 0x0304;
 
+pub const VK_READ_FROM_MASTER: i32 = 0;
+pub const VK_READ_FROM_MASTER_PREFERRED: i32 = 1;
+pub const VK_READ_FROM_REPLICA_PREFERRED: i32 = 2;
+pub const VK_READ_FROM_REPLICA: i32 = 3;
+pub const VK_READ_FROM_ANY: i32 = 4;
+pub const VK_READ_FROM_LOWEST_LATENCY: i32 = 5;
+
+/// Exact 136-byte layout matching `valkey_rdma_endpoint_t` in `valkey_rdma_pubsub.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ValkeyRdmaEndpoint {
+    pub host: [c_char; 128],
+    pub port: i32,
+    pub flags: i32,
+}
+
+impl Default for ValkeyRdmaEndpoint {
+    fn default() -> Self {
+        Self {
+            host: [0; 128],
+            port: 0,
+            flags: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct valkey_rdma_sentinel_watcher_t {
+    _private: [u8; 0],
+}
+
 /// Exact 56-byte layout matching `valkey_rdma_tls_config_t` in `valkey_rdma_ffm.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +203,7 @@ const _: [(); 32] = [(); std::mem::size_of::<ValkeyRdmaReply>()];
 const _: [(); 48] = [(); std::mem::size_of::<ValkeyRdmaPubSubMsg>()];
 const _: [(); 80] = [(); std::mem::size_of::<ValkeyRdmaMetrics>()];
 const _: [(); 56] = [(); std::mem::size_of::<ValkeyRdmaTlsConfig>()];
+const _: [(); 136] = [(); std::mem::size_of::<ValkeyRdmaEndpoint>()];
 
 extern "C" {
     /* Library capability probing */
@@ -413,6 +445,11 @@ extern "C" {
         cluster: *mut valkey_rdma_cluster_t,
         policy: i32,
     ) -> i32;
+    pub fn valkey_rdma_cluster_set_read_from(
+        cluster: *mut valkey_rdma_cluster_t,
+        read_from: i32,
+    ) -> i32;
+    pub fn valkey_rdma_cluster_get_read_from(cluster: *mut valkey_rdma_cluster_t) -> i32;
     pub fn valkey_rdma_cluster_node_count(cluster: *mut valkey_rdma_cluster_t) -> i32;
     pub fn valkey_rdma_cluster_last_error(cluster: *mut valkey_rdma_cluster_t) -> *const c_char;
 
@@ -565,5 +602,57 @@ extern "C" {
         out_port: *mut i32,
         err_buf: *mut c_char,
         err_buf_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_sentinel_get_replicas_tls(
+        sentinel_host: *const c_char,
+        sentinel_port: i32,
+        master_name: *const c_char,
+        timeout_ms: i32,
+        transport: i32,
+        username: *const c_char,
+        password: *const c_char,
+        tls_cfg: *const ValkeyRdmaTlsConfig,
+        cred_cb: Option<ValkeyRdmaCredCb>,
+        cred_ctx: *mut c_void,
+        out_replicas: *mut ValkeyRdmaEndpoint,
+        max_replicas: i32,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> i32;
+
+    pub fn valkey_rdma_sentinel_watcher_start(
+        sentinel_endpoints: *const c_char,
+        master_name: *const c_char,
+        poll_interval_ms: i32,
+        connect_timeout_ms: i32,
+        io_timeout_ms: i32,
+        transport: i32,
+        username: *const c_char,
+        password: *const c_char,
+        tls_cfg: *const ValkeyRdmaTlsConfig,
+        cred_cb: Option<ValkeyRdmaCredCb>,
+        cred_ctx: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> *mut valkey_rdma_sentinel_watcher_t;
+
+    pub fn valkey_rdma_sentinel_watcher_stop(watcher: *mut valkey_rdma_sentinel_watcher_t);
+    pub fn valkey_rdma_sentinel_watcher_generation(
+        watcher: *const valkey_rdma_sentinel_watcher_t,
+    ) -> u64;
+    pub fn valkey_rdma_sentinel_watcher_get_master(
+        watcher: *mut valkey_rdma_sentinel_watcher_t,
+        out_host: *mut c_char,
+        out_host_len: u32,
+        out_port: *mut i32,
+    ) -> i32;
+    pub fn valkey_rdma_sentinel_watcher_get_replicas(
+        watcher: *mut valkey_rdma_sentinel_watcher_t,
+        out_replicas: *mut ValkeyRdmaEndpoint,
+        max_replicas: i32,
+    ) -> i32;
+    pub fn valkey_rdma_sentinel_watcher_refresh(
+        watcher: *mut valkey_rdma_sentinel_watcher_t,
     ) -> i32;
 }

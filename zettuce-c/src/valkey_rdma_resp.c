@@ -176,6 +176,7 @@ struct valkey_rdma_engine {
     int32_t resp_version;
     char *client_name;
     size_t client_name_len;
+    int32_t readonly_mode;
     int32_t in_transaction;
     int32_t has_watch;
     int32_t subscribed_std;   /* SUBSCRIBE / PSUBSCRIBE */
@@ -1753,6 +1754,18 @@ static int32_t replay_session_state(valkey_rdma_engine_t *eng) {
             return VALKEY_RDMA_FFM_ERR;
         }
     }
+    /* 5. READONLY (for Cluster replica connections) */
+    if (eng->readonly_mode) {
+        const void *argv[1] = {"READONLY"};
+        uint32_t lens[1] = {8};
+        int32_t rc = exec_raw_no_sniff(eng, 1, argv, lens, &rep);
+        if (rc != VALKEY_RDMA_FFM_OK || rep.type == VK_REPLY_ERROR) {
+            if (rc == VALKEY_RDMA_FFM_OK && rep.type == VK_REPLY_ERROR) {
+                eng_set_error(eng, "READONLY replay failed: %.*s", (int)rep.str_len, (const char *)rep.ptr);
+            }
+            return VALKEY_RDMA_FFM_ERR;
+        }
+    }
     return VALKEY_RDMA_FFM_OK;
 }
 
@@ -2065,6 +2078,12 @@ int32_t valkey_rdma_engine_set_client_name(valkey_rdma_engine_t *eng, const char
         eng_set_error(eng, "out of memory storing client name");
         return VALKEY_RDMA_FFM_ERR;
     }
+    return VALKEY_RDMA_FFM_OK;
+}
+
+int32_t valkey_rdma_engine_set_readonly(valkey_rdma_engine_t *eng, int32_t readonly) {
+    if (!eng) return VALKEY_RDMA_FFM_ERR;
+    eng->readonly_mode = readonly ? 1 : 0;
     return VALKEY_RDMA_FFM_OK;
 }
 

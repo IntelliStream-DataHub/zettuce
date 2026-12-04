@@ -52,6 +52,7 @@ public class ZettuceAccuracyTests {
         testPhase7ClientBugs();
         testPhase8Performance();
         testPhase1TlsAndCredentialRotation();
+        testPhase2ReadFromAndLiveSentinelFailover();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -1882,6 +1883,164 @@ public class ZettuceAccuracyTests {
             }
         }
         System.out.println("  [PASS] testPhase1TlsAndCredentialRotation (Native OpenSSL + JSSE TLS/mTLS, Cluster, Sentinel, CredentialsProvider)");
+    }
+
+    private static void testPhase2ReadFromAndLiveSentinelFailover() throws Exception {
+        int[] pm1Box = new int[1], pm2Box = new int[1], pr1Box = new int[1], pr2Box = new int[1], psBox = new int[1];
+        Process srvM1 = startFakeRespServer(pm1Box);
+        Process srvM2 = startFakeRespServer(pm2Box);
+        Process srvR1 = startFakeRespServer(pr1Box);
+        Process srvR2 = startFakeRespServer(pr2Box);
+        Process srvS = startFakeRespServer(psBox);
+        int pm1 = pm1Box[0], pm2 = pm2Box[0], pr1 = pr1Box[0], pr2 = pr2Box[0], ps = psBox[0];
+        try {
+            RdmaConnectionOptions tcpOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(3))
+                    .build();
+            try (ValkeyRdmaConnection ctlM1 = Zettuce.connect("127.0.0.1", pm1, tcpOpts);
+                 ValkeyRdmaConnection ctlM2 = Zettuce.connect("127.0.0.1", pm2, tcpOpts);
+                 ValkeyRdmaConnection ctlR1 = Zettuce.connect("127.0.0.1", pr1, tcpOpts);
+                 ValkeyRdmaConnection ctlR2 = Zettuce.connect("127.0.0.1", pr2, tcpOpts);
+                 ValkeyRdmaConnection ctlS = Zettuce.connect("127.0.0.1", ps, tcpOpts)) {
+
+                ctlM1.set("rf:k", "from-m1");
+                ctlM2.set("rf:k", "from-m2");
+                ctlR1.set("rf:k", "from-r1");
+                ctlR2.set("rf:k", "from-r2");
+
+                // 1. Standalone Master-Replica pool via INFO REPLICATION discovery (works in both native + pure-Java fallback!)
+                ctlM1.execute("FAKE", "SET_INFO_REPLICAS", "127.0.0.1", Integer.toString(pr1), "127.0.0.1", Integer.toString(pr2));
+                RdmaConnectionOptions mrOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .readFrom(ReadFrom.REPLICA_PREFERRED)
+                        .ioTimeout(Duration.ofSeconds(3))
+                        .build();
+                try (ValkeyRdmaMasterReplicaPool mrPool = ValkeyRdmaMasterReplicaPool.discoverFromMaster("127.0.0.1", pm1, mrOpts, 2)) {
+                    check("MasterReplica discovered 2 replicas", mrPool.replicas().size() == 2);
+                    int sawR1 = 0, sawR2 = 0;
+                    for (int i = 0; i < 6; i++) {
+                        String v = mrPool.get("rf:k");
+                        if ("from-r1".equals(v)) sawR1++;
+                        else if ("from-r2".equals(v)) sawR2++;
+                    }
+                    check("MasterReplica REPLICA_PREFERRED balanced across r1 & r2", sawR1 >= 2 && sawR2 >= 2);
+                    mrPool.set("mr:w", "on-m1");
+                    check("MasterReplica write landed on m1", "on-m1".equals(ctlM1.get("mr:w")));
+                }
+
+                // Regression: strict ReadFrom.REPLICA with 1 dead + 1 healthy replica retries remaining replica (never master)
+                int deadRepPort;
+                try (java.net.ServerSocket ss = new java.net.ServerSocket(0)) {
+                    deadRepPort = ss.getLocalPort();
+                }
+                RdmaConnectionOptions strictRepOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .readFrom(ReadFrom.REPLICA)
+                        .connectTimeout(Duration.ofMillis(500))
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .build();
+                try (ValkeyRdmaMasterReplicaPool strictRepPool = new ValkeyRdmaMasterReplicaPool(
+                        new ValkeyRdmaSentinel.HostPort("127.0.0.1", pm1),
+                        List.of(new ValkeyRdmaSentinel.HostPort("127.0.0.1", deadRepPort),
+                                new ValkeyRdmaSentinel.HostPort("127.0.0.1", pr1)),
+                        strictRepOpts, 2)) {
+                    for (int i = 0; i < 6; i++) {
+                        check("strict REPLICA with 1 dead + 1 live replica succeeded on r1 #" + i,
+                                "from-r1".equals(strictRepPool.get("rf:k")));
+                    }
+                }
+
+                // 2. Native Cluster ReadFrom + Live Sentinel Failover Pool
+                if (Zettuce.isNativeAvailable()) {
+                    ctlM1.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", Integer.toString(pm1));
+                    ctlM1.execute("FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383",
+                            "127.0.0.1", Integer.toString(pr1), "127.0.0.1", Integer.toString(pr2));
+                    ctlR1.execute("FAKE", "SET_REPLICA", "127.0.0.1", Integer.toString(pm1));
+                    ctlR2.execute("FAKE", "SET_REPLICA", "127.0.0.1", Integer.toString(pm1));
+
+                    try (ValkeyRdmaClusterClient cl = ValkeyRdmaClusterClient.connect("127.0.0.1", pm1, mrOpts)) {
+                        check("Cluster initial ReadFrom == REPLICA_PREFERRED", cl.getReadFrom() == ReadFrom.REPLICA_PREFERRED);
+                        int sawR1 = 0, sawR2 = 0;
+                        for (int i = 0; i < 6; i++) {
+                            String v = cl.get("rf:k");
+                            if ("from-r1".equals(v)) sawR1++;
+                            else if ("from-r2".equals(v)) sawR2++;
+                        }
+                        check("Cluster REPLICA_PREFERRED balanced across r1 & r2", sawR1 >= 2 && sawR2 >= 2);
+                        check("Cluster write routes to master", "OK".equals(cl.set("cl:w", "m1-ok")));
+                        check("Cluster write landed on m1", "m1-ok".equals(ctlM1.get("cl:w")));
+
+                        cl.setReadFrom(ReadFrom.MASTER);
+                        check("Cluster MASTER reads from m1", "from-m1".equals(cl.get("rf:k")));
+                    }
+
+                    // Clear replica role enforcement for standalone Sentinel replica read
+                    ctlR1.execute("FAKE", "SET_REPLICA", "OFF");
+                    ctlS.execute("FAKE", "SET_SENTINEL_MASTER", "jmaster", "127.0.0.1", Integer.toString(pm1));
+                    ctlS.execute("FAKE", "SET_SENTINEL_REPLICAS", "jmaster",
+                            "127.0.0.1", Integer.toString(pr1), "slave",
+                            "127.0.0.1", "6398", "slave,s_down");
+
+                    try (ValkeyRdmaSentinelPool sp = new ValkeyRdmaSentinelPool(
+                            List.of(new ValkeyRdmaSentinel.HostPort("127.0.0.1", ps)),
+                            "jmaster", Duration.ofMillis(500), mrOpts, 2, 2,
+                            Duration.ofSeconds(3), Duration.ofSeconds(30), null, null, null, null)) {
+                        check("SentinelPool initial master == pm1", sp.currentMaster().port() == pm1);
+                        check("SentinelPool filtered unhealthy replica", sp.replicas().size() == 1 && sp.replicas().get(0).port() == pr1);
+                        check("SentinelPool REPLICA_PREFERRED reads from r1", "from-r1".equals(sp.get("rf:k")));
+                        sp.set("sp:before", "v1");
+                        check("SentinelPool write before failover landed on m1", "v1".equals(ctlM1.get("sp:before")));
+
+                        // Trigger live +switch-master promotion from m1 -> m2
+                        Thread.sleep(80);
+                        ctlS.execute("FAKE", "SWITCH_MASTER", "jmaster", "127.0.0.1", Integer.toString(pm2));
+                        long deadline = System.currentTimeMillis() + 3000;
+                        while (System.currentTimeMillis() < deadline && sp.currentMaster().port() != pm2) {
+                            Thread.sleep(15);
+                        }
+                        check("SentinelPool switched master live to pm2", sp.currentMaster().port() == pm2);
+                        sp.set("sp:after", "v2");
+                        check("SentinelPool write after failover landed on m2", "v2".equals(ctlM2.get("sp:after")));
+
+                        // Regression: withMaster() retries after READONLY error when old master is demoted silently
+                        ctlM2.execute("FAKE", "SET_REPLICA", "127.0.0.1", Integer.toString(pm1));
+                        ctlS.execute("FAKE", "SET_SENTINEL_MASTER", "jmaster", "127.0.0.1", Integer.toString(pm1));
+                        sp.set("sp:ro-retry", "v3");
+                        check("SentinelPool withMaster retried READONLY onto m1", "v3".equals(ctlM1.get("sp:ro-retry")));
+                        ctlM2.execute("FAKE", "SET_REPLICA", "OFF");
+                    }
+
+                    // Regression: borrowForRead() under ReadFrom.MASTER must NOT fall back to a replica on pool exhaustion
+                    RdmaConnectionOptions masterOnlyOpts = RdmaConnectionOptions.builder()
+                            .transport(RdmaConnectionOptions.Transport.TCP)
+                            .readFrom(ReadFrom.MASTER)
+                            .ioTimeout(Duration.ofSeconds(3))
+                            .build();
+                    try (ValkeyRdmaSentinelPool strictMasterPool = new ValkeyRdmaSentinelPool(
+                            List.of(new ValkeyRdmaSentinel.HostPort("127.0.0.1", ps)),
+                            "jmaster", Duration.ofSeconds(10), masterOnlyOpts, 1, 1,
+                            Duration.ofMillis(120), Duration.ofSeconds(30), null, null, null, null)) {
+                        try (ValkeyRdmaConnection held = strictMasterPool.borrowMaster()) {
+                            boolean threw = false;
+                            try (ValkeyRdmaConnection unexpected = strictMasterPool.borrowForRead()) {
+                                // should not succeed via replica fallback
+                            } catch (RdmaException expected) {
+                                threw = true;
+                            }
+                            check("SentinelPool borrowForRead under ReadFrom.MASTER never falls back to replica", threw);
+                        }
+                    }
+                }
+            }
+        } finally {
+            stopServer(srvM1);
+            stopServer(srvM2);
+            stopServer(srvR1);
+            stopServer(srvR2);
+            stopServer(srvS);
+        }
+        System.out.println("  [PASS] testPhase2ReadFromAndLiveSentinelFailover (Cluster ReadFrom, MasterReplica INFO, SentinelPool +switch-master)");
     }
 
     private static void check(String name, boolean cond) {

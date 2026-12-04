@@ -209,6 +209,9 @@ int32_t valkey_rdma_engine_set_resp_version(valkey_rdma_engine_t *eng, int32_t p
 /* Configure client name replayed via CLIENT SETNAME on reconnect. */
 int32_t valkey_rdma_engine_set_client_name(valkey_rdma_engine_t *eng, const char *client_name);
 
+/* Configure Cluster replica READONLY mode replayed automatically on reconnect (REPL-1). */
+int32_t valkey_rdma_engine_set_readonly(valkey_rdma_engine_t *eng, int32_t readonly);
+
 /* Configure retry policy (VK_RETRY_*), max retries, and exponential backoff base (ms). */
 int32_t valkey_rdma_engine_set_retry_policy(valkey_rdma_engine_t *eng,
                                             int32_t policy,

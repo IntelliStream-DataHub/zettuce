@@ -42,6 +42,7 @@
 
 static const char *ENGINE_CAPSULE_NAME = "zettuce.engine";
 static const char *CLUSTER_CAPSULE_NAME = "zettuce.cluster";
+static const char *WATCHER_CAPSULE_NAME = "zettuce.sentinel_watcher";
 
 static PyObject *RdmaError = NULL;
 static PyObject *ValkeyCommandError = NULL;
@@ -2480,6 +2481,360 @@ static PyObject *py_cluster_connect_ex(PyObject *self, PyObject *const *args, Py
     return wrap_cluster_capsule(cl);
 }
 
+typedef struct py_watcher_guard {
+    pthread_mutex_t mu;
+    valkey_rdma_sentinel_watcher_t *w;
+    PyObject *cred_cb;
+    int active_calls;
+    int closing;
+    int destroyed;
+    int refs;
+} py_watcher_guard_t;
+
+static void watcher_capsule_destructor(PyObject *cap) {
+    py_watcher_guard_t *g = (py_watcher_guard_t *)PyCapsule_GetPointer(cap, WATCHER_CAPSULE_NAME);
+    if (!g) return;
+    valkey_rdma_sentinel_watcher_t *to_stop = NULL;
+    int free_guard = 0;
+    pthread_mutex_lock(&g->mu);
+    g->closing = 1;
+    if (g->active_calls == 0 && !g->destroyed && g->w != NULL) {
+        to_stop = g->w;
+        g->w = NULL;
+        g->destroyed = 1;
+    }
+    if (--g->refs == 0) {
+        free_guard = 1;
+    }
+    pthread_mutex_unlock(&g->mu);
+    if (to_stop != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        valkey_rdma_sentinel_watcher_stop(to_stop);
+        Py_END_ALLOW_THREADS
+        PyObject *old_cb = NULL;
+        pthread_mutex_lock(&g->mu);
+        old_cb = g->cred_cb;
+        g->cred_cb = NULL;
+        pthread_mutex_unlock(&g->mu);
+        Py_XDECREF(old_cb);
+    }
+    if (free_guard) {
+        Py_XDECREF(g->cred_cb);
+        g->cred_cb = NULL;
+        pthread_mutex_destroy(&g->mu);
+        free(g);
+    }
+}
+
+static PyObject *wrap_watcher_capsule(valkey_rdma_sentinel_watcher_t *w, PyObject *cred_cb) {
+    py_watcher_guard_t *g = (py_watcher_guard_t *)calloc(1, sizeof(*g));
+    if (!g) {
+        Py_BEGIN_ALLOW_THREADS
+        valkey_rdma_sentinel_watcher_stop(w);
+        Py_END_ALLOW_THREADS
+        Py_XDECREF(cred_cb);
+        return PyErr_NoMemory();
+    }
+    pthread_mutex_init(&g->mu, NULL);
+    g->w = w;
+    g->cred_cb = cred_cb;
+    g->refs = 1;
+    PyObject *cap = PyCapsule_New(g, WATCHER_CAPSULE_NAME, watcher_capsule_destructor);
+    if (!cap) {
+        Py_BEGIN_ALLOW_THREADS
+        valkey_rdma_sentinel_watcher_stop(w);
+        Py_END_ALLOW_THREADS
+        Py_XDECREF(cred_cb);
+        pthread_mutex_destroy(&g->mu);
+        free(g);
+        return NULL;
+    }
+    return cap;
+}
+
+static valkey_rdma_sentinel_watcher_t *watcher_acquire(PyObject *cap, py_watcher_guard_t **out_g) {
+    *out_g = NULL;
+    if (!PyCapsule_IsValid(cap, WATCHER_CAPSULE_NAME)) {
+        PyErr_SetString(RdmaError, "Sentinel watcher is closed or invalid");
+        return NULL;
+    }
+    py_watcher_guard_t *g = (py_watcher_guard_t *)PyCapsule_GetPointer(cap, WATCHER_CAPSULE_NAME);
+    if (!g) {
+        PyErr_SetString(RdmaError, "Sentinel watcher is closed");
+        return NULL;
+    }
+    pthread_mutex_lock(&g->mu);
+    if (g->closing || g->destroyed || g->w == NULL) {
+        pthread_mutex_unlock(&g->mu);
+        PyErr_SetString(RdmaError, "Sentinel watcher is closed");
+        return NULL;
+    }
+    g->active_calls++;
+    g->refs++;
+    valkey_rdma_sentinel_watcher_t *w = g->w;
+    pthread_mutex_unlock(&g->mu);
+    *out_g = g;
+    return w;
+}
+
+static void watcher_release(py_watcher_guard_t *g) {
+    if (!g) return;
+    valkey_rdma_sentinel_watcher_t *to_stop = NULL;
+    int free_guard = 0;
+    pthread_mutex_lock(&g->mu);
+    g->active_calls--;
+    if (g->closing && g->active_calls == 0 && !g->destroyed && g->w != NULL) {
+        to_stop = g->w;
+        g->w = NULL;
+        g->destroyed = 1;
+    }
+    if (--g->refs == 0) {
+        free_guard = 1;
+    }
+    pthread_mutex_unlock(&g->mu);
+    if (to_stop != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        valkey_rdma_sentinel_watcher_stop(to_stop);
+        Py_END_ALLOW_THREADS
+        PyObject *old_cb = NULL;
+        pthread_mutex_lock(&g->mu);
+        old_cb = g->cred_cb;
+        g->cred_cb = NULL;
+        pthread_mutex_unlock(&g->mu);
+        Py_XDECREF(old_cb);
+    }
+    if (free_guard) {
+        Py_XDECREF(g->cred_cb);
+        g->cred_cb = NULL;
+        pthread_mutex_destroy(&g->mu);
+        free(g);
+    }
+}
+
+static PyObject *py_cluster_set_read_from(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "cluster_set_read_from(cl, read_from)");
+        return NULL;
+    }
+    int32_t rf = (int32_t)PyLong_AsLong(args[1]);
+    if (PyErr_Occurred()) return NULL;
+    py_cluster_guard_t *g = NULL;
+    valkey_rdma_cluster_t *cl = cluster_acquire(args[0], &g);
+    if (!cl) return NULL;
+    int32_t rc = valkey_rdma_cluster_set_read_from(cl, rf);
+    cluster_release(g);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_SetString(PyExc_ValueError, "invalid cluster read_from policy");
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_cluster_get_read_from(PyObject *self, PyObject *cap) {
+    (void)self;
+    py_cluster_guard_t *g = NULL;
+    valkey_rdma_cluster_t *cl = cluster_acquire(cap, &g);
+    if (!cl) return NULL;
+    int32_t rf = valkey_rdma_cluster_get_read_from(cl);
+    cluster_release(g);
+    return PyLong_FromLong(rf);
+}
+
+static PyObject *py_endpoints_to_list(const valkey_rdma_endpoint_t *eps, int32_t count) {
+    PyObject *lst = PyList_New(count > 0 ? count : 0);
+    if (!lst) return NULL;
+    for (int32_t i = 0; i < count; i++) {
+        PyObject *tup = Py_BuildValue("(si)", eps[i].host, (int)eps[i].port);
+        if (!tup) {
+            Py_DECREF(lst);
+            return NULL;
+        }
+        PyList_SET_ITEM(lst, i, tup);
+    }
+    return lst;
+}
+
+static PyObject *py_sentinel_get_replicas_tls(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 9) {
+        PyErr_SetString(PyExc_TypeError,
+                        "sentinel_get_replicas_tls(host, port, master_name, timeout_ms, transport, username, password, tls, cred_cb)");
+        return NULL;
+    }
+    const char *host = extract_cstr_no_nul(args[0], "host");
+    if (!host) return NULL;
+    int32_t port = (int32_t)PyLong_AsLong(args[1]);
+    const char *master_name = extract_cstr_no_nul(args[2], "master_name");
+    if (!master_name) return NULL;
+    int32_t timeout_ms = (int32_t)PyLong_AsLong(args[3]);
+    int32_t transport = (int32_t)PyLong_AsLong(args[4]);
+    const char *username = (args[5] == Py_None) ? NULL : extract_cstr_no_nul(args[5], "username");
+    if (args[5] != Py_None && !username) return NULL;
+    const char *password = (args[6] == Py_None) ? NULL : extract_cstr_no_nul(args[6], "password");
+    if (args[6] != Py_None && !password) return NULL;
+    valkey_rdma_tls_config_t tls_cfg;
+    int tls_enabled = 0;
+    if (parse_tls_tuple(args[7], &tls_cfg, &tls_enabled) != 0) return NULL;
+    PyObject *cred_cb = (args[8] == Py_None) ? NULL : args[8];
+    if (cred_cb && !PyCallable_Check(cred_cb)) {
+        PyErr_SetString(PyExc_TypeError, "credentials_provider must be callable or None");
+        return NULL;
+    }
+    if (PyErr_Occurred()) return NULL;
+
+    valkey_rdma_endpoint_t reps[64];
+    char err_buf[256] = {0};
+    if (cred_cb) Py_INCREF(cred_cb);
+    int32_t cnt;
+    Py_BEGIN_ALLOW_THREADS
+    cnt = valkey_rdma_sentinel_get_replicas_tls(host, port, master_name, timeout_ms, transport,
+                                                username, password, tls_enabled ? &tls_cfg : NULL,
+                                                cred_cb ? py_cred_trampoline : NULL, cred_cb,
+                                                reps, 64, err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+    Py_XDECREF(cred_cb);
+    if (cnt < 0) {
+        PyErr_Format(RdmaError, "Sentinel replicas lookup failed: %s", err_buf);
+        return NULL;
+    }
+    return py_endpoints_to_list(reps, cnt);
+}
+
+static PyObject *py_sentinel_watcher_start(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 10) {
+        PyErr_SetString(PyExc_TypeError,
+                        "sentinel_watcher_start(endpoints, master_name, poll_ms, connect_ms, io_ms, transport, user, pass, tls, cred_cb)");
+        return NULL;
+    }
+    const char *eps = extract_cstr_no_nul(args[0], "sentinel_endpoints");
+    if (!eps) return NULL;
+    const char *master_name = extract_cstr_no_nul(args[1], "master_name");
+    if (!master_name) return NULL;
+    int32_t poll_ms = (int32_t)PyLong_AsLong(args[2]);
+    int32_t conn_ms = (int32_t)PyLong_AsLong(args[3]);
+    int32_t io_ms = (int32_t)PyLong_AsLong(args[4]);
+    int32_t transport = (int32_t)PyLong_AsLong(args[5]);
+    const char *username = (args[6] == Py_None) ? NULL : extract_cstr_no_nul(args[6], "username");
+    if (args[6] != Py_None && !username) return NULL;
+    const char *password = (args[7] == Py_None) ? NULL : extract_cstr_no_nul(args[7], "password");
+    if (args[7] != Py_None && !password) return NULL;
+    valkey_rdma_tls_config_t tls_cfg;
+    int tls_enabled = 0;
+    if (parse_tls_tuple(args[8], &tls_cfg, &tls_enabled) != 0) return NULL;
+    PyObject *cred_cb = (args[9] == Py_None) ? NULL : args[9];
+    if (cred_cb && !PyCallable_Check(cred_cb)) {
+        PyErr_SetString(PyExc_TypeError, "credentials_provider must be callable or None");
+        return NULL;
+    }
+    if (PyErr_Occurred()) return NULL;
+
+    char err_buf[256] = {0};
+    valkey_rdma_sentinel_watcher_t *w = NULL;
+    if (cred_cb) Py_INCREF(cred_cb);
+    Py_BEGIN_ALLOW_THREADS
+    w = valkey_rdma_sentinel_watcher_start(eps, master_name, poll_ms, conn_ms, io_ms, transport,
+                                           username, password, tls_enabled ? &tls_cfg : NULL,
+                                           cred_cb ? py_cred_trampoline : NULL, cred_cb,
+                                           err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+    if (!w) {
+        Py_XDECREF(cred_cb);
+        PyErr_Format(RdmaError, "Sentinel watcher start failed: %s", err_buf);
+        return NULL;
+    }
+    return wrap_watcher_capsule(w, cred_cb);
+}
+
+static PyObject *py_sentinel_watcher_stop(PyObject *self, PyObject *cap) {
+    (void)self;
+    if (PyCapsule_IsValid(cap, WATCHER_CAPSULE_NAME)) {
+        py_watcher_guard_t *g = (py_watcher_guard_t *)PyCapsule_GetPointer(cap, WATCHER_CAPSULE_NAME);
+        if (g) {
+            valkey_rdma_sentinel_watcher_t *to_stop = NULL;
+            pthread_mutex_lock(&g->mu);
+            g->closing = 1;
+            if (g->active_calls == 0 && !g->destroyed && g->w != NULL) {
+                to_stop = g->w;
+                g->w = NULL;
+                g->destroyed = 1;
+            }
+            pthread_mutex_unlock(&g->mu);
+            if (to_stop != NULL) {
+                Py_BEGIN_ALLOW_THREADS
+                valkey_rdma_sentinel_watcher_stop(to_stop);
+                Py_END_ALLOW_THREADS
+                PyObject *old_cb = NULL;
+                pthread_mutex_lock(&g->mu);
+                old_cb = g->cred_cb;
+                g->cred_cb = NULL;
+                pthread_mutex_unlock(&g->mu);
+                Py_XDECREF(old_cb);
+            }
+        }
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_sentinel_watcher_generation(PyObject *self, PyObject *cap) {
+    (void)self;
+    py_watcher_guard_t *g = NULL;
+    valkey_rdma_sentinel_watcher_t *w = watcher_acquire(cap, &g);
+    if (!w) return NULL;
+    uint64_t gen = valkey_rdma_sentinel_watcher_generation(w);
+    watcher_release(g);
+    return PyLong_FromUnsignedLongLong((unsigned long long)gen);
+}
+
+static PyObject *py_sentinel_watcher_get_master(PyObject *self, PyObject *cap) {
+    (void)self;
+    py_watcher_guard_t *g = NULL;
+    valkey_rdma_sentinel_watcher_t *w = watcher_acquire(cap, &g);
+    if (!w) return NULL;
+    char host[128] = {0};
+    int32_t port = 0;
+    int32_t rc = valkey_rdma_sentinel_watcher_get_master(w, host, (uint32_t)sizeof(host), &port);
+    watcher_release(g);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_SetString(RdmaError, "Sentinel watcher has no active master");
+        return NULL;
+    }
+    return Py_BuildValue("(si)", host, (int)port);
+}
+
+static PyObject *py_sentinel_watcher_get_replicas(PyObject *self, PyObject *cap) {
+    (void)self;
+    py_watcher_guard_t *g = NULL;
+    valkey_rdma_sentinel_watcher_t *w = watcher_acquire(cap, &g);
+    if (!w) return NULL;
+    valkey_rdma_endpoint_t reps[64];
+    int32_t cnt = valkey_rdma_sentinel_watcher_get_replicas(w, reps, 64);
+    watcher_release(g);
+    if (cnt < 0) {
+        PyErr_SetString(RdmaError, "Sentinel watcher get_replicas failed");
+        return NULL;
+    }
+    return py_endpoints_to_list(reps, cnt);
+}
+
+static PyObject *py_sentinel_watcher_refresh(PyObject *self, PyObject *cap) {
+    (void)self;
+    py_watcher_guard_t *g = NULL;
+    valkey_rdma_sentinel_watcher_t *w = watcher_acquire(cap, &g);
+    if (!w) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_sentinel_watcher_refresh(w);
+    Py_END_ALLOW_THREADS
+    watcher_release(g);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_SetString(RdmaError, "Sentinel watcher refresh failed");
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_pubsub_ssubscribe(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 2) { PyErr_SetString(PyExc_TypeError, "pubsub_ssubscribe(eng, channel)"); return NULL; }
@@ -2585,9 +2940,11 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"cluster_connect_tls", FASTCALL_CAST(py_cluster_connect_tls), METH_FASTCALL, "Connect multi-seed Valkey Cluster client with TLS/cred_cb."},
     {"cluster_close", py_cluster_close, METH_O, "Close a C Valkey Cluster RDMA client."},
     {"cluster_interrupt", py_cluster_interrupt, METH_O, "Interrupt active node calls on a C Valkey Cluster client."},
-    {"cluster_node_count", py_cluster_node_count, METH_O, "Return active cluster master node count."},
+    {"cluster_node_count", py_cluster_node_count, METH_O, "Return active cluster node count (masters and replicas)."},
     {"cluster_refresh_slots", py_cluster_refresh_slots, METH_O, "Refresh CLUSTER SLOTS topology."},
     {"cluster_set_retry_policy", FASTCALL_CAST(py_cluster_set_retry_policy), METH_FASTCALL, "Set cluster retry safety policy."},
+    {"cluster_set_read_from", FASTCALL_CAST(py_cluster_set_read_from), METH_FASTCALL, "Set cluster ReadFrom routing policy."},
+    {"cluster_get_read_from", py_cluster_get_read_from, METH_O, "Get cluster ReadFrom routing policy."},
     {"cluster_get", FASTCALL_CAST(py_cluster_get), METH_FASTCALL, "Execute cluster-routed GET with MOVED/ASK."},
     {"cluster_set", FASTCALL_CAST(py_cluster_set), METH_FASTCALL, "Execute cluster-routed SET with MOVED/ASK."},
     {"cluster_del", FASTCALL_CAST(py_cluster_del), METH_FASTCALL, "Execute cluster-routed DEL with MOVED/ASK."},
@@ -2604,6 +2961,13 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"sentinel_get_master", FASTCALL_CAST(py_sentinel_get_master), METH_FASTCALL, "Resolve master from Valkey Sentinel."},
     {"sentinel_get_master_ex", FASTCALL_CAST(py_sentinel_get_master_ex), METH_FASTCALL, "Resolve master from Valkey Sentinel with transport and auth."},
     {"sentinel_get_master_tls", FASTCALL_CAST(py_sentinel_get_master_tls), METH_FASTCALL, "Resolve master from Valkey Sentinel with TLS and cred_cb."},
+    {"sentinel_get_replicas_tls", FASTCALL_CAST(py_sentinel_get_replicas_tls), METH_FASTCALL, "Resolve online replicas from Valkey Sentinel."},
+    {"sentinel_watcher_start", FASTCALL_CAST(py_sentinel_watcher_start), METH_FASTCALL, "Start background live Sentinel watcher."},
+    {"sentinel_watcher_stop", py_sentinel_watcher_stop, METH_O, "Stop background live Sentinel watcher."},
+    {"sentinel_watcher_generation", py_sentinel_watcher_generation, METH_O, "Get atomic Sentinel watcher topology generation."},
+    {"sentinel_watcher_get_master", py_sentinel_watcher_get_master, METH_O, "Get current Sentinel watcher master (host, port)."},
+    {"sentinel_watcher_get_replicas", py_sentinel_watcher_get_replicas, METH_O, "Get current Sentinel watcher online replicas."},
+    {"sentinel_watcher_refresh", py_sentinel_watcher_refresh, METH_O, "Refresh Sentinel watcher topology synchronously."},
     {NULL, NULL, 0, NULL},
 };
 
@@ -2673,6 +3037,12 @@ PyMODINIT_FUNC PyInit__zettuce_ext(void) {
     PyModule_AddIntConstant(m, "TLS_VERSION_DEFAULT", VK_TLS_VERSION_DEFAULT);
     PyModule_AddIntConstant(m, "TLS_VERSION_1_2", VK_TLS_VERSION_1_2);
     PyModule_AddIntConstant(m, "TLS_VERSION_1_3", VK_TLS_VERSION_1_3);
+    PyModule_AddIntConstant(m, "READ_FROM_MASTER", VK_READ_FROM_MASTER);
+    PyModule_AddIntConstant(m, "READ_FROM_MASTER_PREFERRED", VK_READ_FROM_MASTER_PREFERRED);
+    PyModule_AddIntConstant(m, "READ_FROM_REPLICA_PREFERRED", VK_READ_FROM_REPLICA_PREFERRED);
+    PyModule_AddIntConstant(m, "READ_FROM_REPLICA", VK_READ_FROM_REPLICA);
+    PyModule_AddIntConstant(m, "READ_FROM_ANY", VK_READ_FROM_ANY);
+    PyModule_AddIntConstant(m, "READ_FROM_LOWEST_LATENCY", VK_READ_FROM_LOWEST_LATENCY);
     PyModule_AddIntConstant(m, "DEFAULT_RX_LEN", VALKEY_RDMA_DEFAULT_RX_LEN);
     return m;
 }

@@ -30,6 +30,12 @@ TLS_VERIFY_NONE = _ext.TLS_VERIFY_NONE
 TLS_VERSION_DEFAULT = _ext.TLS_VERSION_DEFAULT
 TLS_VERSION_1_2 = _ext.TLS_VERSION_1_2
 TLS_VERSION_1_3 = _ext.TLS_VERSION_1_3
+READ_FROM_MASTER = _ext.READ_FROM_MASTER
+READ_FROM_MASTER_PREFERRED = _ext.READ_FROM_MASTER_PREFERRED
+READ_FROM_REPLICA_PREFERRED = _ext.READ_FROM_REPLICA_PREFERRED
+READ_FROM_REPLICA = _ext.READ_FROM_REPLICA
+READ_FROM_ANY = _ext.READ_FROM_ANY
+READ_FROM_LOWEST_LATENCY = _ext.READ_FROM_LOWEST_LATENCY
 
 BytesOrStr = Union[str, bytes, bytearray, memoryview]
 
@@ -149,6 +155,7 @@ class RdmaOptions:
     rdma_port_offset: int = 0
     tls: Optional[TlsOptions] = None
     credentials_provider: Optional[Callable[[], Any]] = None
+    read_from: int = _ext.READ_FROM_MASTER
 
     def __repr__(self) -> str:
         parts = []
@@ -969,12 +976,21 @@ class ValkeyRdmaClusterClient:
                 opts.password,
             )
         _ext.cluster_set_retry_policy(self._handle, int(opts.retry_policy))
+        if opts.read_from != READ_FROM_MASTER:
+            _ext.cluster_set_read_from(self._handle, int(opts.read_from))
 
     @classmethod
     def from_seeds(cls, seed_endpoints: str, options: Optional[RdmaOptions] = None) -> "ValkeyRdmaClusterClient":
         inst = cls.__new__(cls)
         inst._init_seeds(seed_endpoints, options)
         return inst
+
+    @property
+    def read_from(self) -> int:
+        return int(_ext.cluster_get_read_from(self._handle))
+
+    def set_read_from(self, read_from: int) -> None:
+        _ext.cluster_set_read_from(self._handle, int(read_from))
 
     @property
     def node_count(self) -> int:
@@ -1171,3 +1187,535 @@ class ValkeyRdmaSentinel:
             except Exception as exc:
                 last_err = exc
         raise RdmaError(f"Failed to discover master '{master_name}': {last_err}")
+
+    @staticmethod
+    def resolve_replicas(
+        sentinel_host: str,
+        sentinel_port: int,
+        master_name: str,
+        timeout_ms: int = 5000,
+        *,
+        transport: int = TRANSPORT_AUTO,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        tls: Optional[TlsOptions] = None,
+        credentials_provider: Optional[Callable[[], Any]] = None,
+    ) -> List[Tuple[str, int]]:
+        tls_tuple = tls._as_c_tuple() if (tls is not None and tls.enabled) else None
+        return list(
+            _ext.sentinel_get_replicas_tls(
+                sentinel_host,
+                int(sentinel_port),
+                master_name,
+                int(timeout_ms),
+                int(transport),
+                username,
+                password,
+                tls_tuple,
+                credentials_provider,
+            )
+        )
+
+
+class ValkeyRdmaSentinelWatcher:
+    """Live background Valkey Sentinel watcher (+switch-master Pub/Sub + periodic polling)."""
+
+    def __init__(
+        self,
+        sentinels: Sequence[Tuple[str, int]],
+        master_name: str,
+        options: Optional[RdmaOptions] = None,
+        *,
+        poll_interval_ms: int = 5000,
+        sentinel_username: Optional[str] = None,
+        sentinel_password: Optional[str] = None,
+        sentinel_tls: Optional[TlsOptions] = None,
+        sentinel_credentials_provider: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        if not sentinels:
+            raise ValueError("sentinels must not be empty")
+        opts = options or RdmaOptions.defaults()
+        endpoints = ",".join(f"{h}:{int(p)}" for h, p in sentinels)
+        eff_tls = sentinel_tls if sentinel_tls is not None else opts.tls
+        tls_tuple = eff_tls._as_c_tuple() if (eff_tls is not None and eff_tls.enabled) else None
+        tr = TRANSPORT_AUTO if opts.transport == TRANSPORT_RDMA else opts.transport
+        self._closed = False
+        self._handle = _ext.sentinel_watcher_start(
+            endpoints,
+            master_name,
+            int(poll_interval_ms),
+            int(opts.connect_timeout_ms),
+            int(opts.io_timeout_ms),
+            int(tr),
+            sentinel_username,
+            sentinel_password,
+            tls_tuple,
+            sentinel_credentials_provider,
+        )
+
+    @property
+    def generation(self) -> int:
+        return int(_ext.sentinel_watcher_generation(self._handle))
+
+    @property
+    def current_master(self) -> Tuple[str, int]:
+        return tuple(_ext.sentinel_watcher_get_master(self._handle))
+
+    @property
+    def replicas(self) -> List[Tuple[str, int]]:
+        return list(_ext.sentinel_watcher_get_replicas(self._handle))
+
+    def refresh(self) -> None:
+        _ext.sentinel_watcher_refresh(self._handle)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            h = self._handle
+            self._handle = None
+            if h is not None:
+                _ext.sentinel_watcher_stop(h)
+
+    def __enter__(self) -> "ValkeyRdmaSentinelWatcher":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+class _NodePoolEntry:
+    __slots__ = ("endpoint", "pool", "ewma_ns")
+
+    def __init__(self, endpoint: Tuple[str, int], pool: ValkeyRdmaPool) -> None:
+        self.endpoint = endpoint
+        self.pool = pool
+        self.ewma_ns = 0
+
+
+def _build_read_candidates(
+    master: _NodePoolEntry,
+    replicas: List[_NodePoolEntry],
+    read_from: int,
+    rr_state: List[int],
+) -> List[_NodePoolEntry]:
+    rsz = len(replicas)
+    if read_from == READ_FROM_MASTER:
+        return [master]
+    if read_from == READ_FROM_MASTER_PREFERRED:
+        if not rsz:
+            return [master]
+        start = rr_state[0] % rsz
+        rr_state[0] += 1
+        return [master] + [replicas[(start + i) % rsz] for i in range(rsz)]
+    if read_from == READ_FROM_REPLICA:
+        if not rsz:
+            raise RdmaError("No online replicas available under READ_FROM_REPLICA")
+        start = rr_state[0] % rsz
+        rr_state[0] += 1
+        return [replicas[(start + i) % rsz] for i in range(rsz)]
+    if read_from == READ_FROM_REPLICA_PREFERRED:
+        if not rsz:
+            return [master]
+        start = rr_state[0] % rsz
+        rr_state[0] += 1
+        return [replicas[(start + i) % rsz] for i in range(rsz)] + [master]
+    if read_from == READ_FROM_ANY:
+        nodes = [master] + list(replicas)
+        start = rr_state[0] % len(nodes)
+        rr_state[0] += 1
+        return [nodes[(start + i) % len(nodes)] for i in range(len(nodes))]
+    if read_from != READ_FROM_LOWEST_LATENCY:
+        raise ValueError(f"invalid read_from policy: {read_from!r}")
+    nodes = [master] + list(replicas)
+    tick = rr_state[0]
+    rr_state[0] += 1
+    if (tick & 15) == 0:
+        first_idx = (tick >> 4) % len(nodes)
+    else:
+        first_idx = 0
+        best_rtt = 1 << 62
+        for i, n in enumerate(nodes):
+            if n.ewma_ns == 0:
+                first_idx = i
+                break
+            if n.ewma_ns < best_rtt:
+                best_rtt = n.ewma_ns
+                first_idx = i
+    return [nodes[first_idx]] + [n for i, n in enumerate(nodes) if i != first_idx]
+
+
+def _execute_read_candidates(
+    rf: int,
+    master_ref: _NodePoolEntry,
+    candidates: List[_NodePoolEntry],
+    fn: Callable[[ValkeyRdmaConnection], Any],
+    refresh_master: Optional[Callable[[], Optional[_NodePoolEntry]]] = None,
+) -> Any:
+    last_err: Optional[Exception] = None
+    for cand in candidates:
+        target = cand
+        try:
+            conn = target.pool.acquire()
+        except RdmaError as exc:
+            if target is master_ref and refresh_master is not None:
+                refreshed = refresh_master()
+                if refreshed is not None and refreshed is not master_ref:
+                    target = refreshed
+                    try:
+                        conn = target.pool.acquire()
+                    except RdmaError as exc2:
+                        target.ewma_ns = 10_000_000_000
+                        last_err = exc2
+                        continue
+                else:
+                    target.ewma_ns = 10_000_000_000
+                    last_err = exc
+                    continue
+            else:
+                target.ewma_ns = 10_000_000_000
+                last_err = exc
+                continue
+        try:
+            t0 = time.monotonic_ns() if rf == READ_FROM_LOWEST_LATENCY else 0
+            res = fn(conn)
+            if rf == READ_FROM_LOWEST_LATENCY:
+                sample = max(1, time.monotonic_ns() - t0)
+                target.ewma_ns = (
+                    sample
+                    if (target.ewma_ns == 0 or target.ewma_ns >= 10_000_000_000)
+                    else ((target.ewma_ns * 7 + sample) // 8)
+                )
+            return res
+        except ValkeyCommandError as exc:
+            msg = str(exc)
+            if target is not master_ref and (msg.startswith("LOADING") or msg.startswith("MASTERDOWN")):
+                target.ewma_ns = 10_000_000_000
+                last_err = exc
+                continue
+            raise
+        except RdmaError as exc:
+            target.ewma_ns = 10_000_000_000
+            last_err = exc
+        finally:
+            target.pool.release(conn)
+    if last_err is not None:
+        raise last_err
+    raise RdmaError("No nodes available for read")
+
+
+class ValkeyRdmaSentinelPool:
+    """Managed live-failover Sentinel pool with automatic master switchover and ReadFrom routing."""
+
+    def __init__(
+        self,
+        sentinels: Sequence[Tuple[str, int]],
+        master_name: str,
+        options: Optional[RdmaOptions] = None,
+        *,
+        max_size_per_node: int = 8,
+        poll_interval_ms: int = 5000,
+        sentinel_username: Optional[str] = None,
+        sentinel_password: Optional[str] = None,
+        sentinel_tls: Optional[TlsOptions] = None,
+        sentinel_credentials_provider: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        import threading
+
+        self.options = options or RdmaOptions.defaults()
+        self.read_from = self.options.read_from
+        self._max_size = int(max_size_per_node)
+        self._lock = threading.RLock()
+        self._rr = [0]
+        self._closed = False
+        self._applied_gen = -1
+        self._master: Optional[_NodePoolEntry] = None
+        self._replicas: List[_NodePoolEntry] = []
+        self._watcher = ValkeyRdmaSentinelWatcher(
+            sentinels,
+            master_name,
+            self.options,
+            poll_interval_ms=poll_interval_ms,
+            sentinel_username=sentinel_username,
+            sentinel_password=sentinel_password,
+            sentinel_tls=sentinel_tls,
+            sentinel_credentials_provider=sentinel_credentials_provider,
+        )
+        try:
+            self._reconcile()
+        except Exception:
+            self._watcher.close()
+            raise
+
+    def _make_pool(self, ep: Tuple[str, int]) -> ValkeyRdmaPool:
+        raw_port = ep[1]
+        mapped = raw_port + self.options.rdma_port_offset
+        effective_port = mapped if 1 <= mapped <= 65535 else raw_port
+        return ValkeyRdmaPool(ValkeyRdmaClient(ep[0], effective_port, self.options), max_size=self._max_size)
+
+    def _reconcile_if_needed(self) -> None:
+        if not self._closed and self._watcher.generation != self._applied_gen:
+            self._reconcile()
+
+    def _reconcile(self) -> None:
+        to_close: List[ValkeyRdmaPool] = []
+        with self._lock:
+            if self._closed:
+                return
+            gen = self._watcher.generation
+            m_ep = self._watcher.current_master
+            r_eps = self._watcher.replicas
+            existing: Dict[Tuple[str, int], _NodePoolEntry] = {}
+            if self._master is not None:
+                existing[self._master.endpoint] = self._master
+            for r in self._replicas:
+                existing[r.endpoint] = r
+            next_master = existing.pop(m_ep, None) or _NodePoolEntry(m_ep, self._make_pool(m_ep))
+            next_reps: List[_NodePoolEntry] = []
+            for rep in r_eps:
+                if rep == m_ep:
+                    continue
+                entry = existing.pop(rep, None) or _NodePoolEntry(rep, self._make_pool(rep))
+                next_reps.append(entry)
+            for obs in existing.values():
+                to_close.append(obs.pool)
+            self._master = next_master
+            self._replicas = next_reps
+            self._applied_gen = gen
+        for p in to_close:
+            try:
+                p.close()
+            except Exception:
+                pass
+
+    @property
+    def current_master(self) -> Tuple[str, int]:
+        self._reconcile_if_needed()
+        assert self._master is not None
+        return self._master.endpoint
+
+    @property
+    def replicas(self) -> List[Tuple[str, int]]:
+        self._reconcile_if_needed()
+        return [r.endpoint for r in self._replicas]
+
+    def with_master(self, fn: Callable[[ValkeyRdmaConnection], Any]) -> Any:
+        self._reconcile_if_needed()
+        for attempt in range(2):
+            with self._lock:
+                if self._closed or self._master is None:
+                    raise RdmaError("ValkeyRdmaSentinelPool is closed")
+                master = self._master
+            try:
+                conn = master.pool.acquire()
+            except RdmaError:
+                if attempt == 0:
+                    self._reconcile()
+                    with self._lock:
+                        if self._master is not None and self._master is not master:
+                            continue
+                raise
+            try:
+                return fn(conn)
+            except ValkeyCommandError as exc:
+                if attempt == 0 and str(exc).startswith("READONLY"):
+                    try:
+                        self._watcher.refresh()
+                    except Exception:
+                        pass
+                    self._reconcile()
+                    continue
+                raise
+            finally:
+                master.pool.release(conn)
+        raise RdmaError("Master command failed after failover refresh")
+
+    def with_read(self, fn: Callable[[ValkeyRdmaConnection], Any]) -> Any:
+        self._reconcile_if_needed()
+        with self._lock:
+            if self._closed or self._master is None:
+                raise RdmaError("ValkeyRdmaSentinelPool is closed")
+            rf = self.read_from
+            master_ref = self._master
+            candidates = _build_read_candidates(master_ref, self._replicas, rf, self._rr)
+
+        def _refresh_master() -> Optional[_NodePoolEntry]:
+            self._reconcile()
+            with self._lock:
+                return self._master
+
+        return _execute_read_candidates(rf, master_ref, candidates, fn, _refresh_master)
+
+    def get(self, key: BytesOrStr) -> Any:
+        return self.with_read(lambda c: c.get(key))
+
+    def set(self, key: BytesOrStr, value: BytesOrStr, **kwargs: Any) -> bool:
+        return bool(self.with_master(lambda c: c.set(key, value, **kwargs)))
+
+    def delete(self, key: BytesOrStr) -> int:
+        return int(self.with_master(lambda c: c.delete(key)))
+
+    def incr(self, key: BytesOrStr) -> int:
+        return int(self.with_master(lambda c: c.incr(key)))
+
+    def close(self) -> None:
+        to_close: List[ValkeyRdmaPool] = []
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._master is not None:
+                to_close.append(self._master.pool)
+                self._master = None
+            for r in self._replicas:
+                to_close.append(r.pool)
+            self._replicas = []
+        self._watcher.close()
+        for p in to_close:
+            try:
+                p.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "ValkeyRdmaSentinelPool":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+class ValkeyRdmaMasterReplicaPool:
+    """Standalone Master-Replica pool with explicit replicas or INFO REPLICATION discovery."""
+
+    def __init__(
+        self,
+        master: Tuple[str, int],
+        replicas: Sequence[Tuple[str, int]] = (),
+        options: Optional[RdmaOptions] = None,
+        *,
+        max_size_per_node: int = 8,
+    ) -> None:
+        import threading
+
+        self.options = options or RdmaOptions.defaults()
+        self.read_from = self.options.read_from
+        self._max_size = int(max_size_per_node)
+        self._lock = threading.RLock()
+        self._rr = [0]
+        self._closed = False
+        self._master = _NodePoolEntry(master, self._make_pool(master, apply_offset=False))
+        self._replicas: List[_NodePoolEntry] = []
+        if replicas:
+            self._apply_replicas(list(replicas), apply_offset=False)
+
+    @classmethod
+    def discover_from_master(
+        cls,
+        master_host: str,
+        master_port: int,
+        options: Optional[RdmaOptions] = None,
+        *,
+        max_size_per_node: int = 8,
+    ) -> "ValkeyRdmaMasterReplicaPool":
+        inst = cls((master_host, int(master_port)), (), options, max_size_per_node=max_size_per_node)
+        try:
+            inst.refresh_replicas()
+            return inst
+        except Exception:
+            inst.close()
+            raise
+
+    def _make_pool(self, ep: Tuple[str, int], *, apply_offset: bool = False) -> ValkeyRdmaPool:
+        raw_port = ep[1]
+        effective_port = raw_port
+        if apply_offset and self.options.rdma_port_offset != 0:
+            mapped = raw_port + self.options.rdma_port_offset
+            if 1 <= mapped <= 65535:
+                effective_port = mapped
+        return ValkeyRdmaPool(ValkeyRdmaClient(ep[0], effective_port, self.options), max_size=self._max_size)
+
+    def refresh_replicas(self) -> List[Tuple[str, int]]:
+        with self._master.pool.connection() as conn:
+            raw = conn.execute("INFO", "REPLICATION")
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+        discovered: List[Tuple[str, int]] = []
+        for line in text.splitlines():
+            if not line.startswith("slave") or ":" not in line:
+                continue
+            kv: Dict[str, str] = {}
+            for part in line.split(":", 1)[1].split(","):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            ip = kv.get("ip", "")
+            port = int(kv.get("port", "0")) if kv.get("port", "").isdigit() else 0
+            state = kv.get("state", "online")
+            if ip and 0 < port <= 65535 and state.lower() == "online":
+                discovered.append((ip, port))
+        self._apply_replicas(discovered, apply_offset=True)
+        return discovered
+
+    def _apply_replicas(self, new_reps: List[Tuple[str, int]], *, apply_offset: bool = False) -> None:
+        to_close: List[ValkeyRdmaPool] = []
+        with self._lock:
+            if self._closed:
+                return
+            existing = {r.endpoint: r for r in self._replicas}
+            next_reps: List[_NodePoolEntry] = []
+            for ep in new_reps:
+                if ep == self._master.endpoint:
+                    continue
+                entry = existing.pop(ep, None) or _NodePoolEntry(ep, self._make_pool(ep, apply_offset=apply_offset))
+                next_reps.append(entry)
+            for obs in existing.values():
+                to_close.append(obs.pool)
+            self._replicas = next_reps
+        for p in to_close:
+            try:
+                p.close()
+            except Exception:
+                pass
+
+    @property
+    def replicas(self) -> List[Tuple[str, int]]:
+        return [r.endpoint for r in self._replicas]
+
+    def with_master(self, fn: Callable[[ValkeyRdmaConnection], Any]) -> Any:
+        with self._master.pool.connection() as conn:
+            return fn(conn)
+
+    def with_read(self, fn: Callable[[ValkeyRdmaConnection], Any]) -> Any:
+        with self._lock:
+            if self._closed:
+                raise RdmaError("ValkeyRdmaMasterReplicaPool is closed")
+            rf = self.read_from
+            master_ref = self._master
+            candidates = _build_read_candidates(master_ref, self._replicas, rf, self._rr)
+        return _execute_read_candidates(rf, master_ref, candidates, fn)
+
+    def get(self, key: BytesOrStr) -> Any:
+        return self.with_read(lambda c: c.get(key))
+
+    def set(self, key: BytesOrStr, value: BytesOrStr, **kwargs: Any) -> bool:
+        return bool(self.with_master(lambda c: c.set(key, value, **kwargs)))
+
+    def close(self) -> None:
+        to_close: List[ValkeyRdmaPool] = []
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            to_close.append(self._master.pool)
+            for r in self._replicas:
+                to_close.append(r.pool)
+            self._replicas = []
+        for p in to_close:
+            try:
+                p.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "ValkeyRdmaMasterReplicaPool":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()

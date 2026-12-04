@@ -149,6 +149,15 @@ public final class RdmaEngineNative {
 
     public static final long TLS_OFF_SNI_HOST = 48L;
 
+    /* valkey_rdma_endpoint_t layout (136 bytes, verified by _Static_assert in C) */
+    public static final long ENDPOINT_SIZE = 136L;
+
+    public static final long EP_OFF_HOST = 0L;
+
+    public static final long EP_OFF_PORT = 128L;
+
+    public static final long EP_OFF_FLAGS = 132L;
+
     private static final FunctionDescriptor CRED_CB_DESC = FunctionDescriptor.of(ValueLayout.JAVA_INT,
             ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
             ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
@@ -255,6 +264,10 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_CLUSTER_SET_RETRY;
 
+    private static final MethodHandle MH_CLUSTER_SET_READ_FROM;
+
+    private static final MethodHandle MH_CLUSTER_GET_READ_FROM;
+
     private static final MethodHandle MH_CLUSTER_NODE_COUNT;
 
     private static final MethodHandle MH_CLUSTER_LAST_ERROR;
@@ -293,6 +306,20 @@ public final class RdmaEngineNative {
     private static final MethodHandle MH_SENTINEL_GET_MASTER_EX;
 
     private static final MethodHandle MH_SENTINEL_GET_MASTER_TLS;
+
+    private static final MethodHandle MH_SENTINEL_GET_REPLICAS_TLS;
+
+    private static final MethodHandle MH_SENTINEL_WATCHER_START;
+
+    private static final MethodHandle MH_SENTINEL_WATCHER_STOP;
+
+    private static final MethodHandle MH_SENTINEL_WATCHER_GEN;
+
+    private static final MethodHandle MH_SENTINEL_WATCHER_GET_MASTER;
+
+    private static final MethodHandle MH_SENTINEL_WATCHER_GET_REPLICAS;
+
+    private static final MethodHandle MH_SENTINEL_WATCHER_REFRESH;
 
     static {
         SymbolLookup lookup = RdmaNative.symbolLookup();
@@ -419,6 +446,10 @@ public final class RdmaEngineNative {
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_CLUSTER_SET_RETRY = bind(linker, lookup, "valkey_rdma_cluster_set_retry_policy",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CLUSTER_SET_READ_FROM = bind(linker, lookup, "valkey_rdma_cluster_set_read_from",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CLUSTER_GET_READ_FROM = bind(linker, lookup, "valkey_rdma_cluster_get_read_from",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_CLUSTER_NODE_COUNT = bind(linker, lookup, "valkey_rdma_cluster_node_count",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_CLUSTER_LAST_ERROR = bind(linker, lookup, "valkey_rdma_cluster_last_error",
@@ -471,6 +502,27 @@ public final class RdmaEngineNative {
                         ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_SENTINEL_GET_REPLICAS_TLS = bind(linker, lookup, "valkey_rdma_sentinel_get_replicas_tls",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_SENTINEL_WATCHER_START = bind(linker, lookup, "valkey_rdma_sentinel_watcher_start",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_SENTINEL_WATCHER_STOP = bind(linker, lookup, "valkey_rdma_sentinel_watcher_stop",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_SENTINEL_WATCHER_GEN = bind(linker, lookup, "valkey_rdma_sentinel_watcher_generation",
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS), critical);
+        MH_SENTINEL_WATCHER_GET_MASTER = bind(linker, lookup, "valkey_rdma_sentinel_watcher_get_master",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS));
+        MH_SENTINEL_WATCHER_GET_REPLICAS = bind(linker, lookup, "valkey_rdma_sentinel_watcher_get_replicas",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_SENTINEL_WATCHER_REFRESH = bind(linker, lookup, "valkey_rdma_sentinel_watcher_refresh",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     }
 
     private RdmaEngineNative() {
@@ -1014,6 +1066,13 @@ public final class RdmaEngineNative {
                 clusterClose(cl);
                 throw new RdmaException("Zettuce cluster setRetryPolicy failed");
             }
+            if (opts.getReadFrom() != null && opts.getReadFrom() != ReadFrom.MASTER) {
+                int rfc = (int) MH_CLUSTER_SET_READ_FROM.invokeExact(cl, opts.getReadFrom().code());
+                if (rfc != RdmaNative.OK) {
+                    clusterClose(cl);
+                    throw new RdmaException("Zettuce cluster setReadFrom failed");
+                }
+            }
             return cl;
         } catch (IllegalArgumentException | RdmaException e) {
             throw e;
@@ -1057,6 +1116,22 @@ public final class RdmaEngineNative {
             return (int) MH_CLUSTER_NODE_COUNT.invokeExact(cl);
         } catch (Throwable t) {
             throw new RdmaException("clusterNodeCount error", t);
+        }
+    }
+
+    public static int clusterSetReadFrom(MemorySegment cl, int readFromCode) {
+        try {
+            return (int) MH_CLUSTER_SET_READ_FROM.invokeExact(cl, readFromCode);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterSetReadFrom error", t);
+        }
+    }
+
+    public static int clusterGetReadFrom(MemorySegment cl) {
+        try {
+            return (int) MH_CLUSTER_GET_READ_FROM.invokeExact(cl);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterGetReadFrom error", t);
         }
     }
 
@@ -1283,6 +1358,130 @@ public final class RdmaEngineNative {
             throw e;
         } catch (Throwable t) {
             throw new RdmaException("sentinelGetMasterTls error", t);
+        }
+    }
+
+    public static int sentinelGetReplicasTls(String host, int port, String masterName, int timeoutMs, int transport,
+            String username, String password, TlsOptions tls, CredentialsProvider credProvider, MemorySegment outReplicas,
+            int maxReplicas, MemorySegment errBuf, int errBufLen) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment h = allocateCStringNoNul(arena, host, "host");
+            MemorySegment m = allocateCStringNoNul(arena, masterName, "masterName");
+            MemorySegment u = (username != null && !username.isEmpty())
+                    ? allocateCStringNoNul(arena, username, "username")
+                    : MemorySegment.NULL;
+            MemorySegment p = (password != null && !password.isEmpty())
+                    ? allocateCStringNoNul(arena, password, "password")
+                    : MemorySegment.NULL;
+            MemorySegment tlsSeg = allocateTlsConfig(arena, tls);
+            MemorySegment credStub = createCredUpcall(arena, credProvider);
+            return (int) MH_SENTINEL_GET_REPLICAS_TLS.invokeExact(h, port, m, timeoutMs, transport, u, p, tlsSeg, credStub,
+                    MemorySegment.NULL, outReplicas, maxReplicas, errBuf, errBufLen);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelGetReplicasTls error", t);
+        }
+    }
+
+    public static MemorySegment sentinelWatcherStart(String sentinelEndpoints, String masterName, int pollIntervalMs,
+            int connectTimeoutMs, int ioTimeoutMs, int transport, String username, String password, TlsOptions tls,
+            CredentialsProvider credProvider, Arena upcallArena) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment eps = allocateCStringNoNul(arena, sentinelEndpoints, "sentinelEndpoints");
+            MemorySegment m = allocateCStringNoNul(arena, masterName, "masterName");
+            MemorySegment u = (username != null && !username.isEmpty())
+                    ? allocateCStringNoNul(arena, username, "username")
+                    : MemorySegment.NULL;
+            MemorySegment p = (password != null && !password.isEmpty())
+                    ? allocateCStringNoNul(arena, password, "password")
+                    : MemorySegment.NULL;
+            MemorySegment tlsSeg = allocateTlsConfig(arena, tls);
+            MemorySegment credStub = MemorySegment.NULL;
+            if (credProvider != null) {
+                if (upcallArena == null) {
+                    throw new IllegalStateException("upcallArena is required when credentialsProvider is configured");
+                }
+                credStub = createCredUpcall(upcallArena, credProvider);
+            }
+            MemorySegment err = arena.allocate(256);
+            MemorySegment w = (MemorySegment) MH_SENTINEL_WATCHER_START.invokeExact(eps, m, pollIntervalMs,
+                    connectTimeoutMs, ioTimeoutMs, transport, u, p, tlsSeg, credStub, MemorySegment.NULL, err, 256);
+            if (w.equals(MemorySegment.NULL)) {
+                throw new RdmaException("Sentinel watcher start failed (" + masterName + "): " + err.getString(0));
+            }
+            return w;
+        } catch (IllegalArgumentException | RdmaException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelWatcherStart error", t);
+        }
+    }
+
+    public static void sentinelWatcherStop(MemorySegment watcher) {
+        if (watcher == null || watcher.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_SENTINEL_WATCHER_STOP.invokeExact(watcher);
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelWatcherStop error", t);
+        }
+    }
+
+    public static long sentinelWatcherGeneration(MemorySegment watcher) {
+        if (watcher == null || watcher.equals(MemorySegment.NULL)) {
+            return 0L;
+        }
+        try {
+            return (long) MH_SENTINEL_WATCHER_GEN.invokeExact(watcher);
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelWatcherGeneration error", t);
+        }
+    }
+
+    public static ValkeyRdmaSentinel.HostPort sentinelWatcherGetMaster(MemorySegment watcher) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outHost = arena.allocate(128);
+            MemorySegment outPort = arena.allocate(ValueLayout.JAVA_INT);
+            int rc = (int) MH_SENTINEL_WATCHER_GET_MASTER.invokeExact(watcher, outHost, 128, outPort);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("Sentinel watcher has no active master");
+            }
+            return new ValkeyRdmaSentinel.HostPort(outHost.getString(0), outPort.get(ValueLayout.JAVA_INT, 0));
+        } catch (RdmaException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelWatcherGetMaster error", t);
+        }
+    }
+
+    public static List<ValkeyRdmaSentinel.HostPort> sentinelWatcherGetReplicas(MemorySegment watcher) {
+        try (Arena arena = Arena.ofConfined()) {
+            int maxReps = 64;
+            MemorySegment buf = arena.allocate(ENDPOINT_SIZE * maxReps, 8L);
+            int cnt = (int) MH_SENTINEL_WATCHER_GET_REPLICAS.invokeExact(watcher, buf, maxReps);
+            if (cnt <= 0) {
+                return List.of();
+            }
+            List<ValkeyRdmaSentinel.HostPort> list = new ArrayList<>(cnt);
+            for (int i = 0; i < cnt; i++) {
+                long off = i * ENDPOINT_SIZE;
+                String h = buf.getString(off + EP_OFF_HOST);
+                int p = buf.get(ValueLayout.JAVA_INT, off + EP_OFF_PORT);
+                list.add(new ValkeyRdmaSentinel.HostPort(h, p));
+            }
+            return list;
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelWatcherGetReplicas error", t);
+        }
+    }
+
+    public static int sentinelWatcherRefresh(MemorySegment watcher) {
+        try {
+            return (int) MH_SENTINEL_WATCHER_REFRESH.invokeExact(watcher);
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelWatcherRefresh error", t);
         }
     }
 

@@ -9,8 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use zettuce::{
-    key_slot, Client, ClusterClient, Credentials, CredentialsProvider, Error, PubSub, PubSubKind,
-    RdmaOptions, Sentinel, TlsOptions, TlsVerifyMode, TlsVersion, Transport, Value,
+    key_slot, Client, ClusterClient, Credentials, CredentialsProvider, Error, MasterReplicaPool,
+    PubSub, PubSubKind, RdmaOptions, ReadFrom, Sentinel, SentinelPool, TlsOptions, TlsVerifyMode,
+    TlsVersion, Transport, Value,
 };
 
 struct MockServer {
@@ -1105,4 +1106,174 @@ fn tls_mtls_and_credential_rotation() {
 
     drop(mc);
     let _ = fs::remove_dir_all(&cert_dir);
+}
+
+#[test]
+fn phase2_read_from_and_live_sentinel_failover() {
+    let (_sm1, pm1) = start_fake_resp_server_tls(None, None, None, None);
+    let (_sm2, pm2) = start_fake_resp_server_tls(None, None, None, None);
+    let (_sr1, pr1) = start_fake_resp_server_tls(None, None, None, None);
+    let (_sr2, pr2) = start_fake_resp_server_tls(None, None, None, None);
+    let (_ss, ps) = start_fake_resp_server_tls(None, None, None, None);
+
+    let tcp = RdmaOptions::tcp();
+    let mut ctl_m1 = Client::with_options("127.0.0.1", pm1, tcp.clone()).connect().unwrap();
+    let mut ctl_m2 = Client::with_options("127.0.0.1", pm2, tcp.clone()).connect().unwrap();
+    let mut ctl_r1 = Client::with_options("127.0.0.1", pr1, tcp.clone()).connect().unwrap();
+    let mut ctl_r2 = Client::with_options("127.0.0.1", pr2, tcp.clone()).connect().unwrap();
+    let mut ctl_s = Client::with_options("127.0.0.1", ps, tcp.clone()).connect().unwrap();
+
+    ctl_m1.set("rf:k", "from-m1").unwrap();
+    ctl_m2.set("rf:k", "from-m2").unwrap();
+    ctl_r1.set("rf:k", "from-r1").unwrap();
+    ctl_r2.set("rf:k", "from-r2").unwrap();
+
+    let pm1_s = pm1.to_string();
+    let pm2_s = pm2.to_string();
+    let pr1_s = pr1.to_string();
+    let pr2_s = pr2.to_string();
+
+    // 1. Standalone MasterReplicaPool via INFO REPLICATION discovery
+    ctl_m1
+        .execute(&["FAKE", "SET_INFO_REPLICAS", "127.0.0.1", &pr1_s, "127.0.0.1", &pr2_s])
+        .unwrap();
+    let mr_opts = RdmaOptions::tcp().read_from(ReadFrom::ReplicaPreferred);
+    let mr = MasterReplicaPool::discover_from_master("127.0.0.1", pm1, mr_opts.clone(), 2).unwrap();
+    assert_eq!(mr.replicas().len(), 2);
+    let (mut saw_r1, mut saw_r2) = (0, 0);
+    for _ in 0..6 {
+        match mr.get("rf:k").unwrap().as_deref() {
+            Some("from-r1") => saw_r1 += 1,
+            Some("from-r2") => saw_r2 += 1,
+            other => panic!("unexpected mr read: {other:?}"),
+        }
+    }
+    assert!(saw_r1 >= 2 && saw_r2 >= 2);
+    mr.set("rsmr:w", "on-m1").unwrap();
+    assert_eq!(ctl_m1.get("rsmr:w").unwrap().as_deref(), Some("on-m1"));
+    drop(mr);
+
+    // Regression: strict ReadFrom::Replica with 1 dead + 1 live replica fails over to live replica (never master)
+    let dead_rep_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let strict_rep_opts = RdmaOptions::tcp()
+        .read_from(ReadFrom::Replica)
+        .connect_timeout_ms(500);
+    let strict_mr = MasterReplicaPool::new(
+        zettuce::HostPort { host: "127.0.0.1".into(), port: pm1 },
+        vec![
+            zettuce::HostPort { host: "127.0.0.1".into(), port: dead_rep_port },
+            zettuce::HostPort { host: "127.0.0.1".into(), port: pr1 },
+        ],
+        strict_rep_opts,
+        2,
+    )
+    .unwrap();
+    for _ in 0..6 {
+        assert_eq!(strict_mr.get("rf:k").unwrap().as_deref(), Some("from-r1"));
+    }
+    drop(strict_mr);
+
+    // 2. Cluster ReadFrom with READONLY enforcement
+    ctl_m1
+        .execute(&["FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", &pm1_s])
+        .unwrap();
+    ctl_m1
+        .execute(&[
+            "FAKE",
+            "SET_CLUSTER_SLOT_REPLICAS",
+            "0",
+            "16383",
+            "127.0.0.1",
+            &pr1_s,
+            "127.0.0.1",
+            &pr2_s,
+        ])
+        .unwrap();
+    ctl_r1.execute(&["FAKE", "SET_REPLICA", "127.0.0.1", &pm1_s]).unwrap();
+    ctl_r2.execute(&["FAKE", "SET_REPLICA", "127.0.0.1", &pm1_s]).unwrap();
+
+    let cl = ClusterClient::connect_with_options("127.0.0.1", pm1, mr_opts.clone()).unwrap();
+    assert_eq!(cl.read_from(), ReadFrom::ReplicaPreferred);
+    let (mut c_r1, mut c_r2) = (0, 0);
+    for _ in 0..6 {
+        match cl.get("rf:k").unwrap().as_deref() {
+            Some("from-r1") => c_r1 += 1,
+            Some("from-r2") => c_r2 += 1,
+            other => panic!("unexpected cluster read: {other:?}"),
+        }
+    }
+    assert!(c_r1 >= 2 && c_r2 >= 2);
+    cl.set("rscl:w", "ok-m1").unwrap();
+    assert_eq!(ctl_m1.get("rscl:w").unwrap().as_deref(), Some("ok-m1"));
+    cl.set_read_from(ReadFrom::Master).unwrap();
+    assert_eq!(cl.get("rf:k").unwrap().as_deref(), Some("from-m1"));
+    drop(cl);
+
+    // 3. Live SentinelPool failover (+switch-master) + replica reads
+    ctl_r1.execute(&["FAKE", "SET_REPLICA", "OFF"]).unwrap();
+    ctl_s
+        .execute(&["FAKE", "SET_SENTINEL_MASTER", "rsmaster", "127.0.0.1", &pm1_s])
+        .unwrap();
+    ctl_s
+        .execute(&[
+            "FAKE",
+            "SET_SENTINEL_REPLICAS",
+            "rsmaster",
+            "127.0.0.1",
+            &pr1_s,
+            "slave",
+            "127.0.0.1",
+            "6397",
+            "slave,s_down",
+        ])
+        .unwrap();
+
+    let sp = SentinelPool::new(
+        &[("127.0.0.1", ps)],
+        "rsmaster",
+        500,
+        mr_opts,
+        2,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sp.current_master().port, pm1);
+    assert_eq!(sp.replicas().len(), 1);
+    assert_eq!(sp.replicas()[0].port, pr1);
+    assert_eq!(sp.get("rf:k").unwrap().as_deref(), Some("from-r1"));
+    sp.set("rssp:before", "v1").unwrap();
+    assert_eq!(ctl_m1.get("rssp:before").unwrap().as_deref(), Some("v1"));
+
+    thread::sleep(Duration::from_millis(80));
+    ctl_s
+        .execute(&["FAKE", "SWITCH_MASTER", "rsmaster", "127.0.0.1", &pm2_s])
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && sp.current_master().port != pm2 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(sp.current_master().port, pm2);
+    sp.set("rssp:after", "v2").unwrap();
+    assert_eq!(ctl_m2.get("rssp:after").unwrap().as_deref(), Some("v2"));
+
+    // READONLY refresh-and-retry during silent master demotion
+    ctl_m2.execute(&["FAKE", "SET_REPLICA", "127.0.0.1", &pm1_s]).unwrap();
+    ctl_s
+        .execute(&["FAKE", "SET_SENTINEL_MASTER", "rsmaster", "127.0.0.1", &pm1_s])
+        .unwrap();
+    sp.set("rssp:ro-retry", "v3").unwrap();
+    assert_eq!(ctl_m1.get("rssp:ro-retry").unwrap().as_deref(), Some("v3"));
+    ctl_m2.execute(&["FAKE", "SET_REPLICA", "OFF"]).unwrap();
+
+    // LOADING on replica falls back to master in SentinelPool
+    ctl_r1
+        .execute(&["FAKE", "REDIRECT", "LOADING Valkey is loading the dataset", "GET", "1"])
+        .unwrap();
+    assert_eq!(sp.get("rf:k").unwrap().as_deref(), Some("from-m1"));
 }

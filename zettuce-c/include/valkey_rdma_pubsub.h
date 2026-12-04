@@ -162,6 +162,88 @@ int32_t valkey_rdma_sentinel_get_master_tls(const char *sentinel_host,
                                             char *err_buf,
                                             uint32_t err_buf_len);
 
+/*-------------------------------------------------------------------------
+ * Live Sentinel Watcher & Replica Discovery (REPL-2 / SENT-1)
+ *-------------------------------------------------------------------------
+ */
+
+/* Flat ABI endpoint descriptor for replica / topology snapshots (136 bytes). */
+typedef struct valkey_rdma_endpoint {
+    char host[128];
+    int32_t port;
+    int32_t flags; /* bit 0: 1 = online/healthy */
+} valkey_rdma_endpoint_t;
+
+_Static_assert(sizeof(valkey_rdma_endpoint_t) == 136,
+               "valkey_rdma_endpoint_t ABI layout must be 136 bytes");
+
+/*
+ * valkey_rdma_sentinel_get_replicas_tls
+ *      One-shot `SENTINEL REPLICAS <master_name>` discovery returning healthy
+ *      (non-sdown, non-odown, non-disconnected) replicas into `out_replicas`.
+ *      Returns replica count >= 0 on success, or negative on error.
+ */
+int32_t valkey_rdma_sentinel_get_replicas_tls(const char *sentinel_host,
+                                              int32_t sentinel_port,
+                                              const char *master_name,
+                                              int32_t timeout_ms,
+                                              int32_t transport,
+                                              const char *username,
+                                              const char *password,
+                                              const valkey_rdma_tls_config_t *tls_cfg,
+                                              valkey_rdma_cred_cb_t cred_cb,
+                                              void *cred_ctx,
+                                              valkey_rdma_endpoint_t *out_replicas,
+                                              int32_t max_replicas,
+                                              char *err_buf,
+                                              uint32_t err_buf_len);
+
+typedef struct valkey_rdma_sentinel_watcher valkey_rdma_sentinel_watcher_t;
+
+/*
+ * valkey_rdma_sentinel_watcher_start
+ *      Start a background live Sentinel watcher over a comma-separated list of
+ *      `sentinel_endpoints` ("host1:26379,host2:26379"). Performs initial
+ *      synchronous master + replica discovery, then subscribes to Sentinel
+ *      Pub/Sub (`+switch-master`, `+sdown`, `-sdown`, `+slave`, `+reboot`) with
+ *      periodic polling fallback every `poll_interval_ms` (default 5000 ms).
+ *      Returns NULL on initial discovery failure.
+ */
+valkey_rdma_sentinel_watcher_t *valkey_rdma_sentinel_watcher_start(
+    const char *sentinel_endpoints,
+    const char *master_name,
+    int32_t poll_interval_ms,
+    int32_t connect_timeout_ms,
+    int32_t io_timeout_ms,
+    int32_t transport,
+    const char *username,
+    const char *password,
+    const valkey_rdma_tls_config_t *tls_cfg,
+    valkey_rdma_cred_cb_t cred_cb,
+    void *cred_ctx,
+    char *err_buf,
+    uint32_t err_buf_len);
+
+/* Interrupt background watcher thread, join cleanly, and free all resources. */
+void valkey_rdma_sentinel_watcher_stop(valkey_rdma_sentinel_watcher_t *watcher);
+
+/* Pure lock-free atomic topology generation counter (increments on every master/replica change). */
+uint64_t valkey_rdma_sentinel_watcher_generation(const valkey_rdma_sentinel_watcher_t *watcher);
+
+/* Copy current discovered master (host, port) under snapshot lock. Returns OK (0) or ERR (-1). */
+int32_t valkey_rdma_sentinel_watcher_get_master(valkey_rdma_sentinel_watcher_t *watcher,
+                                                char *out_host,
+                                                uint32_t out_host_len,
+                                                int32_t *out_port);
+
+/* Copy current discovered online replicas into `out_replicas`. Returns count >= 0, or -1 on error. */
+int32_t valkey_rdma_sentinel_watcher_get_replicas(valkey_rdma_sentinel_watcher_t *watcher,
+                                                  valkey_rdma_endpoint_t *out_replicas,
+                                                  int32_t max_replicas);
+
+/* Synchronously re-query Sentinels for master and replicas, updating generation if changed. */
+int32_t valkey_rdma_sentinel_watcher_refresh(valkey_rdma_sentinel_watcher_t *watcher);
+
 #ifdef __cplusplus
 }
 #endif

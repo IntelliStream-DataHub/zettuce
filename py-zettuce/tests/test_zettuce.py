@@ -1095,5 +1095,124 @@ class TestTlsAndCredentialRotation(unittest.TestCase):
             shutil.rmtree(cert_dir, ignore_errors=True)
 
 
+class TestReadFromAndLiveSentinelFailover(unittest.TestCase):
+    def test_cluster_read_from_master_replica_and_live_sentinel_pool(self) -> None:
+        from fake_resp_server import FakeRespServer
+
+        with FakeRespServer() as srv_m1, FakeRespServer() as srv_m2, FakeRespServer() as srv_r1, FakeRespServer() as srv_r2, FakeRespServer() as srv_s:
+            srv_m1.set_db_value(b"rf:k", b"from-m1")
+            srv_m2.set_db_value(b"rf:k", b"from-m2")
+            srv_r1.set_db_value(b"rf:k", b"from-r1")
+            srv_r2.set_db_value(b"rf:k", b"from-r2")
+
+            mr_opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, read_from=zt.READ_FROM_REPLICA_PREFERRED)
+
+            # 1. Standalone MasterReplicaPool via INFO REPLICATION discovery + LOWEST_LATENCY EWMA
+            from fake_resp_server import FaultRule
+
+            srv_m1.set_info_replicas([(b"127.0.0.1", srv_r1.port), (b"127.0.0.1", srv_r2.port)])
+            with zt.ValkeyRdmaMasterReplicaPool.discover_from_master("127.0.0.1", srv_m1.port, mr_opts, max_size_per_node=2) as mr:
+                self.assertEqual(len(mr.replicas), 2)
+                vals = [mr.get("rf:k") for _ in range(6)]
+                self.assertGreaterEqual(vals.count("from-r1"), 2)
+                self.assertGreaterEqual(vals.count("from-r2"), 2)
+                self.assertTrue(mr.set("pymr:w", "on-m1"))
+                self.assertEqual(srv_m1.get_db_value(b"pymr:w"), b"on-m1")
+
+                # Regression: LOWEST_LATENCY must record EWMA on MasterReplicaPool and converge on fastest replica r1
+                srv_m1.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=25, remaining=4))
+                srv_r2.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=25, remaining=4))
+                mr.read_from = zt.READ_FROM_LOWEST_LATENCY
+                ll_vals = [mr.get("rf:k") for _ in range(8)]
+                self.assertGreaterEqual(ll_vals[3:].count("from-r1"), 4, f"LOWEST_LATENCY did not converge on r1: {ll_vals}")
+
+                # Regression: penalized r1 recovers via periodic re-probe under LOWEST_LATENCY
+                srv_m1.faults.clear()
+                srv_r2.faults.clear()
+                srv_r1.add_fault(FaultRule(kind="redirect", cmd="GET", remaining=1, extra={"err": "LOADING dataset"}))
+                # Trigger LOADING fallback -> master (penalizes r1 to 10s)
+                self.assertEqual(mr.get("rf:k"), "from-m1")
+                # Now delay m1 and r2; rotating periodic re-probe must recover r1
+                srv_m1.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=10, remaining=60))
+                srv_r2.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=10, remaining=60))
+                rec_vals = [mr.get("rf:k") for _ in range(56)]
+                self.assertGreaterEqual(rec_vals[-6:].count("from-r1"), 4, f"Penalized r1 did not recover: {rec_vals[-10:]}")
+                srv_m1.faults.clear()
+                srv_r2.faults.clear()
+
+            # Regression: strict READ_FROM_REPLICA with 1 dead + 1 live replica succeeds via remaining replica (never master)
+            import socket as _sock
+
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _s:
+                _s.bind(("127.0.0.1", 0))
+                dead_rep_port = _s.getsockname()[1]
+            strict_rep_opts = zt.RdmaOptions(
+                transport=zt.TRANSPORT_TCP, read_from=zt.READ_FROM_REPLICA, connect_timeout_ms=500
+            )
+            with zt.ValkeyRdmaMasterReplicaPool(
+                ("127.0.0.1", srv_m1.port),
+                [("127.0.0.1", dead_rep_port), ("127.0.0.1", srv_r1.port)],
+                strict_rep_opts,
+                max_size_per_node=2,
+            ) as strict_mr:
+                for _ in range(6):
+                    self.assertEqual(strict_mr.get("rf:k"), "from-r1")
+
+            # 2. Cluster ReadFrom with READONLY enforcement
+            srv_m1.set_cluster_slots([(0, 16383, b"127.0.0.1", srv_m1.port)])
+            srv_m1.set_cluster_slot_replicas(0, 16383, [(b"127.0.0.1", srv_r1.port), (b"127.0.0.1", srv_r2.port)])
+            srv_r1.set_replica_of((b"127.0.0.1", srv_m1.port))
+            srv_r2.set_replica_of((b"127.0.0.1", srv_m1.port))
+            with zt.ValkeyRdmaClusterClient("127.0.0.1", srv_m1.port, mr_opts) as cl:
+                self.assertEqual(cl.read_from, zt.READ_FROM_REPLICA_PREFERRED)
+                vals = [cl.get("rf:k") for _ in range(6)]
+                self.assertGreaterEqual(vals.count("from-r1"), 2)
+                self.assertGreaterEqual(vals.count("from-r2"), 2)
+                self.assertTrue(cl.set("pycl:w", "ok-m1"))
+                self.assertEqual(srv_m1.get_db_value(b"pycl:w"), b"ok-m1")
+                cl.set_read_from(zt.READ_FROM_MASTER)
+                self.assertEqual(cl.get("rf:k"), "from-m1")
+
+            # 3. Live SentinelPool (+switch-master promotion + replica reads)
+            srv_r1.set_replica_of(None)
+            srv_s.set_sentinel_master(b"pymaster", b"127.0.0.1", srv_m1.port)
+            srv_s.set_sentinel_replicas(
+                b"pymaster",
+                [(b"127.0.0.1", srv_r1.port, b"slave"), (b"127.0.0.1", 6396, b"slave,s_down")],
+            )
+            with zt.ValkeyRdmaSentinelPool(
+                [("127.0.0.1", srv_s.port)],
+                "pymaster",
+                mr_opts,
+                max_size_per_node=2,
+                poll_interval_ms=500,
+            ) as sp:
+                self.assertEqual(sp.current_master, ("127.0.0.1", srv_m1.port))
+                self.assertEqual(sp.replicas, [("127.0.0.1", srv_r1.port)])
+                self.assertEqual(sp.get("rf:k"), "from-r1")
+                self.assertTrue(sp.set("pysp:before", "v1"))
+                self.assertEqual(srv_m1.get_db_value(b"pysp:before"), b"v1")
+
+                time.sleep(0.08)
+                srv_s.switch_sentinel_master(b"pymaster", b"127.0.0.1", srv_m2.port)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and sp.current_master[1] != srv_m2.port:
+                    time.sleep(0.015)
+                self.assertEqual(sp.current_master, ("127.0.0.1", srv_m2.port))
+                self.assertTrue(sp.set("pysp:after", "v2"))
+                self.assertEqual(srv_m2.get_db_value(b"pysp:after"), b"v2")
+
+                # READONLY refresh-and-retry during silent master demotion
+                srv_m2.set_replica_of((b"127.0.0.1", srv_m1.port))
+                srv_s.set_sentinel_master(b"pymaster", b"127.0.0.1", srv_m1.port)
+                self.assertTrue(sp.set("pysp:ro-retry", "v3"))
+                self.assertEqual(srv_m1.get_db_value(b"pysp:ro-retry"), b"v3")
+                srv_m2.set_replica_of(None)
+
+                # LOADING on replica falls back to master in SentinelPool
+                srv_r1.add_fault(FaultRule(kind="redirect", cmd="GET", remaining=1, extra={"err": "LOADING dataset"}))
+                self.assertEqual(sp.get("rf:k"), "from-m1")
+
+
 if __name__ == "__main__":
     unittest.main()

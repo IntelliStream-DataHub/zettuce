@@ -152,6 +152,28 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         }
     }
 
+    public void setReadFrom(ReadFrom readFrom) {
+        Preconditions.notNull(readFrom, "readFrom must not be null");
+        MemorySegment h = beginCall();
+        try {
+            int rc = RdmaEngineNative.clusterSetReadFrom(h, readFrom.code());
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("setReadFrom failed: " + RdmaEngineNative.clusterLastError(h));
+            }
+        } finally {
+            endCall();
+        }
+    }
+
+    public ReadFrom getReadFrom() {
+        MemorySegment h = beginCall();
+        try {
+            return ReadFrom.fromCode(RdmaEngineNative.clusterGetReadFrom(h));
+        } finally {
+            endCall();
+        }
+    }
+
     public String get(String key) {
         Preconditions.notNull(key, "Key must not be null");
         MemorySegment h = beginCall();

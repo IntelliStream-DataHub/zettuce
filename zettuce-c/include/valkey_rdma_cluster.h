@@ -6,16 +6,19 @@
  *
  * BIG PICTURE
  * -----------
- * Maintains a 16384-slot routing table (`slot_to_node[16384]`) and a pool of
- * persistent RDMA engine connections (one per master node) completely in C.
- * Java invokes cluster commands through a single FFM downcall:
+ * Maintains a 16384-slot routing table (`slot_to_node[16384]`), per-slot
+ * replica tables (`slot_replicas[16384]`), and a pool of persistent RDMA/TCP
+ * engine connections (masters and replicas) completely in C.
+ * Language bindings invoke cluster commands through a single FFM/FFI call:
  *
  *   1. Compute CRC16-CCITT (XMODEM) hash slot with `{hash-tag}` extraction.
- *   2. Look up the owning master node in O(1) via `slot_to_node[slot]`.
+ *   2. Select the target node in O(1): writes, MULTI/WATCH, and cursor SCANs
+ *      always route to `slot_to_node[slot]` (master); read-only commands route
+ *      according to `ReadFrom` (`VK_READ_FROM_*`), sending `READONLY` on
+ *      replica connections and `READWRITE` if a replica is promoted.
  *   3. Execute the command on that node's `valkey_rdma_engine_t`.
  *   4. If the server replies `-MOVED <slot> <ip>:<port>`, transparently update
- *      the slot table, open an RDMA connection to `<ip>:<port>` if needed, and
- *      retry.
+ *      the slot table, open a connection to `<ip>:<port>` if needed, and retry.
  *   5. If the server replies `-ASK <slot> <ip>:<port>`, transparently send
  *      `ASKING` followed by the command to `<ip>:<port>`.
  *
@@ -115,6 +118,23 @@ void valkey_rdma_cluster_interrupt(valkey_rdma_cluster_t *cluster);
 
 int32_t valkey_rdma_cluster_refresh_slots(valkey_rdma_cluster_t *cluster);
 
+/* Read-from-replicas routing policies (REPL-1). */
+#define VK_READ_FROM_MASTER            0 /* Always route to slot master (default) */
+#define VK_READ_FROM_MASTER_PREFERRED  1 /* Master first; fall back to replica on transport error */
+#define VK_READ_FROM_REPLICA_PREFERRED 2 /* Round-robin replica first; fall back to master */
+#define VK_READ_FROM_REPLICA           3 /* Strictly replicas only (error if none available) */
+#define VK_READ_FROM_ANY               4 /* Round-robin across master and replicas */
+#define VK_READ_FROM_LOWEST_LATENCY    5 /* Node among {master, replicas} with lowest EWMA RTT */
+
+/*
+ * valkey_rdma_cluster_set_read_from / valkey_rdma_cluster_get_read_from
+ *      Configure read routing policy for read-only commands. Write commands
+ *      always route to the slot master. Replica connections automatically
+ *      issue READONLY on connect and reconnect.
+ */
+int32_t valkey_rdma_cluster_set_read_from(valkey_rdma_cluster_t *cluster, int32_t read_from);
+int32_t valkey_rdma_cluster_get_read_from(valkey_rdma_cluster_t *cluster);
+
 /*
  * valkey_rdma_cluster_set_retry_policy
  *      Configure the mid-flight retry policy (VK_RETRY_NONE, VK_RETRY_SAFE_ONLY
@@ -123,6 +143,7 @@ int32_t valkey_rdma_cluster_refresh_slots(valkey_rdma_cluster_t *cluster);
  */
 int32_t valkey_rdma_cluster_set_retry_policy(valkey_rdma_cluster_t *cluster, int32_t policy);
 
+/* Return total active cluster node count (masters and replicas). */
 int32_t valkey_rdma_cluster_node_count(valkey_rdma_cluster_t *cluster);
 
 /*

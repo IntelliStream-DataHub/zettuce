@@ -23,10 +23,13 @@ pub use cluster::{key_slot, ClusterClient};
 pub use connection::{Batch, Client, Connection, Metrics, Pool, PooledConnection, ScanResult};
 pub use error::{Error, Result};
 pub use options::{
-    Credentials, CredentialsProvider, RdmaOptions, RetryPolicy, TlsOptions, TlsVerifyMode,
-    TlsVersion, Transport,
+    Credentials, CredentialsProvider, RdmaOptions, ReadFrom, RetryPolicy, TlsOptions,
+    TlsVerifyMode, TlsVersion, Transport,
 };
-pub use pubsub::{HostPort, PubSub, PubSubKind, PubSubMessage, Sentinel};
+pub use pubsub::{
+    HostPort, MasterReplicaPool, PubSub, PubSubKind, PubSubMessage, Sentinel, SentinelPool,
+    SentinelWatcher,
+};
 pub use value::Value;
 
 /// Probe whether `librdmacm.so.1` and `libibverbs.so.1` are available on this host.

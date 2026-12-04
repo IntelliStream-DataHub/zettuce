@@ -98,6 +98,8 @@ public final class RdmaConnectionOptions {
 
     private final CredentialsProvider credentialsProvider;
 
+    private final ReadFrom readFrom;
+
     private RdmaConnectionOptions(Builder builder) {
         this.rxBufferSize = builder.rxBufferSize;
         this.connectTimeout = builder.connectTimeout;
@@ -118,6 +120,7 @@ public final class RdmaConnectionOptions {
         this.rdmaPortOffset = builder.rdmaPortOffset;
         this.tlsOptions = builder.tlsOptions;
         this.credentialsProvider = builder.credentialsProvider;
+        this.readFrom = builder.readFrom;
     }
 
     public static RdmaConnectionOptions defaults() {
@@ -220,6 +223,10 @@ public final class RdmaConnectionOptions {
         return credentialsProvider;
     }
 
+    public ReadFrom getReadFrom() {
+        return readFrom;
+    }
+
     public static final class Builder {
 
         private int rxBufferSize = DEFAULT_RX_BUFFER_SIZE;
@@ -259,6 +266,8 @@ public final class RdmaConnectionOptions {
         private TlsOptions tlsOptions = null;
 
         private CredentialsProvider credentialsProvider = null;
+
+        private ReadFrom readFrom = ReadFrom.MASTER;
 
         private Builder() {
         }
@@ -376,6 +385,12 @@ public final class RdmaConnectionOptions {
 
         public Builder credentialsProvider(CredentialsProvider credentialsProvider) {
             this.credentialsProvider = credentialsProvider;
+            return this;
+        }
+
+        public Builder readFrom(ReadFrom readFrom) {
+            Preconditions.notNull(readFrom, "readFrom must not be null");
+            this.readFrom = readFrom;
             return this;
         }
 

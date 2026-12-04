@@ -92,6 +92,11 @@ static void test_abi_layouts(void) {
     CHECK(offsetof(valkey_rdma_tls_config_t, client_cert_file) == 32, "tls.client_cert_file at 32");
     CHECK(offsetof(valkey_rdma_tls_config_t, client_key_file) == 40, "tls.client_key_file at 40");
     CHECK(offsetof(valkey_rdma_tls_config_t, sni_host) == 48, "tls.sni_host at 48");
+
+    CHECK(sizeof(valkey_rdma_endpoint_t) == 136, "valkey_rdma_endpoint_t must be 136 bytes");
+    CHECK(offsetof(valkey_rdma_endpoint_t, host) == 0, "endpoint.host at 0");
+    CHECK(offsetof(valkey_rdma_endpoint_t, port) == 128, "endpoint.port at 128");
+    CHECK(offsetof(valkey_rdma_endpoint_t, flags) == 132, "endpoint.flags at 132");
     printf("  [PASS] test_abi_layouts\n");
 }
 
@@ -2612,6 +2617,400 @@ static void test_tls_mtls_and_credential_rotation(void) {
     printf("  [PASS] test_tls_mtls_and_credential_rotation (TLS1.2/1.3, mTLS, SNI/IP-SAN, Cluster, Sentinel, cred_cb)\n");
 }
 
+static void test_cluster_read_from_replicas(void) {
+    int pm = 0, pr1 = 0, pr2 = 0;
+    pid_t srv_m = spawn_fake_resp_server(&pm);
+    pid_t srv_r1 = spawn_fake_resp_server(&pr1);
+    pid_t srv_r2 = spawn_fake_resp_server(&pr2);
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *ctl_m = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", pm, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *ctl_r1 = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", pr1, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *ctl_r2 = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", pr2, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl_m && ctl_r1 && ctl_r2, "ctl connects");
+
+    /* Seed distinct tag values so we can observe which node served each GET. */
+    CHECK(valkey_rdma_cmd_set(ctl_m, "rf:k", 4, "from-m", 6, 0, VK_SET_FLAG_NONE) == 1, "seed m");
+    CHECK(valkey_rdma_cmd_set(ctl_r1, "rf:k", 4, "from-r1", 7, 0, VK_SET_FLAG_NONE) == 1, "seed r1");
+    CHECK(valkey_rdma_cmd_set(ctl_r2, "rf:k", 4, "from-r2", 7, 0, VK_SET_FLAG_NONE) == 1, "seed r2");
+
+    char pm_s[16], pr1_s[16], pr2_s[16];
+    snprintf(pm_s, sizeof(pm_s), "%d", pm);
+    snprintf(pr1_s, sizeof(pr1_s), "%d", pr1);
+    snprintf(pr2_s, sizeof(pr2_s), "%d", pr2);
+
+    /* Configure CLUSTER SLOTS with 1 master + 2 replicas, and enforce READONLY on replicas. */
+    const char *slots_cmd[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pm_s};
+    const char *reps_cmd[] = {"FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383", "127.0.0.1", pr1_s, "127.0.0.1", pr2_s};
+    const char *role_rep[] = {"FAKE", "SET_REPLICA", "127.0.0.1", pm_s};
+    fake_cmd(ctl_m, 6, slots_cmd);
+    fake_cmd(ctl_m, 8, reps_cmd);
+    fake_cmd(ctl_r1, 4, role_rep);
+    fake_cmd(ctl_r2, 4, role_rep);
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", pm);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_get_read_from(cl) == VK_READ_FROM_MASTER, "default read_from is MASTER");
+
+    /* 1. MASTER: reads hit master */
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1 && gl == 6 && memcmp(gp, "from-m", 6) == 0,
+          "READ_FROM_MASTER reads from master");
+    valkey_rdma_buffer_free((void *)gp);
+
+    /* 2. REPLICA_PREFERRED: reads auto-send READONLY and round-robin across r1 & r2, writes go to master */
+    CHECK(valkey_rdma_cluster_set_read_from(cl, VK_READ_FROM_REPLICA_PREFERRED) == VALKEY_RDMA_FFM_OK,
+          "set REPLICA_PREFERRED");
+    int saw_r1 = 0, saw_r2 = 0;
+    for (int i = 0; i < 6; i++) {
+        CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1, "REPLICA_PREFERRED GET");
+        if (gl == 7 && memcmp(gp, "from-r1", 7) == 0) saw_r1++;
+        else if (gl == 7 && memcmp(gp, "from-r2", 7) == 0) saw_r2++;
+        else CHECK(0, "unexpected value under REPLICA_PREFERRED");
+        valkey_rdma_buffer_free((void *)gp);
+    }
+    CHECK(saw_r1 >= 2 && saw_r2 >= 2, "REPLICA_PREFERRED balanced reads across r1 and r2");
+
+    /* Writes MUST still route to master (replicas reject SET with -READONLY) */
+    CHECK(valkey_rdma_cluster_set(cl, "rf:w", 4, "master-write", 12, 0, VK_SET_FLAG_NONE) == 1,
+          "write routes to master under REPLICA_PREFERRED");
+    CHECK(valkey_rdma_cmd_get(ctl_m, "rf:w", 4, &gp, &gl) == 1 && gl == 12 && memcmp(gp, "master-write", 12) == 0,
+          "master received write");
+
+    /* 2b. Transaction/WATCH isolation & SCAN pinning under REPLICA_PREFERRED */
+    {
+        const void *w_argv[2] = {"WATCH", "rf:k"};
+        uint32_t w_lens[2] = {5, 4};
+        valkey_rdma_reply_t rep;
+        CHECK(valkey_rdma_cluster_exec(cl, "rf:k", 4, 2, w_argv, w_lens, &rep) == VALKEY_RDMA_FFM_OK, "WATCH rf:k");
+        valkey_rdma_reply_free(&rep);
+        /* GET while WATCH is active MUST stay on master, never escape to a replica! */
+        CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1 && gl == 6 && memcmp(gp, "from-m", 6) == 0,
+              "GET under active WATCH stays pinned to master");
+        valkey_rdma_buffer_free((void *)gp);
+        const void *uw_argv[1] = {"UNWATCH"};
+        uint32_t uw_lens[1] = {7};
+        CHECK(valkey_rdma_cluster_exec(cl, "rf:k", 4, 1, uw_argv, uw_lens, &rep) == VALKEY_RDMA_FFM_OK, "UNWATCH");
+        valkey_rdma_reply_free(&rep);
+
+        /* MULTI + GET + EXEC MUST execute on master */
+        const void *m_argv[1] = {"MULTI"};
+        uint32_t m_lens[1] = {5};
+        CHECK(valkey_rdma_cluster_exec(cl, "rf:k", 4, 1, m_argv, m_lens, &rep) == VALKEY_RDMA_FFM_OK, "MULTI");
+        valkey_rdma_reply_free(&rep);
+        const void *g_argv[2] = {"GET", "rf:k"};
+        uint32_t g_lens[2] = {3, 4};
+        CHECK(valkey_rdma_cluster_exec(cl, "rf:k", 4, 2, g_argv, g_lens, &rep) == VALKEY_RDMA_FFM_OK, "queued GET in MULTI");
+        valkey_rdma_reply_free(&rep);
+        const void *e_argv[1] = {"EXEC"};
+        uint32_t e_lens[1] = {4};
+        CHECK(valkey_rdma_cluster_exec(cl, "rf:k", 4, 1, e_argv, e_lens, &rep) == VALKEY_RDMA_FFM_OK &&
+                  rep.type == VK_REPLY_ARRAY && rep.str_len == 1,
+              "EXEC returned 1 reply");
+        const valkey_rdma_reply_t *elems = (const valkey_rdma_reply_t *)rep.ptr;
+        CHECK(elems[0].type == VK_REPLY_STRING && elems[0].str_len == 6 && memcmp(elems[0].ptr, "from-m", 6) == 0,
+              "MULTI GET executed on master");
+        valkey_rdma_reply_free(&rep);
+
+        /* SCAN must stay pinned to master (never cross-node cursor split) */
+        const char *clr[] = {"FAKE", "CLEAR_LOG"};
+        fake_cmd(ctl_m, 2, clr);
+        fake_cmd(ctl_r1, 2, clr);
+        fake_cmd(ctl_r2, 2, clr);
+        const void *sc_argv[2] = {"SCAN", "0"};
+        uint32_t sc_lens[2] = {4, 1};
+        CHECK(valkey_rdma_cluster_exec(cl, "rf:k", 4, 2, sc_argv, sc_lens, &rep) == VALKEY_RDMA_FFM_OK, "SCAN 0");
+        valkey_rdma_reply_free(&rep);
+        const char *cnt_scan[] = {"FAKE", "COUNT", "SCAN"};
+        CHECK(fake_get_int_cmd(ctl_m, 3, cnt_scan) == 1 &&
+                  fake_get_int_cmd(ctl_r1, 3, cnt_scan) == 0 &&
+                  fake_get_int_cmd(ctl_r2, 3, cnt_scan) == 0,
+              "SCAN stayed pinned to master under REPLICA_PREFERRED");
+
+        /* Replica returning LOADING falls back cleanly to master */
+        const char *load_err[] = {"FAKE", "REDIRECT", "LOADING Valkey is loading the dataset", "GET", "1"};
+        fake_cmd(ctl_r1, 5, load_err);
+        fake_cmd(ctl_r2, 5, load_err);
+        CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1 && gl == 6 && memcmp(gp, "from-m", 6) == 0,
+              "replica LOADING fell back to master");
+        valkey_rdma_buffer_free((void *)gp);
+        const char *rst_r1[] = {"FAKE", "CLEAR_FAULTS"};
+        fake_cmd(ctl_r1, 2, rst_r1);
+        fake_cmd(ctl_r2, 2, rst_r1);
+    }
+
+    /* 3. ANY: hits master + both replicas */
+    CHECK(valkey_rdma_cluster_set_read_from(cl, VK_READ_FROM_ANY) == VALKEY_RDMA_FFM_OK, "set ANY");
+    int saw_m = 0;
+    saw_r1 = 0;
+    saw_r2 = 0;
+    for (int i = 0; i < 9; i++) {
+        CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1, "ANY GET");
+        if (gl == 6 && memcmp(gp, "from-m", 6) == 0) saw_m++;
+        else if (gl == 7 && memcmp(gp, "from-r1", 7) == 0) saw_r1++;
+        else if (gl == 7 && memcmp(gp, "from-r2", 7) == 0) saw_r2++;
+        valkey_rdma_buffer_free((void *)gp);
+    }
+    CHECK(saw_m >= 2 && saw_r1 >= 2 && saw_r2 >= 2, "READ_FROM_ANY hit master and both replicas");
+
+    /* 4. LOWEST_LATENCY: delay master and r2 so r1 wins */
+    const char *delay_m[] = {"FAKE", "DELAY_REPLY", "30", "GET", "4"};
+    const char *delay_r2[] = {"FAKE", "DELAY_REPLY", "30", "GET", "4"};
+    fake_cmd(ctl_m, 5, delay_m);
+    fake_cmd(ctl_r2, 5, delay_r2);
+    CHECK(valkey_rdma_cluster_set_read_from(cl, VK_READ_FROM_LOWEST_LATENCY) == VALKEY_RDMA_FFM_OK, "set LOWEST_LATENCY");
+    int ll_r1 = 0;
+    for (int i = 0; i < 8; i++) {
+        CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1, "LOWEST_LATENCY GET");
+        if (i >= 3 && gl == 7 && memcmp(gp, "from-r1", 7) == 0) ll_r1++;
+        valkey_rdma_buffer_free((void *)gp);
+    }
+    CHECK(ll_r1 >= 4, "LOWEST_LATENCY converged on fastest node r1");
+
+    /* 4a. Penalized r1 (transient LOADING) recovers via periodic re-probe under LOWEST_LATENCY */
+    {
+        const char *clr_f[] = {"FAKE", "CLEAR_FAULTS"};
+        fake_cmd(ctl_m, 2, clr_f);
+        fake_cmd(ctl_r2, 2, clr_f);
+        const char *one_load[] = {"FAKE", "REDIRECT", "LOADING dataset", "GET", "1"};
+        fake_cmd(ctl_r1, 5, one_load);
+        CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1 && gl == 6 && memcmp(gp, "from-m", 6) == 0,
+              "LOWEST_LATENCY LOADING penalized r1 and fell back to master");
+        valkey_rdma_buffer_free((void *)gp);
+        const char *dm2[] = {"FAKE", "DELAY_REPLY", "15", "GET", "60"};
+        const char *dr2[] = {"FAKE", "DELAY_REPLY", "15", "GET", "60"};
+        fake_cmd(ctl_m, 5, dm2);
+        fake_cmd(ctl_r2, 5, dr2);
+        int rec_r1 = 0;
+        for (int i = 0; i < 56; i++) {
+            CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1, "LOWEST_LATENCY recovery GET");
+            if (i >= 50 && gl == 7 && memcmp(gp, "from-r1", 7) == 0) rec_r1++;
+            valkey_rdma_buffer_free((void *)gp);
+        }
+        CHECK(rec_r1 >= 4, "LOWEST_LATENCY periodically re-probed and recovered penalized r1");
+        fake_cmd(ctl_m, 2, clr_f);
+        fake_cmd(ctl_r2, 2, clr_f);
+    }
+
+    /* 4b. Promote r1 to master: cluster must send READWRITE on promoted node and accept writes */
+    {
+        const char *clr[] = {"FAKE", "CLEAR_LOG"};
+        fake_cmd(ctl_r1, 2, clr);
+        const char *role_off[] = {"FAKE", "SET_REPLICA", "OFF"};
+        fake_cmd(ctl_r1, 3, role_off);
+        const char *slots_r1[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pr1_s};
+        const char *reps_r2[] = {"FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383", "127.0.0.1", pr2_s};
+        fake_cmd(ctl_m, 6, slots_r1);
+        fake_cmd(ctl_m, 6, reps_r2);
+        fake_cmd(ctl_r1, 6, slots_r1);
+        fake_cmd(ctl_r1, 6, reps_r2);
+        CHECK(valkey_rdma_cluster_refresh_slots(cl) == VALKEY_RDMA_FFM_OK, "refresh after promoting r1");
+        CHECK(valkey_rdma_cluster_set(cl, "rf:promo", 8, "on-r1", 5, 0, VK_SET_FLAG_NONE) == 1,
+              "write succeeded on promoted r1");
+        const char *cnt_rw[] = {"FAKE", "COUNT", "READWRITE"};
+        CHECK(fake_get_int_cmd(ctl_r1, 3, cnt_rw) >= 1, "promoted r1 received READWRITE");
+
+        /* Restore original master m + replicas r1, r2 for remaining failover tests */
+        fake_cmd(ctl_m, 6, slots_cmd);
+        fake_cmd(ctl_m, 8, reps_cmd);
+        fake_cmd(ctl_r1, 6, slots_cmd);
+        fake_cmd(ctl_r1, 8, reps_cmd);
+        fake_cmd(ctl_r1, 4, role_rep);
+        CHECK(valkey_rdma_cluster_refresh_slots(cl) == VALKEY_RDMA_FFM_OK, "restore original topology");
+    }
+
+    /* 5. Kill both replicas: REPLICA_PREFERRED must fall back cleanly to master! */
+    valkey_rdma_engine_close(ctl_r1);
+    valkey_rdma_engine_close(ctl_r2);
+    kill(srv_r1, SIGTERM);
+    kill(srv_r2, SIGTERM);
+    waitpid(srv_r1, NULL, 0);
+    waitpid(srv_r2, NULL, 0);
+
+    CHECK(valkey_rdma_cluster_set_read_from(cl, VK_READ_FROM_REPLICA_PREFERRED) == VALKEY_RDMA_FFM_OK,
+          "restore REPLICA_PREFERRED");
+    CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) == 1 && gl == 6 && memcmp(gp, "from-m", 6) == 0,
+          "REPLICA_PREFERRED fell back to master after replicas died");
+    valkey_rdma_buffer_free((void *)gp);
+
+    /* 6. Strict REPLICA must fail when all replicas are dead */
+    CHECK(valkey_rdma_cluster_set_read_from(cl, VK_READ_FROM_REPLICA) == VALKEY_RDMA_FFM_OK, "set strict REPLICA");
+    CHECK(valkey_rdma_cluster_get(cl, "rf:k", 4, &gp, &gl) < 0,
+          "strict READ_FROM_REPLICA fails when no replicas are reachable");
+
+    valkey_rdma_cluster_close(cl);
+    valkey_rdma_engine_close(ctl_m);
+    kill(srv_m, SIGTERM);
+    waitpid(srv_m, NULL, 0);
+
+    /* 7. MASTER_PREFERRED fallback when master dies while replica is still alive */
+    {
+        int mp_m = 0, mp_r = 0;
+        pid_t s_m = spawn_fake_resp_server(&mp_m);
+        pid_t s_r = spawn_fake_resp_server(&mp_r);
+        valkey_rdma_engine_t *cm = valkey_rdma_engine_connect_ex(
+            "127.0.0.1", mp_m, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+        valkey_rdma_engine_t *cr = valkey_rdma_engine_connect_ex(
+            "127.0.0.1", mp_r, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+        CHECK(cm && cr, "MASTER_PREFERRED ctl connects");
+        CHECK(valkey_rdma_cmd_set(cm, "mp:k", 4, "mp-m", 4, 0, VK_SET_FLAG_NONE) == 1, "seed mp-m");
+        CHECK(valkey_rdma_cmd_set(cr, "mp:k", 4, "mp-r", 4, 0, VK_SET_FLAG_NONE) == 1, "seed mp-r");
+        char mps[16], rps[16];
+        snprintf(mps, sizeof(mps), "%d", mp_m);
+        snprintf(rps, sizeof(rps), "%d", mp_r);
+        const char *msl[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", mps};
+        const char *mrl[] = {"FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383", "127.0.0.1", rps};
+        const char *rrole[] = {"FAKE", "SET_REPLICA", "127.0.0.1", mps};
+        fake_cmd(cm, 6, msl);
+        fake_cmd(cm, 6, mrl);
+        fake_cmd(cr, 6, msl);
+        fake_cmd(cr, 6, mrl);
+        fake_cmd(cr, 4, rrole);
+
+        char mseed[64];
+        snprintf(mseed, sizeof(mseed), "127.0.0.1:%d", mp_m);
+        valkey_rdma_cluster_t *mcl = valkey_rdma_cluster_connect_ex(
+            mseed, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+        CHECK(mcl != NULL, err);
+        CHECK(valkey_rdma_cluster_set_read_from(mcl, VK_READ_FROM_MASTER_PREFERRED) == VALKEY_RDMA_FFM_OK,
+              "set MASTER_PREFERRED");
+        CHECK(valkey_rdma_cluster_get(mcl, "mp:k", 4, &gp, &gl) == 1 && gl == 4 && memcmp(gp, "mp-m", 4) == 0,
+              "MASTER_PREFERRED hits master first");
+        valkey_rdma_buffer_free((void *)gp);
+
+        valkey_rdma_engine_close(cm);
+        kill(s_m, SIGTERM);
+        waitpid(s_m, NULL, 0);
+
+        CHECK(valkey_rdma_cluster_get(mcl, "mp:k", 4, &gp, &gl) == 1 && gl == 4 && memcmp(gp, "mp-r", 4) == 0,
+              "MASTER_PREFERRED fell back to replica after master died");
+        valkey_rdma_buffer_free((void *)gp);
+
+        valkey_rdma_cluster_close(mcl);
+        valkey_rdma_engine_close(cr);
+        kill(s_r, SIGTERM);
+        waitpid(s_r, NULL, 0);
+    }
+
+    printf("  [PASS] test_cluster_read_from_replicas (MASTER, MASTER_PREFERRED, REPLICA_PREFERRED, REPLICA, ANY, LOWEST_LATENCY, TX/SCAN/LOADING/READWRITE)\n");
+}
+
+static void test_sentinel_live_watcher_and_replicas(void) {
+    int ps = 0, pm1 = 0, pm2 = 0, pr1 = 0;
+    pid_t srv_s = spawn_fake_resp_server(&ps);
+    pid_t srv_m1 = spawn_fake_resp_server(&pm1);
+    pid_t srv_m2 = spawn_fake_resp_server(&pm2);
+    pid_t srv_r1 = spawn_fake_resp_server(&pr1);
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *ctl_s = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", ps, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl_s != NULL, err);
+
+    char pm1_s[16], pm2_s[16], pr1_s[16];
+    snprintf(pm1_s, sizeof(pm1_s), "%d", pm1);
+    snprintf(pm2_s, sizeof(pm2_s), "%d", pm2);
+    snprintf(pr1_s, sizeof(pr1_s), "%d", pr1);
+
+    const char *set_m[] = {"FAKE", "SET_SENTINEL_MASTER", "mymaster", "127.0.0.1", pm1_s};
+    /* Include link_err (master-link-status=err) to verify healthy replicas survive master outage! */
+    const char *set_r[] = {"FAKE", "SET_SENTINEL_REPLICAS", "mymaster",
+                           "127.0.0.1", pr1_s, "slave,link_err",
+                           "127.0.0.1", "6399", "slave,s_down"};
+    fake_cmd(ctl_s, 5, set_m);
+    fake_cmd(ctl_s, 9, set_r);
+
+    /* One-shot replica discovery filters out s_down replica but retains master-link-status=err replica */
+    valkey_rdma_endpoint_t reps[8];
+    int32_t rcnt = valkey_rdma_sentinel_get_replicas_tls(
+        "127.0.0.1", ps, "mymaster", 3000, VALKEY_TRANSPORT_TCP, NULL, NULL, NULL, NULL, NULL,
+        reps, 8, err, sizeof(err));
+    CHECK(rcnt == 1 && strcmp(reps[0].host, "127.0.0.1") == 0 && reps[0].port == pr1,
+          "one-shot SENTINEL REPLICAS filtered s_down and retained link_err replica");
+
+    /* Start live Sentinel watcher with a dead 1st sentinel + live 2nd sentinel (failover seed list) */
+    int dead_sent = reserve_unused_tcp_port();
+    char sent_ep[128];
+    snprintf(sent_ep, sizeof(sent_ep), "127.0.0.1:%d,127.0.0.1:%d", dead_sent, ps);
+    valkey_rdma_sentinel_watcher_t *w = valkey_rdma_sentinel_watcher_start(
+        sent_ep, "mymaster", 1000, 1500, 1500, VALKEY_TRANSPORT_TCP,
+        NULL, NULL, NULL, NULL, NULL, err, sizeof(err));
+    CHECK(w != NULL, err);
+
+    char mhost[128] = {0};
+    int32_t mport = 0;
+    uint64_t g1 = valkey_rdma_sentinel_watcher_generation(w);
+    CHECK(g1 >= 1ULL, "initial sentinel watcher generation >= 1");
+    CHECK(valkey_rdma_sentinel_watcher_get_master(w, mhost, sizeof(mhost), &mport) == VALKEY_RDMA_FFM_OK, "get initial master");
+    CHECK(strcmp(mhost, "127.0.0.1") == 0 && mport == pm1, "initial master == pm1 (via 2nd sentinel)");
+    CHECK(valkey_rdma_sentinel_watcher_get_replicas(w, reps, 8) == 1 && reps[0].port == pr1, "initial replica == pr1");
+
+    /* Give watcher thread a brief moment to complete SUBSCRIBE +switch-master, then fire live switchover! */
+    struct timespec ts = {0, 80 * 1000 * 1000L};
+    nanosleep(&ts, NULL);
+    const char *sw_cmd[] = {"FAKE", "SWITCH_MASTER", "mymaster", "127.0.0.1", pm2_s};
+    fake_cmd(ctl_s, 5, sw_cmd);
+
+    int64_t deadline = test_now_ms() + 3000;
+    while (test_now_ms() < deadline) {
+        if (valkey_rdma_sentinel_watcher_get_master(w, mhost, sizeof(mhost), &mport) == VALKEY_RDMA_FFM_OK &&
+            mport == pm2 && valkey_rdma_sentinel_watcher_generation(w) > g1) {
+            break;
+        }
+        struct timespec step = {0, 10 * 1000 * 1000L};
+        nanosleep(&step, NULL);
+    }
+    CHECK(mport == pm2 && valkey_rdma_sentinel_watcher_generation(w) > g1,
+          "live Sentinel watcher detected +switch-master promotion to pm2");
+    valkey_rdma_sentinel_watcher_stop(w);
+
+    /* Polling fallback when Sentinel rejects SUBSCRIBE (e.g. restricted ACL) */
+    const char *reset_m1[] = {"FAKE", "SET_SENTINEL_MASTER", "pollmaster", "127.0.0.1", pm1_s};
+    const char *deny_sub[] = {"FAKE", "REDIRECT", "NOPERM this user has no permissions to run subscribe", "SUBSCRIBE", "100"};
+    fake_cmd(ctl_s, 5, reset_m1);
+    fake_cmd(ctl_s, 5, deny_sub);
+    snprintf(sent_ep, sizeof(sent_ep), "127.0.0.1:%d", ps);
+    valkey_rdma_sentinel_watcher_t *wp = valkey_rdma_sentinel_watcher_start(
+        sent_ep, "pollmaster", 120, 1500, 1500, VALKEY_TRANSPORT_TCP,
+        NULL, NULL, NULL, NULL, NULL, err, sizeof(err));
+    CHECK(wp != NULL, err);
+    uint64_t gp1 = valkey_rdma_sentinel_watcher_generation(wp);
+    /* Change master WITHOUT publishing +switch-master; periodic poll must pick it up even though SUBSCRIBE failed */
+    const char *set_m2_poll[] = {"FAKE", "SET_SENTINEL_MASTER", "pollmaster", "127.0.0.1", pm2_s};
+    fake_cmd(ctl_s, 5, set_m2_poll);
+    mport = 0;
+    deadline = test_now_ms() + 3000;
+    while (test_now_ms() < deadline) {
+        if (valkey_rdma_sentinel_watcher_get_master(wp, mhost, sizeof(mhost), &mport) == VALKEY_RDMA_FFM_OK &&
+            mport == pm2 && valkey_rdma_sentinel_watcher_generation(wp) > gp1) {
+            break;
+        }
+        struct timespec step = {0, 15 * 1000 * 1000L};
+        nanosleep(&step, NULL);
+    }
+    CHECK(mport == pm2 && valkey_rdma_sentinel_watcher_generation(wp) > gp1,
+          "Sentinel watcher polled master change even when SUBSCRIBE failed");
+    valkey_rdma_sentinel_watcher_stop(wp);
+
+    valkey_rdma_engine_close(ctl_s);
+    kill(srv_s, SIGTERM);
+    kill(srv_m1, SIGTERM);
+    kill(srv_m2, SIGTERM);
+    kill(srv_r1, SIGTERM);
+    waitpid(srv_s, NULL, 0);
+    waitpid(srv_m1, NULL, 0);
+    waitpid(srv_m2, NULL, 0);
+    waitpid(srv_r1, NULL, 0);
+    printf("  [PASS] test_sentinel_live_watcher_and_replicas (+switch-master, 2nd sentinel failover, polling when SUBSCRIBE denied)\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -2642,6 +3041,8 @@ int main(void) {
     test_cl3_topology_refresh_pruning_and_ask_tryagain();
     test_pf4_cluster_per_node_concurrency();
     test_tls_mtls_and_credential_rotation();
+    test_cluster_read_from_replicas();
+    test_sentinel_live_watcher_and_replicas();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");
