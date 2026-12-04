@@ -147,6 +147,9 @@ public final class ValkeyRdmaPool implements AutoCloseable {
         }
         activeCount.decrementAndGet();
         try {
+            if (!closed) {
+                conn.batchResetQuietly();
+            }
             if (closed || !conn.isOpen() || conn.inTransaction() || idle.size() >= maxIdle) {
                 conn.close();
             } else {

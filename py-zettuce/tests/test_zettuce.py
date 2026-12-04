@@ -254,6 +254,124 @@ class Phase2RetriesAndTransactionsTests(unittest.TestCase):
             self.assertNotIn("%.*s", msg)
             self.assertTrue(msg.startswith("Cluster exec failed: ") and len(msg) > len("Cluster exec failed: "))
 
+    def test_lc2_asyncio_cancellation_safe(self) -> None:
+        import asyncio
+        from fake_resp_server import FaultRule
+
+        async def scenario() -> None:
+            opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=5000, auto_reconnect=True)
+            aconn = await zt.AsyncValkeyRdmaConnection.connect("127.0.0.1", self.port, opts)
+            try:
+                for i in range(4):
+                    self.srv.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=5000, remaining=1))
+                    t0 = time.monotonic()
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(aconn.get(f"lc2:slow:{i}"), timeout=0.08)
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 0.8, f"cancelled slow GET did not release promptly: {elapsed:.2f}s")
+                    # Immediately issue commands after cancellation — must reconnect cleanly, never segfault.
+                    self.assertEqual(await aconn.ping(), "PONG")
+                    self.assertTrue(await aconn.set(f"lc2:ok:{i}", f"v{i}"))
+                    self.assertEqual(await aconn.get(f"lc2:ok:{i}"), f"v{i}")
+            finally:
+                await aconn.close()
+
+        asyncio.run(scenario())
+
+    def test_lc3_handle_guards_concurrent_use_and_close(self) -> None:
+        import threading
+        from fake_resp_server import FaultRule
+
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=5000, auto_reconnect=False)
+
+        # 1. Concurrent use on the same connection raises RdmaError instead of corrupting memory.
+        with zt.ValkeyRdmaClient("127.0.0.1", self.port, opts).connect() as conn:
+            self.assertTrue(conn.set("lc3:k", "ok"))
+            self.srv.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=300, remaining=1))
+            t1_res: list[object] = []
+
+            def t1() -> None:
+                t1_res.append(conn.get("lc3:k"))
+
+            th = threading.Thread(target=t1)
+            th.start()
+            time.sleep(0.05)
+            with self.assertRaises(zt.RdmaError) as ctx:
+                conn.ping()
+            self.assertIn("already in use", str(ctx.exception))
+            th.join(timeout=3.0)
+            self.assertEqual(t1_res, ["ok"])
+
+        # 2. Concurrent close() during a blocking GET wakes promptly without UAF/crash.
+        conn2 = zt.ValkeyRdmaClient("127.0.0.1", self.port, opts).connect()
+        self.srv.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=5000, remaining=1))
+        closer = threading.Thread(target=lambda: (time.sleep(0.06), conn2.close()))
+        closer.start()
+        t0 = time.monotonic()
+        with self.assertRaises(zt.RdmaError):
+            conn2.get("lc3:slow")
+        closer.join(timeout=3.0)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # 3. Concurrent cluster.close() during a blocking GET wakes promptly without UAF/crash.
+        cl = zt.ValkeyRdmaClusterClient("127.0.0.1", self.port, opts)
+        self.srv.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=5000, remaining=1))
+        ccloser = threading.Thread(target=lambda: (time.sleep(0.06), cl.close()))
+        ccloser.start()
+        t0 = time.monotonic()
+        with self.assertRaises(zt.RdmaError):
+            cl.get("lc3:cslow")
+        ccloser.join(timeout=3.0)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_lc4_abandoned_and_overlapping_batches(self) -> None:
+        from zettuce import _zettuce_ext as _ext
+
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=3000)
+        with zt.ValkeyRdmaClient("127.0.0.1", self.port, opts).connect() as conn:
+            # 1. Overlapping batches invalidate older batch.
+            b1 = conn.batch()
+            b1.ping()
+            b2 = conn.batch()
+            b2.ping()
+            with self.assertRaises(zt.RdmaError):
+                b1.execute()
+            with self.assertRaises(zt.RdmaError):
+                b1.ping()
+            self.assertEqual(b2.execute(), ["PONG"])
+
+            # 2. Direct C-extension count mismatch raises RdmaError without reading past reply buffer.
+            _ext.batch_reset(conn._eng)
+            _ext.batch_add_ping(conn._eng)
+            _ext.batch_add_ping(conn._eng)
+            _ext.batch_add_ping(conn._eng)
+            with self.assertRaises(zt.RdmaError) as ctx:
+                _ext.batch_exec(conn._eng, 1, True)
+            self.assertIn("mismatch", str(ctx.exception))
+            self.assertEqual(conn.ping(), "PONG")
+
+            # 3. Abandoned context-manager batch resets on exit.
+            with conn.batch() as b:
+                b.set("lc4:py_abandoned", "nope")
+            self.assertEqual(conn.ping(), "PONG")
+            self.assertIsNone(conn.get("lc4:py_abandoned"))
+
+        # 4. Pool release resets abandoned batch on pooled connection.
+        pool = zt.ValkeyRdmaClient("127.0.0.1", self.port, opts).create_pool(max_size=1)
+        try:
+            c1 = pool.acquire()
+            b = c1.batch()
+            b.set("lc4:pool_abandoned", "nope")
+            pool.release(c1)
+            c2 = pool.acquire()
+            try:
+                self.assertEqual(c2.ping(), "PONG")
+                self.assertIsNone(c2.get("lc4:pool_abandoned"))
+            finally:
+                pool.release(c2)
+        finally:
+            pool.close()
+
 
 class LiveRdmaIntegrationTests(unittest.TestCase):
     host: str | None = None

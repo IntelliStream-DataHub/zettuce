@@ -70,8 +70,13 @@ public final class ValkeyRdmaAsyncCommands {
         Preconditions.notNull(builder, "Batch builder must not be null");
         return pool.executeAsync(conn -> {
             ValkeyRdmaBatch batch = conn.batch();
-            builder.accept(batch);
-            return batch.execute();
+            try {
+                builder.accept(batch);
+                return batch.execute();
+            } catch (Throwable t) {
+                conn.batchResetQuietly();
+                throw t;
+            }
         }, executor);
     }
 

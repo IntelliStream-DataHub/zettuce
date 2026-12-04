@@ -127,6 +127,8 @@ typedef struct arena_mark {
 
 struct valkey_rdma_engine {
     valkey_rdma_conn_t *conn;
+    pthread_mutex_t interrupt_mu;
+    uint64_t interrupt_epoch;
     int32_t io_timeout_ms;
     int32_t busy_poll;
     int32_t spin_us;
@@ -1363,6 +1365,7 @@ valkey_rdma_engine_t *valkey_rdma_engine_connect_ex(const char *host,
         return NULL;
     }
 
+    pthread_mutex_init(&eng->interrupt_mu, NULL);
     eng->conn = conn;
     eng->io_timeout_ms = io_timeout_ms > 0 ? io_timeout_ms : 10000;
     valkey_rdma_conn_set_io_timeout(conn, eng->io_timeout_ms);
@@ -1423,11 +1426,28 @@ valkey_rdma_engine_t *valkey_rdma_engine_connect(const char *host,
                                          err_buf, err_buf_len);
 }
 
+void valkey_rdma_engine_interrupt(valkey_rdma_engine_t *eng) {
+    if (!eng) {
+        return;
+    }
+    pthread_mutex_lock(&eng->interrupt_mu);
+    eng->interrupt_epoch++;
+    if (eng->conn) {
+        valkey_rdma_conn_interrupt(eng->conn);
+    }
+    pthread_mutex_unlock(&eng->interrupt_mu);
+}
+
 void valkey_rdma_engine_close(valkey_rdma_engine_t *eng) {
     if (!eng) {
         return;
     }
-    valkey_rdma_close(eng->conn);
+    pthread_mutex_lock(&eng->interrupt_mu);
+    valkey_rdma_conn_t *c = eng->conn;
+    eng->conn = NULL;
+    pthread_mutex_unlock(&eng->interrupt_mu);
+    valkey_rdma_close(c);
+    pthread_mutex_destroy(&eng->interrupt_mu);
     arena_free_tail(eng->arena_head);
     free(eng->tx_staging);
     free(eng->rx_boundary);
@@ -1602,9 +1622,13 @@ int32_t valkey_rdma_engine_reconnect(valkey_rdma_engine_t *eng) {
         return VALKEY_RDMA_FFM_ERR;
     }
     accumulate_conn_metrics(eng);
-    if (eng->conn) {
-        valkey_rdma_close(eng->conn);
-        eng->conn = NULL;
+    pthread_mutex_lock(&eng->interrupt_mu);
+    uint64_t start_epoch = eng->interrupt_epoch;
+    valkey_rdma_conn_t *old_conn = eng->conn;
+    eng->conn = NULL;
+    pthread_mutex_unlock(&eng->interrupt_mu);
+    if (old_conn) {
+        valkey_rdma_close(old_conn);
     }
     eng->rx_boundary_len = 0;
     eng->batch_count = 0;
@@ -1622,8 +1646,22 @@ int32_t valkey_rdma_engine_reconnect(valkey_rdma_engine_t *eng) {
     int attempts = eng->max_retries > 0 ? eng->max_retries : 1;
     char err[256] = {0};
     for (int a = 0; a < attempts; a++) {
+        pthread_mutex_lock(&eng->interrupt_mu);
+        int was_interrupted = (eng->interrupt_epoch != start_epoch);
+        pthread_mutex_unlock(&eng->interrupt_mu);
+        if (was_interrupted) {
+            eng_set_error(eng, "reconnect interrupted");
+            return VALKEY_RDMA_FFM_EOF;
+        }
         if (a > 0) {
             sleep_ms_jitter(eng, eng->base_backoff_ms, a - 1);
+            pthread_mutex_lock(&eng->interrupt_mu);
+            was_interrupted = (eng->interrupt_epoch != start_epoch);
+            pthread_mutex_unlock(&eng->interrupt_mu);
+            if (was_interrupted) {
+                eng_set_error(eng, "reconnect interrupted");
+                return VALKEY_RDMA_FFM_EOF;
+            }
         }
         valkey_rdma_conn_t *nc = valkey_rdma_connect_ex(
             eng->host, eng->port, (eng->src_addr && eng->src_addr[0]) ? eng->src_addr : NULL,
@@ -1633,11 +1671,22 @@ int32_t valkey_rdma_engine_reconnect(valkey_rdma_engine_t *eng) {
             continue;
         }
         valkey_rdma_conn_set_io_timeout(nc, eng->io_timeout_ms);
+        pthread_mutex_lock(&eng->interrupt_mu);
+        if (eng->interrupt_epoch != start_epoch) {
+            pthread_mutex_unlock(&eng->interrupt_mu);
+            valkey_rdma_close(nc);
+            eng_set_error(eng, "reconnect interrupted");
+            return VALKEY_RDMA_FFM_EOF;
+        }
         eng->conn = nc;
+        pthread_mutex_unlock(&eng->interrupt_mu);
         if (replay_session_state(eng) != VALKEY_RDMA_FFM_OK) {
             accumulate_conn_metrics(eng);
-            valkey_rdma_close(eng->conn);
+            pthread_mutex_lock(&eng->interrupt_mu);
+            valkey_rdma_conn_t *bad_conn = eng->conn;
             eng->conn = NULL;
+            pthread_mutex_unlock(&eng->interrupt_mu);
+            valkey_rdma_close(bad_conn);
             return VALKEY_RDMA_FFM_ERR;
         }
         eng->m_reconnects++;

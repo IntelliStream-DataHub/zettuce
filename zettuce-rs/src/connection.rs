@@ -946,16 +946,23 @@ impl<'a> Batch<'a> {
     }
 
     /// Flush all queued commands in one RDMA doorbell and decode every reply.
-    pub fn execute(self) -> Result<Vec<Value>> {
-        if self.count == 0 {
+    pub fn execute(mut self) -> Result<Vec<Value>> {
+        let expected = self.count;
+        self.count = 0;
+        if expected == 0 {
             return Ok(Vec::new());
         }
-        let mut raw = vec![ffi::ValkeyRdmaReply::default(); self.count];
+        let mut raw = vec![ffi::ValkeyRdmaReply::default(); expected];
         let n = unsafe {
             ffi::valkey_rdma_batch_exec(self.conn.eng, raw.as_mut_ptr(), raw.len() as i32)
         };
         if n < 0 {
             return Err(Error::Rdma(format!("batch exec failed: {}", self.conn.last_error())));
+        }
+        if (n as usize) != expected {
+            return Err(Error::Rdma(format!(
+                "batch exec reply count mismatch: expected {expected}, got {n}"
+            )));
         }
         let mut out = Vec::with_capacity(n as usize);
         for r in &raw[..n as usize] {
@@ -965,8 +972,10 @@ impl<'a> Batch<'a> {
     }
 
     /// Flush all queued commands in one RDMA doorbell and discard replies after validating framing.
-    pub fn execute_and_discard(self) -> Result<usize> {
-        if self.count == 0 {
+    pub fn execute_and_discard(mut self) -> Result<usize> {
+        let expected = self.count;
+        self.count = 0;
+        if expected == 0 {
             return Ok(0);
         }
         let n = unsafe { ffi::valkey_rdma_batch_exec(self.conn.eng, ptr::null_mut(), 0) };
@@ -974,6 +983,15 @@ impl<'a> Batch<'a> {
             return Err(Error::Rdma(format!("batch exec failed: {}", self.conn.last_error())));
         }
         Ok(n as usize)
+    }
+}
+
+impl<'a> Drop for Batch<'a> {
+    fn drop(&mut self) {
+        if self.count > 0 && !self.conn.eng.is_null() {
+            unsafe { ffi::valkey_rdma_batch_reset(self.conn.eng) };
+            self.count = 0;
+        }
     }
 }
 

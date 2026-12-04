@@ -82,6 +82,15 @@ valkey_rdma_cluster_t *valkey_rdma_cluster_connect_ex(const char *seed_endpoints
 
 void valkey_rdma_cluster_close(valkey_rdma_cluster_t *cluster);
 
+/*
+ * valkey_rdma_cluster_interrupt
+ *      Thread-safely interrupt all active node connections inside `cluster`
+ *      and stop redirect/backoff loops without freeing `cluster`. The caller
+ *      MUST wait for all in-flight calls to return before calling
+ *      valkey_rdma_cluster_close().
+ */
+void valkey_rdma_cluster_interrupt(valkey_rdma_cluster_t *cluster);
+
 int32_t valkey_rdma_cluster_refresh_slots(valkey_rdma_cluster_t *cluster);
 
 /*

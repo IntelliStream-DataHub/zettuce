@@ -119,6 +119,15 @@ valkey_rdma_engine_t *valkey_rdma_engine_connect_ex(const char *host,
                                                     uint32_t err_buf_len);
 
 void valkey_rdma_engine_close(valkey_rdma_engine_t *eng);
+
+/*
+ * valkey_rdma_engine_interrupt
+ *      Thread-safely interrupt any blocking command or Pub/Sub poll currently
+ *      executing on `eng` without freeing `eng`. The caller MUST wait for all
+ *      in-flight calls to return before calling valkey_rdma_engine_close().
+ */
+void valkey_rdma_engine_interrupt(valkey_rdma_engine_t *eng);
+
 int32_t valkey_rdma_engine_is_connected(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_transport(valkey_rdma_engine_t *eng);
 int32_t valkey_rdma_engine_in_transaction(valkey_rdma_engine_t *eng);

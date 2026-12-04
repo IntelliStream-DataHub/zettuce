@@ -42,9 +42,9 @@ final class JavaTcpRespBackend implements AutoCloseable {
 
     private final RdmaConnectionOptions.Transport activeTransport;
 
-    private Socket tcpSocket;
+    private volatile Socket tcpSocket;
 
-    private SocketChannel unixChannel;
+    private volatile SocketChannel unixChannel;
 
     private BufferedInputStream in;
 
@@ -647,6 +647,29 @@ final class JavaTcpRespBackend implements AutoCloseable {
         }
         in = null;
         out = null;
+    }
+
+    /**
+     * Thread-safely wake an in-flight blocking socket read/write without nulling stream fields
+     * (leaving full cleanup to {@link #close()} once in-flight calls exit).
+     */
+    void interrupt() {
+        closed = true;
+        open = false;
+        Socket s = this.tcpSocket;
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+            }
+        }
+        SocketChannel u = this.unixChannel;
+        if (u != null) {
+            try {
+                u.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     @Override

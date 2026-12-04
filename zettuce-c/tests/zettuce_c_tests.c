@@ -1724,6 +1724,84 @@ static void test_cl3_topology_refresh_pruning_and_ask_tryagain(void) {
     printf("  [PASS] test_cl3_topology_refresh_pruning_and_ask_tryagain\n");
 }
 
+static void *lc1_interrupt_eng_thread(void *arg) {
+    valkey_rdma_engine_t *eng = (valkey_rdma_engine_t *)arg;
+    struct timespec ts = {0, 60 * 1000 * 1000L};
+    nanosleep(&ts, NULL);
+    valkey_rdma_engine_interrupt(eng);
+    return NULL;
+}
+
+static void *lc1_interrupt_cluster_thread(void *arg) {
+    valkey_rdma_cluster_t *cl = (valkey_rdma_cluster_t *)arg;
+    struct timespec ts = {0, 60 * 1000 * 1000L};
+    nanosleep(&ts, NULL);
+    valkey_rdma_cluster_interrupt(cl);
+    return NULL;
+}
+
+static void test_lc1_interrupt_wakes_blocking_calls(int port) {
+    char err[256] = {0};
+
+    /* Test both io_uring (mode=0) and epoll fallback (mode=1) for pubsub_poll interrupt. */
+    for (int mode = 0; mode < 2; mode++) {
+        if (mode == 1) {
+            setenv("ZETTUCE_TCP_NO_IOURING", "1", 1);
+        } else {
+            unsetenv("ZETTUCE_TCP_NO_IOURING");
+        }
+        valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+            "127.0.0.1", port, NULL, 65536, 3000, 5000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+        CHECK(eng != NULL, err);
+        CHECK(valkey_rdma_pubsub_subscribe(eng, "lc1:ch", 6) == VALKEY_RDMA_FFM_OK, "SUBSCRIBE lc1:ch");
+
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, lc1_interrupt_eng_thread, eng) == 0, "pthread_create");
+        valkey_rdma_pubsub_msg_t msg;
+        memset(&msg, 0, sizeof(msg));
+        int64_t t0 = test_now_ms();
+        int32_t rc = valkey_rdma_pubsub_poll(eng, 10000, &msg);
+        int64_t elapsed = test_now_ms() - t0;
+        pthread_join(th, NULL);
+
+        CHECK(rc < 0, "LC-1: interrupted pubsub_poll must return error/EOF");
+        CHECK(elapsed < 1000, "LC-1: interrupted pubsub_poll must wake promptly (<1000ms)");
+        valkey_rdma_engine_close(eng);
+    }
+    unsetenv("ZETTUCE_TCP_NO_IOURING");
+
+    /* Cluster interrupt wakes blocked delayed GET promptly. */
+    valkey_rdma_engine_t *ctl = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl != NULL, err);
+    const char *reset_args[] = {"FAKE", "RESET"};
+    fake_cmd(ctl, 2, reset_args);
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 3000, 10000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    const char *delay_get[] = {"FAKE", "DELAY_REPLY", "5000", "GET", "1"};
+    fake_cmd(ctl, 5, delay_get);
+
+    pthread_t cth;
+    CHECK(pthread_create(&cth, NULL, lc1_interrupt_cluster_thread, cl) == 0, "pthread_create");
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    int64_t t0 = test_now_ms();
+    int32_t crc = valkey_rdma_cluster_get(cl, "lc1:slow", 8, &gp, &gl);
+    int64_t celapsed = test_now_ms() - t0;
+    pthread_join(cth, NULL);
+
+    CHECK(crc < 0, "LC-1: interrupted cluster_get must fail");
+    CHECK(celapsed < 1000, "LC-1: interrupted cluster_get must wake promptly (<1000ms)");
+    valkey_rdma_buffer_free((void *)gp);
+    valkey_rdma_cluster_close(cl);
+    valkey_rdma_engine_close(ctl);
+    printf("  [PASS] test_lc1_interrupt_wakes_blocking_calls (io_uring + epoll + cluster)\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -1744,6 +1822,7 @@ int main(void) {
     test_ce10_tcp_src_addr_bind_error(fake_port);
     test_rt2_cluster_retry_policy(fake_port);
     test_cl1_cluster_thread_safety_stress(fake_port);
+    test_lc1_interrupt_wakes_blocking_calls(fake_port);
     kill(fake_srv, SIGTERM);
     waitpid(fake_srv, NULL, 0);
 

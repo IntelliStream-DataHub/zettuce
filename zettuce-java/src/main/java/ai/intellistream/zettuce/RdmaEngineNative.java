@@ -161,6 +161,8 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_ENG_CLOSE;
 
+    private static final MethodHandle MH_ENG_INTERRUPT;
+
     private static final MethodHandle MH_ENG_IS_CONNECTED;
 
     private static final MethodHandle MH_ENG_LAST_ERROR;
@@ -207,6 +209,8 @@ public final class RdmaEngineNative {
     private static final MethodHandle MH_CLUSTER_CONNECT_EX;
 
     private static final MethodHandle MH_CLUSTER_CLOSE;
+
+    private static final MethodHandle MH_CLUSTER_INTERRUPT;
 
     private static final MethodHandle MH_CLUSTER_REFRESH;
 
@@ -287,6 +291,8 @@ public final class RdmaEngineNative {
         MH_ENG_GET_METRICS = bind(linker, lookup, "valkey_rdma_engine_get_metrics",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         MH_ENG_CLOSE = bind(linker, lookup, "valkey_rdma_engine_close", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_ENG_INTERRUPT = bind(linker, lookup, "valkey_rdma_engine_interrupt",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_ENG_IS_CONNECTED = bind(linker, lookup, "valkey_rdma_engine_is_connected",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
         MH_ENG_LAST_ERROR = bind(linker, lookup, "valkey_rdma_engine_last_error",
@@ -339,6 +345,8 @@ public final class RdmaEngineNative {
                         ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                         ValueLayout.JAVA_INT));
         MH_CLUSTER_CLOSE = bind(linker, lookup, "valkey_rdma_cluster_close", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_CLUSTER_INTERRUPT = bind(linker, lookup, "valkey_rdma_cluster_interrupt",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_CLUSTER_REFRESH = bind(linker, lookup, "valkey_rdma_cluster_refresh_slots",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_CLUSTER_SET_RETRY = bind(linker, lookup, "valkey_rdma_cluster_set_retry_policy",
@@ -567,6 +575,17 @@ public final class RdmaEngineNative {
         }
     }
 
+    public static void engineInterrupt(MemorySegment eng) {
+        if (eng == null || eng.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_ENG_INTERRUPT.invokeExact(eng);
+        } catch (Throwable t) {
+            throw new RdmaException("RDMA engine interrupt error", t);
+        }
+    }
+
     public static boolean engineIsConnected(MemorySegment eng) {
         if (eng == null || eng.equals(MemorySegment.NULL)) {
             return false;
@@ -757,6 +776,17 @@ public final class RdmaEngineNative {
             MH_CLUSTER_CLOSE.invokeExact(cl);
         } catch (Throwable t) {
             throw new RdmaException("clusterClose error", t);
+        }
+    }
+
+    public static void clusterInterrupt(MemorySegment cl) {
+        if (cl == null || cl.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_CLUSTER_INTERRUPT.invokeExact(cl);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterInterrupt error", t);
         }
     }
 

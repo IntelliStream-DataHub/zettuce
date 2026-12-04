@@ -17,9 +17,10 @@
  * caller-owned heap block before releasing its mutex, and this client always
  * releases that block via `RdmaEngineNative.replyFree()` in a `finally` block.
  * As a result, a single `ValkeyRdmaClusterClient` instance may be safely shared
- * across concurrent platform or virtual threads while open (callers must ensure
- * `close()` does not overlap in-flight commands; concurrent close safety is
- * tracked separately).
+ * across concurrent platform or virtual threads, including concurrent `close()`
+ * while calls are in flight (LC-1: in-flight calls are interrupted and native
+ * handles are freed only after the last active call exits). Note that session-
+ * mutating commands such as `MULTI` or `WATCH` require a dedicated connection.
  *
  *-------------------------------------------------------------------------
  */
@@ -41,9 +42,15 @@ import java.util.List;
  */
 public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
-    private volatile MemorySegment clusterHandle;
+    private final Object lifecycleLock = new Object();
 
-    private volatile boolean closed;
+    private MemorySegment clusterHandle;
+
+    private int inFlight;
+
+    private boolean closing;
+
+    private boolean destroyed;
 
     private ValkeyRdmaClusterClient(String seedEndpoints, RdmaConnectionOptions options) {
         Preconditions.notEmpty(seedEndpoints, "Seed endpoints must not be empty");
@@ -114,20 +121,29 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     }
 
     public int nodeCount() {
-        return RdmaEngineNative.clusterNodeCount(requireHandle());
+        MemorySegment h = beginCall();
+        try {
+            return RdmaEngineNative.clusterNodeCount(h);
+        } finally {
+            endCall();
+        }
     }
 
     public void refreshSlots() {
-        MemorySegment h = requireHandle();
-        int rc = RdmaEngineNative.clusterRefreshSlots(h);
-        if (rc != RdmaNative.OK) {
-            throw new RdmaException("CLUSTER SLOTS refresh failed: " + RdmaEngineNative.clusterLastError(h));
+        MemorySegment h = beginCall();
+        try {
+            int rc = RdmaEngineNative.clusterRefreshSlots(h);
+            if (rc != RdmaNative.OK) {
+                throw new RdmaException("CLUSTER SLOTS refresh failed: " + RdmaEngineNative.clusterLastError(h));
+            }
+        } finally {
+            endCall();
         }
     }
 
     public String get(String key) {
         Preconditions.notNull(key, "Key must not be null");
-        MemorySegment h = requireHandle();
+        MemorySegment h = beginCall();
         try (Arena a = Arena.ofConfined()) {
             MemorySegment replySlot = execIntoReply(a, h, key, new String[] { "GET", key }, "Cluster GET failed");
             try {
@@ -147,6 +163,8 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             } finally {
                 RdmaEngineNative.replyFree(replySlot);
             }
+        } finally {
+            endCall();
         }
     }
 
@@ -157,7 +175,6 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     public boolean set(String key, String value, long pxMs, int setFlags) {
         Preconditions.notNull(key, "Key must not be null");
         Preconditions.notNull(value, "Value must not be null");
-        MemorySegment h = requireHandle();
         List<String> cmd = new ArrayList<>(6);
         cmd.add("SET");
         cmd.add(key);
@@ -171,6 +188,7 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         } else if (setFlags == RdmaEngineNative.SET_FLAG_XX) {
             cmd.add("XX");
         }
+        MemorySegment h = beginCall();
         try (Arena a = Arena.ofConfined()) {
             MemorySegment replySlot = execIntoReply(a, h, key, cmd.toArray(new String[0]), "Cluster SET failed");
             try {
@@ -185,12 +203,14 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             } finally {
                 RdmaEngineNative.replyFree(replySlot);
             }
+        } finally {
+            endCall();
         }
     }
 
     public long del(String key) {
         Preconditions.notNull(key, "Key must not be null");
-        MemorySegment h = requireHandle();
+        MemorySegment h = beginCall();
         try (Arena a = Arena.ofConfined()) {
             MemorySegment replySlot = execIntoReply(a, h, key, new String[] { "DEL", key }, "Cluster DEL failed");
             try {
@@ -202,12 +222,14 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             } finally {
                 RdmaEngineNative.replyFree(replySlot);
             }
+        } finally {
+            endCall();
         }
     }
 
     public long incrBy(String key, long delta) {
         Preconditions.notNull(key, "Key must not be null");
-        MemorySegment h = requireHandle();
+        MemorySegment h = beginCall();
         try (Arena a = Arena.ofConfined()) {
             MemorySegment replySlot = execIntoReply(a, h, key, new String[] { "INCRBY", key, Long.toString(delta) },
                     "Cluster INCRBY failed");
@@ -220,12 +242,14 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             } finally {
                 RdmaEngineNative.replyFree(replySlot);
             }
+        } finally {
+            endCall();
         }
     }
 
     public Object execute(String routingKey, String... args) {
         Preconditions.notEmpty(args, "Args must not be empty");
-        MemorySegment h = requireHandle();
+        MemorySegment h = beginCall();
         try (Arena a = Arena.ofConfined()) {
             MemorySegment replySlot = execIntoReply(a, h, routingKey, args, "Cluster exec failed");
             try {
@@ -233,6 +257,8 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             } finally {
                 RdmaEngineNative.replyFree(replySlot);
             }
+        } finally {
+            endCall();
         }
     }
 
@@ -287,23 +313,50 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         return replySlot;
     }
 
-    private MemorySegment requireHandle() {
-        MemorySegment h = this.clusterHandle;
-        if (closed || h == null) {
-            throw new RdmaException("ValkeyRdmaClusterClient is closed");
+    private MemorySegment beginCall() {
+        synchronized (lifecycleLock) {
+            if (closing || destroyed || clusterHandle == null) {
+                throw new RdmaException("ValkeyRdmaClusterClient is closed");
+            }
+            inFlight++;
+            return clusterHandle;
         }
-        return h;
+    }
+
+    private void endCall() {
+        MemorySegment toClose = null;
+        synchronized (lifecycleLock) {
+            inFlight--;
+            if (closing && inFlight == 0 && !destroyed) {
+                destroyed = true;
+                toClose = clusterHandle;
+                clusterHandle = null;
+            }
+        }
+        if (toClose != null) {
+            RdmaEngineNative.clusterClose(toClose);
+        }
     }
 
     @Override
     public void close() {
-        if (!closed) {
-            closed = true;
-            MemorySegment h = this.clusterHandle;
-            this.clusterHandle = null;
-            if (h != null) {
-                RdmaEngineNative.clusterClose(h);
+        MemorySegment toClose = null;
+        synchronized (lifecycleLock) {
+            if (closing) {
+                return;
             }
+            closing = true;
+            if (inFlight == 0 && !destroyed) {
+                destroyed = true;
+                toClose = clusterHandle;
+                clusterHandle = null;
+            } else if (!destroyed && clusterHandle != null) {
+                /* Interrupt while holding lifecycleLock so endCall() cannot free clusterHandle concurrently. */
+                RdmaEngineNative.clusterInterrupt(clusterHandle);
+            }
+        }
+        if (toClose != null) {
+            RdmaEngineNative.clusterClose(toClose);
         }
     }
 

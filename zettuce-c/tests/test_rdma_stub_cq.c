@@ -234,6 +234,32 @@ static void test_stub_cq_reject_oversized_remote_tx_ce10(void) {
     printf("  [PASS] test_stub_cq_reject_oversized_remote_tx_ce10\n");
 }
 
+static void *interrupt_conn_after_delay(void *arg) {
+    valkey_rdma_conn_t *conn = (valkey_rdma_conn_t *)arg;
+    struct timespec ts = {0, 60 * 1000 * 1000L};
+    nanosleep(&ts, NULL);
+    valkey_rdma_conn_interrupt(conn);
+    return NULL;
+}
+
+static void test_stub_cq_interrupt_wakes_rx_wait_lc1(void) {
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 64, 5000) == 0, "rdma_stub_init");
+
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, interrupt_conn_after_delay, ctx.conn) == 0, "pthread_create");
+    int64_t t0 = monotonic_ms();
+    int64_t rc = valkey_rdma_rx_wait(ctx.conn, 5000, 0);
+    int64_t elapsed = monotonic_ms() - t0;
+    pthread_join(th, NULL);
+
+    CHECK(rc == VALKEY_RDMA_FFM_EOF, "LC-1 RDMA interrupt must wake rx_wait with EOF");
+    CHECK(elapsed < 1000, "LC-1 RDMA interrupt must wake promptly (<1000ms)");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_interrupt_wakes_rx_wait_lc1 (%lld ms)\n", (long long)elapsed);
+}
+
 int main(void) {
     printf("=== Zettuce RDMA Stub CQ Read-Path Test Suite (TH-2) ===\n");
     test_stub_cq_tiny_chunks_and_wraps();
@@ -243,6 +269,7 @@ int main(void) {
     test_stub_cq_partial_frame_timeout_ce4();
     test_stub_cq_exact_wrap_nested_array_ce10();
     test_stub_cq_reject_oversized_remote_tx_ce10();
+    test_stub_cq_interrupt_wakes_rx_wait_lc1();
     printf("=== RDMA STUB CQ SUITE PASSED ===\n");
     return 0;
 }

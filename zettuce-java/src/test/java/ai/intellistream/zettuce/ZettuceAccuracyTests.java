@@ -42,6 +42,7 @@ public class ZettuceAccuracyTests {
         }
         testPhase2RetriesAndTransactions();
         testPhase3ClusterThreadSafety();
+        testPhase4LifecycleAndBatches();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -495,6 +496,189 @@ public class ZettuceAccuracyTests {
             stopServer(fakeSrv);
         }
         System.out.println("  [PASS] testPhase3ClusterThreadSafety (CL-1: 8 threads x 3KB/900KB + arrays)");
+    }
+
+    private static void testPhase4LifecycleAndBatches() throws Exception {
+        int[] portOut = new int[1];
+        Process fakeSrv = startFakeRespServer(portOut);
+        int port = portOut[0];
+        try {
+            RdmaConnectionOptions tcpOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(10))
+                    .build();
+
+            if (RdmaNative.isNativeAvailable()) {
+                // LC-1a: Closing ValkeyRdmaPubSub while another thread is blocked in poll() wakes cleanly with zero JVM crash.
+                ValkeyRdmaPubSub sub = ValkeyRdmaPubSub.connect("127.0.0.1", port, tcpOpts);
+                sub.subscribe("lc1:java:ch");
+                long t0 = System.nanoTime();
+                Thread closer = new Thread(() -> {
+                    try {
+                        Thread.sleep(80);
+                    } catch (InterruptedException ignored) {
+                    }
+                    sub.close();
+                });
+                closer.start();
+                boolean pollThrew = false;
+                try {
+                    sub.poll(10_000);
+                } catch (RdmaException expected) {
+                    pollThrew = true;
+                }
+                closer.join(3000);
+                long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+                check("LC-1 PubSub close during poll threw RdmaException", pollThrew);
+                check("LC-1 PubSub close woke promptly (" + elapsedMs + "ms)", elapsedMs < 1500);
+
+                // LC-1b: Closing ValkeyRdmaClusterClient during a slow command wakes cleanly without UAF.
+                try (ValkeyRdmaConnection ctl = Zettuce.connect("127.0.0.1", port, tcpOpts)) {
+                    ValkeyRdmaClusterClient cluster = ValkeyRdmaClusterClient.connect("127.0.0.1", port, tcpOpts);
+                    ctl.execute("FAKE", "DELAY_REPLY", "5000", "GET", "1");
+                    long ct0 = System.nanoTime();
+                    Thread cCloser = new Thread(() -> {
+                        try {
+                            Thread.sleep(80);
+                        } catch (InterruptedException ignored) {
+                        }
+                        cluster.close();
+                    });
+                    cCloser.start();
+                    boolean cThrew = false;
+                    try {
+                        cluster.get("lc1:slow");
+                    } catch (RdmaException expected) {
+                        cThrew = true;
+                    }
+                    cCloser.join(3000);
+                    long celapsed = (System.nanoTime() - ct0) / 1_000_000L;
+                    check("LC-1 Cluster close during slow GET threw RdmaException", cThrew);
+                    check("LC-1 Cluster close woke promptly (" + celapsed + "ms)", celapsed < 1500);
+                }
+            }
+
+            // LC-1c: Closing ValkeyRdmaConnection (native or pure-Java fallback) during a slow command wakes cleanly.
+            try (ValkeyRdmaConnection ctl = Zettuce.connect("127.0.0.1", port, tcpOpts)) {
+                ValkeyRdmaConnection slowConn = Zettuce.connect("127.0.0.1", port, tcpOpts);
+                ctl.execute("FAKE", "DELAY_REPLY", "5000", "GET", "1");
+                long ct0 = System.nanoTime();
+                Thread connCloser = new Thread(() -> {
+                    try {
+                        Thread.sleep(80);
+                    } catch (InterruptedException ignored) {
+                    }
+                    slowConn.close();
+                });
+                connCloser.start();
+                boolean connThrew = false;
+                try {
+                    slowConn.get("lc1:conn_slow");
+                } catch (RdmaException expected) {
+                    connThrew = true;
+                }
+                connCloser.join(3000);
+                long celapsed = (System.nanoTime() - ct0) / 1_000_000L;
+                check("LC-1 Connection close during slow GET threw RdmaException", connThrew);
+                check("LC-1 Connection close woke promptly (" + celapsed + "ms)", celapsed < 1500);
+
+                // LC-1d: Stress close() racing with short completing PINGs (native + pure-Java fallback; no UAF or NPE).
+                for (int iter = 0; iter < 40; iter++) {
+                    ValkeyRdmaConnection raceConn = Zettuce.connect("127.0.0.1", port, tcpOpts);
+                    Thread tClose = new Thread(raceConn::close);
+                    Throwable[] unexpected = new Throwable[1];
+                    Thread tCmd = new Thread(() -> {
+                        try {
+                            for (int k = 0; k < 5; k++) {
+                                raceConn.ping();
+                            }
+                        } catch (RdmaException expected) {
+                            // Expected when close() wins the race.
+                        } catch (Throwable t) {
+                            unexpected[0] = t;
+                        }
+                    });
+                    tCmd.start();
+                    tClose.start();
+                    tCmd.join(3000);
+                    tClose.join(3000);
+                    check("LC-1d race iteration " + iter + " had no unexpected exception: " + unexpected[0],
+                            unexpected[0] == null);
+                }
+                if (RdmaNative.isNativeAvailable()) {
+                    for (int iter = 0; iter < 20; iter++) {
+                        ValkeyRdmaClusterClient raceCl = ValkeyRdmaClusterClient.connect("127.0.0.1", port, tcpOpts);
+                        Thread tClose = new Thread(raceCl::close);
+                        Throwable[] unexpected = new Throwable[1];
+                        Thread tCmd = new Thread(() -> {
+                            try {
+                                for (int k = 0; k < 5; k++) {
+                                    raceCl.get("lc1:race");
+                                }
+                            } catch (RdmaException expected) {
+                                // Expected when close() wins the race.
+                            } catch (Throwable t) {
+                                unexpected[0] = t;
+                            }
+                        });
+                        tCmd.start();
+                        tClose.start();
+                        tCmd.join(3000);
+                        tClose.join(3000);
+                        check("LC-1d cluster race iteration " + iter + " had no unexpected exception: " + unexpected[0],
+                                unexpected[0] == null);
+                    }
+                }
+
+                // LC-4: Abandoned batches in AsyncCommands.executeBatch, pool.release, and overlapping batch invalidation.
+                try (ValkeyRdmaPool pool = ValkeyRdmaClient.create("127.0.0.1", port, tcpOpts).createPool(1)) {
+                    ValkeyRdmaAsyncCommands async = pool.async();
+                    boolean builderFailed = false;
+                    try {
+                        async.executeBatch(b -> {
+                            b.set("lc4:abandoned", "should-not-run");
+                            throw new IllegalStateException("builder boom");
+                        }).get(5, TimeUnit.SECONDS);
+                    } catch (Exception expected) {
+                        builderFailed = true;
+                    }
+                    check("LC-4 executeBatch propagated builder failure", builderFailed);
+                    check("LC-4 pool connection healthy after failed executeBatch",
+                            "PONG".equals(async.ping().get(5, TimeUnit.SECONDS)));
+                    check("LC-4 abandoned executeBatch SET was never flushed", ctl.get("lc4:abandoned") == null);
+
+                    // Abandoned batch on manual borrow + release
+                    ValkeyRdmaConnection borrowed = pool.borrow();
+                    ValkeyRdmaBatch abandoned = borrowed.batch();
+                    abandoned.set("lc4:pool_abandoned", "nope");
+                    pool.release(borrowed);
+                    ValkeyRdmaConnection next = pool.borrow();
+                    try {
+                        check("LC-4 next borrower PING clean", "PONG".equals(next.ping()));
+                        check("LC-4 pool abandoned SET was never flushed", ctl.get("lc4:pool_abandoned") == null);
+
+                        // Overlapping batches invalidate older batch
+                        ValkeyRdmaBatch b1 = next.batch();
+                        b1.ping();
+                        ValkeyRdmaBatch b2 = next.batch();
+                        b2.ping();
+                        boolean staleThrew = false;
+                        try {
+                            b1.execute();
+                        } catch (RdmaException expected) {
+                            staleThrew = true;
+                        }
+                        check("LC-4 older batch invalidated on execute", staleThrew);
+                        check("LC-4 newer batch executes cleanly", List.of("PONG").equals(b2.execute()));
+                    } finally {
+                        pool.release(next);
+                    }
+                }
+            }
+        } finally {
+            stopServer(fakeSrv);
+        }
+        System.out.println("  [PASS] testPhase4LifecycleAndBatches (LC-1, LC-4)");
     }
 
     private static void testBinaryEmptyVsNullAndUtf8(String host, int port) {

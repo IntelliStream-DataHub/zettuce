@@ -305,6 +305,30 @@ fn phase3_cluster_thread_safety_cl1() {
 }
 
 #[test]
+fn phase4_abandoned_batch_drop_lc4() {
+    let (_srv, port) = start_fake_resp_server();
+    let mut conn = Client::with_options("127.0.0.1", port, RdmaOptions::tcp())
+        .connect()
+        .unwrap();
+
+    // Queue commands into a Batch and drop it without calling execute().
+    {
+        let mut batch = conn.batch().unwrap();
+        batch.set("lc4:rs_abandoned", "never").unwrap();
+        batch.ping().unwrap();
+    } // Drop resets the C batch buffer.
+
+    conn.ping().unwrap();
+    assert_eq!(conn.get("lc4:rs_abandoned").unwrap(), None);
+
+    // Subsequent batch on the same connection contains ONLY its own command.
+    let mut b2 = conn.batch().unwrap();
+    b2.ping().unwrap();
+    let replies = b2.execute().unwrap();
+    assert_eq!(replies, vec![Value::Bytes(b"PONG".to_vec())]);
+}
+
+#[test]
 fn end_to_end_rust_rdma_client_pool_reconnect_pubsub_sentinel_and_cluster() {
     if !zettuce::is_available() {
         eprintln!("SKIP: RDMA runtime not available");

@@ -196,6 +196,16 @@ valkey_rdma_conn_t *valkey_rdma_connect_ex(const char *host,
                                            uint32_t err_buf_len);
 
 void valkey_rdma_close(valkey_rdma_conn_t *conn);
+
+/*
+ * valkey_rdma_conn_interrupt
+ *      Thread-safely wake any in-flight blocking I/O on `conn` (TCP/Unix
+ *      socket shutdown + eventfd kick) without freeing `conn`. Safe to invoke
+ *      from another thread during concurrent close() or task cancellation
+ *      (LC-1, LC-2).
+ */
+void valkey_rdma_conn_interrupt(valkey_rdma_conn_t *conn);
+
 void valkey_rdma_mark_disconnected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn);
 int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn);

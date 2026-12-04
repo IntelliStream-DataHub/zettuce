@@ -299,6 +299,7 @@ struct valkey_rdma_conn {
     int busy_poll;
     int evfd;
     int32_t io_timeout_ms;
+    _Atomic int interrupted;
 
     /* Pre-initialized TX work request template (only 5 fields updated per send). */
     struct ibv_sge tx_sge;
@@ -949,9 +950,19 @@ static int handle_cm_events(valkey_rdma_conn_t *conn, uint32_t rx_buf_size, int3
     return rc;
 }
 
+static inline int conn_is_interrupted(const valkey_rdma_conn_t *conn) {
+    return conn && atomic_load_explicit(&conn->interrupted, memory_order_acquire) != 0;
+}
+
 static int wait_epoll_events(valkey_rdma_conn_t *conn, int32_t timeout_ms) {
     struct epoll_event events[4];
     int n;
+
+    if (UNLIKELY(conn_is_interrupted(conn))) {
+        conn->state.connected = 0;
+        conn_set_error(conn, "connection interrupted");
+        return VALKEY_RDMA_FFM_EOF;
+    }
 
     for (;;) {
         n = epoll_wait(conn->epoll_fd, events, 4, timeout_ms);
@@ -962,6 +973,11 @@ static int wait_epoll_events(valkey_rdma_conn_t *conn, int32_t timeout_ms) {
             return timeout_ms == 0 ? VALKEY_RDMA_FFM_OK : VALKEY_RDMA_FFM_TIMEOUT;
         }
         if (errno == EINTR) {
+            if (UNLIKELY(conn_is_interrupted(conn))) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "connection interrupted");
+                return VALKEY_RDMA_FFM_EOF;
+            }
             continue;
         }
         conn_set_error(conn, "RDMA: epoll_wait failed: %s", strerror(errno));
@@ -977,6 +993,11 @@ static int wait_epoll_events(valkey_rdma_conn_t *conn, int32_t timeout_ms) {
             }
         } else if (fd == conn->evfd) {
             eventfd_ack(conn->evfd);
+            if (UNLIKELY(conn_is_interrupted(conn))) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "connection interrupted");
+                return VALKEY_RDMA_FFM_EOF;
+            }
         } else if (conn->cm_channel && fd == conn->cm_channel->fd) {
             int rc = handle_cm_events(conn, conn->state.recv_length, 0);
             if (rc != VALKEY_RDMA_FFM_OK) {
@@ -1675,7 +1696,17 @@ static int32_t tcp_tx_commit_timeout(valkey_rdma_conn_t *conn, uint32_t length, 
             pfd.fd = conn->tcp_fd;
             pfd.events = POLLOUT;
             pfd.revents = 0;
+            if (UNLIKELY(conn_is_interrupted(conn))) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "connection interrupted");
+                return VALKEY_RDMA_FFM_EOF;
+            }
             int pr = poll(&pfd, 1, (int)rem_ms);
+            if (UNLIKELY(conn_is_interrupted(conn))) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "connection interrupted");
+                return VALKEY_RDMA_FFM_EOF;
+            }
             if (pr > 0) {
                 continue;
             }
@@ -1745,6 +1776,11 @@ static int64_t tcp_rx_poll(valkey_rdma_conn_t *conn) {
 static int64_t tcp_rx_wait_more(valkey_rdma_conn_t *conn, uint32_t previous_avail, int32_t timeout_ms) {
     if (UNLIKELY(!conn || conn->tcp_fd < 0)) {
         return VALKEY_RDMA_FFM_ERR;
+    }
+    if (UNLIKELY(conn_is_interrupted(conn))) {
+        conn->state.connected = 0;
+        conn_set_error(conn, "connection interrupted");
+        return VALKEY_RDMA_FFM_EOF;
     }
     if (conn->state.recv_offset == conn->state.rx_offset) {
         conn->state.recv_offset = 0;
@@ -1851,6 +1887,11 @@ static int64_t tcp_rx_wait_more(valkey_rdma_conn_t *conn, uint32_t previous_avai
                 eventfd_ack(conn->evfd);
             }
         }
+        if (UNLIKELY(conn_is_interrupted(conn))) {
+            conn->state.connected = 0;
+            conn_set_error(conn, "connection interrupted");
+            return VALKEY_RDMA_FFM_EOF;
+        }
         int64_t avail = tcp_rx_poll(conn);
         if (avail < 0 || avail > (int64_t)previous_avail) {
             return avail;
@@ -1878,6 +1919,11 @@ int64_t valkey_rdma_tcp_send_and_recv(valkey_rdma_conn_t *conn,
                                       uint32_t length,
                                       int32_t timeout_ms) {
     if (UNLIKELY(!conn || !conn->state.connected || conn->tcp_fd < 0)) {
+        return VALKEY_RDMA_FFM_EOF;
+    }
+    if (UNLIKELY(conn_is_interrupted(conn))) {
+        conn->state.connected = 0;
+        conn_set_error(conn, "connection interrupted");
         return VALKEY_RDMA_FFM_EOF;
     }
     if (UNLIKELY(length == 0)) {
@@ -2338,6 +2384,19 @@ void valkey_rdma_close(valkey_rdma_conn_t *conn) {
     free(conn);
 }
 
+void valkey_rdma_conn_interrupt(valkey_rdma_conn_t *conn) {
+    if (!conn) {
+        return;
+    }
+    atomic_store_explicit(&conn->interrupted, 1, memory_order_release);
+    if (conn->transport != VALKEY_TRANSPORT_RDMA && conn->tcp_fd >= 0) {
+        (void)shutdown(conn->tcp_fd, SHUT_RDWR);
+    }
+    if (conn->evfd >= 0) {
+        eventfd_kick(conn->evfd);
+    }
+}
+
 void valkey_rdma_mark_disconnected(valkey_rdma_conn_t *conn) {
     if (conn) {
         conn->state.connected = 0;
@@ -2345,7 +2404,7 @@ void valkey_rdma_mark_disconnected(valkey_rdma_conn_t *conn) {
 }
 
 int32_t valkey_rdma_is_connected(valkey_rdma_conn_t *conn) {
-    return (conn && conn->state.connected) ? 1 : 0;
+    return (conn && conn->state.connected && !conn_is_interrupted(conn)) ? 1 : 0;
 }
 
 int32_t valkey_rdma_conn_transport(valkey_rdma_conn_t *conn) {
@@ -2689,6 +2748,11 @@ int64_t valkey_rdma_rx_wait(valkey_rdma_conn_t *conn, int32_t timeout_ms, int32_
     if (spin_us > 0) {
         int64_t spin_deadline = monotonic_us() + spin_us;
         for (;;) {
+            if (UNLIKELY(conn_is_interrupted(conn))) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "connection interrupted");
+                return VALKEY_RDMA_FFM_EOF;
+            }
             avail = valkey_rdma_rx_poll_spin(conn, 64);
             if (avail != 0) {
                 return avail;
@@ -2762,6 +2826,11 @@ int64_t valkey_rdma_rx_wait_more(valkey_rdma_conn_t *conn,
     if (spin_us > 0) {
         int64_t spin_deadline = monotonic_us() + spin_us;
         for (;;) {
+            if (UNLIKELY(conn_is_interrupted(conn))) {
+                conn->state.connected = 0;
+                conn_set_error(conn, "connection interrupted");
+                return VALKEY_RDMA_FFM_EOF;
+            }
             for (int i = 0; i < 64; i++) {
                 int rc = poll_cq_drain(conn);
                 if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {

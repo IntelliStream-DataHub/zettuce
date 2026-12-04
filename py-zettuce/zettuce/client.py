@@ -127,7 +127,7 @@ class ValkeyRdmaConnection:
     and the C valkey_rdma_engine_t (releasing the GIL on every RDMA round-trip).
     """
 
-    __slots__ = ("host", "port", "options", "_eng", "_closed", "auto_reconnect", "decode_responses")
+    __slots__ = ("host", "port", "options", "_eng", "_closed", "_batch_gen", "_interrupted", "auto_reconnect", "decode_responses")
 
     def __init__(self, host: str, port: int, options: Optional[RdmaOptions] = None) -> None:
         opts = options or RdmaOptions.defaults()
@@ -137,6 +137,8 @@ class ValkeyRdmaConnection:
         self.auto_reconnect = opts.auto_reconnect
         self.decode_responses = opts.decode_responses
         self._closed = False
+        self._batch_gen = 0
+        self._interrupted = False
         self._eng = self._open_engine()
 
     def _open_engine(self) -> Any:
@@ -218,6 +220,9 @@ class ValkeyRdmaConnection:
     def _ensure_connected(self, cmd_name: Optional[str] = None) -> Any:
         if self._closed:
             raise RdmaError("Connection is closed")
+        if self._interrupted:
+            self._interrupted = False
+            raise RdmaError("Connection interrupted")
         if self._eng is None or not _ext.engine_is_connected(self._eng):
             if self._eng is not None and self._in_tx_or_watch():
                 if cmd_name in ("EXEC", "DISCARD"):
@@ -233,7 +238,7 @@ class ValkeyRdmaConnection:
         return self._eng
 
     def _can_retry_mid_flight(self, idempotent: bool) -> bool:
-        if (not self.auto_reconnect) or self._in_tx_or_watch():
+        if self._closed or self._interrupted or (not self.auto_reconnect) or self._in_tx_or_watch():
             return False
         pol = self.options.retry_policy
         if pol == RETRY_NONE:
@@ -467,10 +472,30 @@ class ValkeyRdmaConnection:
     def batch(self) -> "ValkeyRdmaBatch":
         if self._closed:
             raise RdmaError("Connection is closed")
+        self._batch_gen += 1
         if self._eng is not None:
             _ext.batch_reset(self._eng)
         self._ensure_connected()
-        return ValkeyRdmaBatch(self)
+        return ValkeyRdmaBatch(self, self._batch_gen)
+
+    def _reset_batch_quietly(self) -> None:
+        self._batch_gen += 1
+        eng = self._eng
+        if eng is not None and not self._closed:
+            try:
+                _ext.batch_reset(eng)
+            except Exception:
+                pass
+
+    def _clear_interrupt(self) -> None:
+        self._interrupted = False
+
+    def interrupt(self) -> None:
+        """Thread-safely interrupt any blocking command currently executing on this connection."""
+        self._interrupted = True
+        eng = self._eng
+        if eng is not None:
+            _ext.engine_interrupt(eng)
 
     def ping_burst(self, count: int) -> int:
         if self._closed:
@@ -502,37 +527,83 @@ class ValkeyRdmaConnection:
 class ValkeyRdmaBatch:
     """Fluent C-side single-doorbell zero-copy pipeline."""
 
-    __slots__ = ("_conn", "_count")
+    __slots__ = ("_conn", "_gen", "_count")
 
-    def __init__(self, conn: ValkeyRdmaConnection) -> None:
+    def __init__(self, conn: ValkeyRdmaConnection, gen: int) -> None:
         self._conn = conn
+        self._gen = gen
         self._count = 0
 
+    def _check_active(self) -> Any:
+        if self._conn._closed or self._conn._eng is None:
+            raise RdmaError("Connection is closed")
+        if self._gen != self._conn._batch_gen:
+            raise RdmaError("ValkeyRdmaBatch is no longer active (superseded or already executed)")
+        return self._conn._eng
+
     def ping(self) -> "ValkeyRdmaBatch":
-        _ext.batch_add_ping(self._conn._eng)
+        eng = self._check_active()
+        try:
+            _ext.batch_add_ping(eng)
+        except Exception:
+            self._count = 0
+            self._conn._reset_batch_quietly()
+            raise
         self._count += 1
         return self
 
     def get(self, key: BytesOrStr) -> "ValkeyRdmaBatch":
-        _ext.batch_add_get(self._conn._eng, key)
+        eng = self._check_active()
+        try:
+            _ext.batch_add_get(eng, key)
+        except Exception:
+            self._count = 0
+            self._conn._reset_batch_quietly()
+            raise
         self._count += 1
         return self
 
     def set(self, key: BytesOrStr, value: BytesOrStr) -> "ValkeyRdmaBatch":
-        _ext.batch_add_set(self._conn._eng, key, value)
+        eng = self._check_active()
+        try:
+            _ext.batch_add_set(eng, key, value)
+        except Exception:
+            self._count = 0
+            self._conn._reset_batch_quietly()
+            raise
         self._count += 1
         return self
 
     def command(self, *args: Any) -> "ValkeyRdmaBatch":
-        _ext.batch_add(self._conn._eng, args)
+        eng = self._check_active()
+        try:
+            _ext.batch_add(eng, args)
+        except Exception:
+            self._count = 0
+            self._conn._reset_batch_quietly()
+            raise
         self._count += 1
         return self
 
     def execute(self, *, decode: Optional[bool] = None) -> List[Any]:
+        eng = self._check_active()
         dec = self._conn.decode_responses if decode is None else decode
         cnt = self._count
         self._count = 0
-        return list(_ext.batch_exec(self._conn._eng, cnt, dec))
+        self._conn._batch_gen += 1
+        try:
+            return list(_ext.batch_exec(eng, cnt, dec))
+        except Exception:
+            self._conn._reset_batch_quietly()
+            raise
+
+    def __enter__(self) -> "ValkeyRdmaBatch":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._count > 0 and self._gen == self._conn._batch_gen:
+            self._count = 0
+            self._conn._reset_batch_quietly()
 
 
 class ValkeyRdmaPool:
@@ -610,6 +681,8 @@ class ValkeyRdmaPool:
         return conn
 
     def release(self, conn: ValkeyRdmaConnection) -> None:
+        if not self._closed:
+            conn._reset_batch_quietly()
         if self._closed or not conn.is_open or conn.in_transaction:
             conn.close()
             with self._lock:
