@@ -13,10 +13,41 @@ pub fn key_slot(key: &[u8]) -> u16 {
     unsafe { ffi::valkey_rdma_key_slot(key.as_ptr() as *const c_void, key.len() as u32) }
 }
 
-/// Valkey Cluster client backed by `valkey_rdma_cluster_t` in C.
+/// RAII owner of a single-block caller-owned `ValkeyRdmaReply` returned by
+/// `valkey_rdma_cluster_exec` (CL-1 / D1). Guarantees `valkey_rdma_reply_free`
+/// runs on every exit path, including decoding errors or panics.
+struct ReplyGuard(ffi::ValkeyRdmaReply);
+
+impl ReplyGuard {
+    fn new() -> Self {
+        Self(ffi::ValkeyRdmaReply::default())
+    }
+
+    fn error_string(&self) -> Option<String> {
+        if self.0.r#type != ffi::VK_REPLY_ERROR {
+            return None;
+        }
+        if self.0.str_len == 0 || self.0.ptr.is_null() {
+            return Some(String::new());
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(self.0.ptr as *const u8, self.0.str_len as usize) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+impl Drop for ReplyGuard {
+    fn drop(&mut self) {
+        unsafe { ffi::valkey_rdma_reply_free(&mut self.0) };
+    }
+}
+
+/// Thread-safe Valkey Cluster client backed by `valkey_rdma_cluster_t` in C.
 ///
-/// Maintains a 16,384-slot routing table and persistent RDMA connections to cluster masters,
-/// transparently following `-MOVED` and `-ASK` redirects inside C.
+/// Maintains a 16,384-slot routing table and persistent RDMA/TCP connections to cluster masters,
+/// transparently following `-MOVED` and `-ASK` redirects inside C. Replies are deep-copied into
+/// caller-owned memory before releasing internal locks, so `Arc<ClusterClient>` can be safely
+/// shared across threads without external synchronization.
 pub struct ClusterClient {
     handle: *mut ffi::valkey_rdma_cluster_t,
 }
@@ -96,10 +127,13 @@ impl ClusterClient {
         unsafe { ffi::valkey_rdma_cluster_node_count(self.handle).max(0) as usize }
     }
 
-    pub fn refresh_slots(&mut self) -> Result<()> {
+    pub fn refresh_slots(&self) -> Result<()> {
         let rc = unsafe { ffi::valkey_rdma_cluster_refresh_slots(self.handle) };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("refresh_slots failed: {}", self.last_error())));
+            return Err(Error::Rdma(format!(
+                "refresh_slots failed: {}",
+                self.last_error()
+            )));
         }
         Ok(())
     }
@@ -115,33 +149,68 @@ impl ClusterClient {
         }
     }
 
-    pub fn get_bytes(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut out_ptr: *const c_void = ptr::null();
-        let mut out_len: u32 = 0;
+    fn exec_reply(
+        &self,
+        routing_key: &[u8],
+        args: &[&[u8]],
+        err_prefix: &str,
+    ) -> Result<ReplyGuard> {
+        let ptrs: Vec<*const c_void> = args.iter().map(|s| s.as_ptr() as *const c_void).collect();
+        let lens: Vec<u32> = args.iter().map(|s| s.len() as u32).collect();
+        let mut guard = ReplyGuard::new();
         let rc = unsafe {
-            ffi::valkey_rdma_cluster_get(
+            ffi::valkey_rdma_cluster_exec(
                 self.handle,
-                key.as_ptr() as *const c_void,
-                key.len() as u32,
-                &mut out_ptr,
-                &mut out_len,
+                if routing_key.is_empty() {
+                    ptr::null()
+                } else {
+                    routing_key.as_ptr() as *const c_void
+                },
+                routing_key.len() as u32,
+                args.len() as i32,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                &mut guard.0,
             )
         };
-        if rc < 0 {
-            return Err(Error::Rdma(format!("cluster GET failed: {}", self.last_error())));
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            let msg = guard
+                .error_string()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.last_error());
+            return Err(Error::Rdma(format!("{err_prefix}: {msg}")));
         }
-        if rc == 0 {
-            return Ok(None);
-        }
-        let slice = if out_len == 0 || out_ptr.is_null() {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize) }
-        };
-        Ok(Some(slice.to_vec()))
+        Ok(guard)
     }
 
-    pub fn get(&mut self, key: &str) -> Result<Option<String>> {
+    pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let guard = self.exec_reply(key, &[b"GET", key], "cluster GET failed")?;
+        match guard.0.r#type {
+            ffi::VK_REPLY_NIL => Ok(None),
+            ffi::VK_REPLY_ERROR => {
+                let msg = guard.error_string().unwrap_or_default();
+                Err(Error::Rdma(format!("cluster GET failed: {msg}")))
+            }
+            ffi::VK_REPLY_STRING => {
+                let slice = if guard.0.str_len == 0 || guard.0.ptr.is_null() {
+                    &[]
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            guard.0.ptr as *const u8,
+                            guard.0.str_len as usize,
+                        )
+                    }
+                };
+                Ok(Some(slice.to_vec()))
+            }
+            other => Err(Error::Rdma(format!(
+                "cluster GET failed: unexpected reply type {other}"
+            ))),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<String>> {
         match self.get_bytes(key.as_bytes())? {
             None => Ok(None),
             Some(b) => String::from_utf8(b)
@@ -150,76 +219,47 @@ impl ClusterClient {
         }
     }
 
-    pub fn set(&mut self, key: &str, val: &str) -> Result<()> {
+    pub fn set(&self, key: &str, val: &str) -> Result<()> {
         let (kb, vb) = (key.as_bytes(), val.as_bytes());
-        let rc = unsafe {
-            ffi::valkey_rdma_cluster_set(
-                self.handle,
-                kb.as_ptr() as *const c_void,
-                kb.len() as u32,
-                vb.as_ptr() as *const c_void,
-                vb.len() as u32,
-                0,
-                ffi::VK_SET_FLAG_NONE,
-            )
-        };
-        if rc < 0 {
-            return Err(Error::Rdma(format!("cluster SET failed: {}", self.last_error())));
+        let guard = self.exec_reply(kb, &[b"SET", kb, vb], "cluster SET failed")?;
+        if guard.0.r#type == ffi::VK_REPLY_ERROR {
+            let msg = guard.error_string().unwrap_or_default();
+            return Err(Error::Rdma(format!("cluster SET failed: {msg}")));
         }
         Ok(())
     }
 
-    pub fn del(&mut self, key: &str) -> Result<i64> {
+    pub fn del(&self, key: &str) -> Result<i64> {
         let kb = key.as_bytes();
-        let rc = unsafe {
-            ffi::valkey_rdma_cluster_del(self.handle, kb.as_ptr() as *const c_void, kb.len() as u32)
-        };
-        if rc < 0 {
-            return Err(Error::Rdma(format!("cluster DEL failed: {}", self.last_error())));
+        let guard = self.exec_reply(kb, &[b"DEL", kb], "cluster DEL failed")?;
+        if guard.0.r#type == ffi::VK_REPLY_ERROR {
+            let msg = guard.error_string().unwrap_or_default();
+            return Err(Error::Rdma(format!("cluster DEL failed: {msg}")));
         }
-        Ok(rc as i64)
+        Ok(guard.0.integer)
     }
 
-    pub fn incr_by(&mut self, key: &str, delta: i64) -> Result<i64> {
+    pub fn incr_by(&self, key: &str, delta: i64) -> Result<i64> {
         let kb = key.as_bytes();
-        let mut out_val: i64 = 0;
-        let rc = unsafe {
-            ffi::valkey_rdma_cluster_incrby(
-                self.handle,
-                kb.as_ptr() as *const c_void,
-                kb.len() as u32,
-                delta,
-                &mut out_val,
-            )
-        };
-        if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("cluster INCRBY failed: {}", self.last_error())));
+        let delta_str = delta.to_string();
+        let guard = self.exec_reply(
+            kb,
+            &[b"INCRBY", kb, delta_str.as_bytes()],
+            "cluster INCRBY failed",
+        )?;
+        if guard.0.r#type == ffi::VK_REPLY_ERROR {
+            let msg = guard.error_string().unwrap_or_default();
+            return Err(Error::Rdma(format!("cluster INCRBY failed: {msg}")));
         }
-        Ok(out_val)
+        Ok(guard.0.integer)
     }
 
-    pub fn execute(&mut self, routing_key: &str, args: &[&str]) -> Result<Value> {
+    pub fn execute(&self, routing_key: &str, args: &[&str]) -> Result<Value> {
         if args.is_empty() {
             return Err(Error::InvalidArg("args must not be empty".into()));
         }
-        let rk = routing_key.as_bytes();
-        let ptrs: Vec<*const c_void> = args.iter().map(|s| s.as_ptr() as *const c_void).collect();
-        let lens: Vec<u32> = args.iter().map(|s| s.len() as u32).collect();
-        let mut reply = ffi::ValkeyRdmaReply::default();
-        let rc = unsafe {
-            ffi::valkey_rdma_cluster_exec(
-                self.handle,
-                rk.as_ptr() as *const c_void,
-                rk.len() as u32,
-                args.len() as i32,
-                ptrs.as_ptr(),
-                lens.as_ptr(),
-                &mut reply,
-            )
-        };
-        if rc != ffi::VALKEY_RDMA_FFM_OK {
-            return Err(Error::Rdma(format!("cluster exec failed: {}", self.last_error())));
-        }
-        unsafe { decode_reply(&reply) }
+        let byte_args: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
+        let guard = self.exec_reply(routing_key.as_bytes(), &byte_args, "cluster exec failed")?;
+        unsafe { decode_reply(&guard.0) }
     }
 }

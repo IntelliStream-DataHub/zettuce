@@ -41,6 +41,7 @@ public class ZettuceAccuracyTests {
             testPoolAsyncCommandsOnBlockingExecutor(tcpServer.port());
         }
         testPhase2RetriesAndTransactions();
+        testPhase3ClusterThreadSafety();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -414,6 +415,86 @@ public class ZettuceAccuracyTests {
             stopServer(fakeSrv);
         }
         System.out.println("  [PASS] testPhase2RetriesAndTransactions (RT-1, RT-2, RT-3)");
+    }
+
+    private static void testPhase3ClusterThreadSafety() throws Exception {
+        if (!RdmaNative.isNativeAvailable()) {
+            return;
+        }
+        int[] portOut = new int[1];
+        Process fakeSrv = startFakeRespServer(portOut);
+        int port = portOut[0];
+        try {
+            RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(5))
+                    .build();
+            try (ValkeyRdmaClusterClient cluster = ValkeyRdmaClusterClient.connect("127.0.0.1", port, opts)) {
+                String[] keys = new String[8];
+                String[] vals = new String[8];
+                for (int t = 0; t < 8; t++) {
+                    keys[t] = "jcl1:k" + t;
+                    int sz = (t % 2 == 0) ? 3 * 1024 : 900 * 1024;
+                    StringBuilder sb = new StringBuilder(sz);
+                    char base = (char) ('A' + t);
+                    for (int i = 0; i < sz; i++) {
+                        sb.append((char) (base + (i % 13)));
+                    }
+                    vals[t] = sb.toString();
+                    check("CL-1 Java seed key " + t, "OK".equals(cluster.set(keys[t], vals[t])));
+                }
+                cluster.execute("jcl1:list", "LPUSH", "jcl1:list", "three", "two", "one");
+
+                ExecutorService pool = Executors.newFixedThreadPool(8);
+                List<Future<?>> futures = new ArrayList<>();
+                for (int t = 0; t < 8; t++) {
+                    final int tid = t;
+                    final int iters = (vals[tid].length() > 100_000) ? 20 : 80;
+                    futures.add(pool.submit(() -> {
+                        for (int i = 0; i < iters; i++) {
+                            String got = cluster.get(keys[tid]);
+                            if (!vals[tid].equals(got)) {
+                                throw new AssertionError("CL-1 Java GET mismatch tid=" + tid + " iter=" + i
+                                        + " gotLen=" + (got == null ? -1 : got.length()));
+                            }
+                            if ((i & 7) == 0) {
+                                Object res = cluster.execute("jcl1:list", "LRANGE", "jcl1:list", "0", "-1");
+                                if (!List.of("one", "two", "three").equals(res)) {
+                                    throw new AssertionError("CL-1 Java LRANGE mismatch: " + res);
+                                }
+                            }
+                        }
+                    }));
+                }
+                for (Future<?> f : futures) {
+                    f.get(30, TimeUnit.SECONDS);
+                }
+                pool.shutdown();
+            }
+
+            // Also verify rc < 0 transport error text is populated from caller-owned out_reply and freed cleanly.
+            RdmaConnectionOptions noRetryOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .retryPolicy(RdmaConnectionOptions.RetryPolicy.NONE)
+                    .ioTimeout(Duration.ofSeconds(2))
+                    .build();
+            try (ValkeyRdmaConnection ctl = Zettuce.connect("127.0.0.1", port,
+                    RdmaConnectionOptions.builder().transport(RdmaConnectionOptions.Transport.TCP).build());
+                 ValkeyRdmaClusterClient cluster = ValkeyRdmaClusterClient.connect("127.0.0.1", port, noRetryOpts)) {
+                ctl.execute("FAKE", "APPLY_AND_DROP", "GET");
+                String errMsg = null;
+                try {
+                    cluster.execute("jcl1:err", "GET", "jcl1:err");
+                } catch (RdmaException e) {
+                    errMsg = e.getMessage();
+                }
+                check("CL-1 Java rc<0 error text populated",
+                        errMsg != null && errMsg.startsWith("Cluster exec failed: ") && errMsg.length() > "Cluster exec failed: ".length());
+            }
+        } finally {
+            stopServer(fakeSrv);
+        }
+        System.out.println("  [PASS] testPhase3ClusterThreadSafety (CL-1: 8 threads x 3KB/900KB + arrays)");
     }
 
     private static void testBinaryEmptyVsNullAndUtf8(String host, int port) {

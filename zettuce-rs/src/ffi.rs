@@ -338,6 +338,9 @@ extern "C" {
     pub fn valkey_rdma_cluster_node_count(cluster: *mut valkey_rdma_cluster_t) -> i32;
     pub fn valkey_rdma_cluster_last_error(cluster: *mut valkey_rdma_cluster_t) -> *const c_char;
 
+    pub fn valkey_rdma_reply_free(reply: *mut ValkeyRdmaReply);
+    pub fn valkey_rdma_buffer_free(ptr: *mut c_void);
+
     pub fn valkey_rdma_cluster_exec(
         cluster: *mut valkey_rdma_cluster_t,
         routing_key: *const c_void,

@@ -709,9 +709,9 @@ static pid_t spawn_fake_resp_server(int *out_port) {
 }
 
 static void fake_cmd(valkey_rdma_engine_t *eng, int argc, const char *const *args) {
-    const void *argv[8];
-    uint32_t lens[8];
-    CHECK(argc <= 8, "fake_cmd argc <= 8");
+    const void *argv[32];
+    uint32_t lens[32];
+    CHECK(argc <= 32, "fake_cmd argc <= 32");
     for (int i = 0; i < argc; i++) {
         argv[i] = args[i];
         lens[i] = (uint32_t)strlen(args[i]);
@@ -1211,6 +1211,8 @@ static void test_rt2_cluster_retry_policy(int port) {
     fake_cmd(ctl, 3, ad_get);
     CHECK(valkey_rdma_cluster_get(cl, "rt2:k", 5, &gp, &gl) == 1 && gl == 2 && memcmp(gp, "v1", 2) == 0,
           "RT-2: GET retries cleanly under SAFE_ONLY");
+    valkey_rdma_buffer_free((void *)gp);
+    gp = NULL;
 
     /* 2. NONE: even GET does NOT retry on mid-flight drop, while TRYAGAIN still retries. */
     CHECK(valkey_rdma_cluster_set_retry_policy(cl, VK_RETRY_NONE) == VALKEY_RDMA_FFM_OK, "set NONE");
@@ -1241,6 +1243,487 @@ static void test_rt2_cluster_retry_policy(int port) {
     printf("  [PASS] test_rt2_cluster_retry_policy\n");
 }
 
+typedef struct cl1_worker_arg {
+    valkey_rdma_cluster_t *cl;
+    int tid;
+    const char *key;
+    const char *expected;
+    size_t expected_len;
+    int iters;
+    int failed;
+    char fail_msg[256];
+} cl1_worker_arg_t;
+
+static void *cl1_reader_thread(void *arg) {
+    cl1_worker_arg_t *w = (cl1_worker_arg_t *)arg;
+    for (int i = 0; i < w->iters; i++) {
+        const void *p = NULL;
+        uint32_t plen = 0;
+        int32_t rc = valkey_rdma_cluster_get(w->cl, w->key, (uint32_t)strlen(w->key), &p, &plen);
+        if (rc != 1 || plen != (uint32_t)w->expected_len || !p || memcmp(p, w->expected, w->expected_len) != 0) {
+            snprintf(w->fail_msg, sizeof(w->fail_msg), "tid=%d iter=%d GET mismatch rc=%d plen=%u expected=%zu",
+                     w->tid, i, rc, plen, w->expected_len);
+            valkey_rdma_buffer_free((void *)p);
+            w->failed = 1;
+            return NULL;
+        }
+        valkey_rdma_buffer_free((void *)p);
+
+        /* Also exercise nested array cloning & single-block reply_free under contention. */
+        if ((i & 7) == 0) {
+            const void *argv[4] = {"LRANGE", "cl1:list", "0", "-1"};
+            uint32_t lens[4] = {6, 8, 1, 2};
+            valkey_rdma_reply_t rep;
+            rc = valkey_rdma_cluster_exec(w->cl, "cl1:list", 8, 4, argv, lens, &rep);
+            if (rc != VALKEY_RDMA_FFM_OK || rep.type != VK_REPLY_ARRAY || rep.str_len != 3 || !rep.ptr) {
+                snprintf(w->fail_msg, sizeof(w->fail_msg), "tid=%d iter=%d LRANGE failed rc=%d type=%d len=%u",
+                         w->tid, i, rc, rep.type, rep.str_len);
+                valkey_rdma_reply_free(&rep);
+                w->failed = 1;
+                return NULL;
+            }
+            const valkey_rdma_reply_t *elems = (const valkey_rdma_reply_t *)rep.ptr;
+            if (elems[0].type != VK_REPLY_STRING || elems[0].str_len != 5 || memcmp(elems[0].ptr, "alpha", 5) != 0 ||
+                elems[1].type != VK_REPLY_STRING || elems[1].str_len != 4 || memcmp(elems[1].ptr, "beta", 4) != 0 ||
+                elems[2].type != VK_REPLY_STRING || elems[2].str_len != 5 || memcmp(elems[2].ptr, "gamma", 5) != 0) {
+                snprintf(w->fail_msg, sizeof(w->fail_msg), "tid=%d iter=%d LRANGE element corruption", w->tid, i);
+                valkey_rdma_reply_free(&rep);
+                w->failed = 1;
+                return NULL;
+            }
+            valkey_rdma_reply_free(&rep);
+        }
+    }
+    return NULL;
+}
+
+static void test_cl1_cluster_thread_safety_stress(int port) {
+    char err[256] = {0};
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port);
+
+    valkey_rdma_engine_t *ctl = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl != NULL, err);
+    const char *reset_args[] = {"FAKE", "RESET"};
+    fake_cmd(ctl, 2, reset_args);
+
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 3000, 5000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+
+    const char *keys[8] = {"cl1:k0", "cl1:k1", "cl1:k2", "cl1:k3", "cl1:k4", "cl1:k5", "cl1:k6", "cl1:k7"};
+    size_t sizes[8] = {3 * 1024, 900 * 1024, 3 * 1024, 900 * 1024, 3 * 1024, 900 * 1024, 3 * 1024, 900 * 1024};
+    char *vals[8] = {0};
+
+    for (int t = 0; t < 8; t++) {
+        vals[t] = (char *)malloc(sizes[t]);
+        CHECK(vals[t] != NULL, "oom");
+        for (size_t i = 0; i < sizes[t]; i++) {
+            vals[t][i] = (char)('A' + ((t * 7 + (int)i) % 26));
+        }
+        CHECK(valkey_rdma_cluster_set(cl, keys[t], (uint32_t)strlen(keys[t]), vals[t], (uint32_t)sizes[t], 0,
+                                      VK_SET_FLAG_NONE) == 1,
+              "CL-1: seed key");
+    }
+
+    const void *rp_argv[5] = {"LPUSH", "cl1:list", "gamma", "beta", "alpha"};
+    uint32_t rp_lens[5] = {5, 8, 5, 4, 5};
+    valkey_rdma_reply_t rrep;
+    CHECK(valkey_rdma_cluster_exec(cl, "cl1:list", 8, 5, rp_argv, rp_lens, &rrep) == VALKEY_RDMA_FFM_OK &&
+              rrep.type == VK_REPLY_INTEGER && rrep.integer == 3,
+          "CL-1: seed list");
+    valkey_rdma_reply_free(&rrep);
+
+    pthread_t threads[8];
+    cl1_worker_arg_t args[8];
+    for (int t = 0; t < 8; t++) {
+        memset(&args[t], 0, sizeof(args[t]));
+        args[t].cl = cl;
+        args[t].tid = t;
+        args[t].key = keys[t];
+        args[t].expected = vals[t];
+        args[t].expected_len = sizes[t];
+        args[t].iters = (sizes[t] > 100000) ? 25 : 80;
+        CHECK(pthread_create(&threads[t], NULL, cl1_reader_thread, &args[t]) == 0, "pthread_create");
+    }
+    for (int t = 0; t < 8; t++) {
+        pthread_join(threads[t], NULL);
+        if (args[t].failed) {
+            fprintf(stderr, "CL-1 worker failure: %s\n", args[t].fail_msg);
+            CHECK(0, "CL-1 concurrent cluster thread safety failed");
+        }
+        free(vals[t]);
+    }
+
+    valkey_rdma_cluster_close(cl);
+    valkey_rdma_engine_close(ctl);
+    printf("  [PASS] test_cl1_cluster_thread_safety_stress (8 threads x 3KB/900KB + arrays)\n");
+}
+
+static int find_key_for_slot_range(int min_slot, int max_slot, int skip_slot, char *out, size_t out_cap) {
+    for (int i = 0; i < 100000; i++) {
+        snprintf(out, out_cap, "slotkey:%d", i);
+        uint16_t s = valkey_rdma_key_slot(out, (uint32_t)strlen(out));
+        if ((int)s >= min_slot && (int)s <= max_slot && (int)s != skip_slot) {
+            return (int)s;
+        }
+    }
+    return -1;
+}
+
+static int64_t fake_get_int_cmd(valkey_rdma_engine_t *ctl, int argc, const char **argv) {
+    const void *ptrs[8];
+    uint32_t lens[8];
+    for (int i = 0; i < argc; i++) {
+        ptrs[i] = argv[i];
+        lens[i] = (uint32_t)strlen(argv[i]);
+    }
+    valkey_rdma_reply_t rep;
+    CHECK(valkey_rdma_cmd_exec(ctl, argc, ptrs, lens, &rep) == VALKEY_RDMA_FFM_OK, "fake_get_int_cmd exec");
+    CHECK(rep.type == VK_REPLY_INTEGER, "fake_get_int_cmd integer");
+    return rep.integer;
+}
+
+static int reserve_unused_tcp_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "socket");
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    CHECK(bind(fd, (struct sockaddr *)&sin, sizeof(sin)) == 0, "bind");
+    socklen_t slen = sizeof(sin);
+    CHECK(getsockname(fd, (struct sockaddr *)&sin, &slen) == 0, "getsockname");
+    int port = ntohs(sin.sin_port);
+    close(fd);
+    return port;
+}
+
+static void test_cl2_empty_and_null_hosts(void) {
+    int port_a = 0, port_b = 0;
+    pid_t srv_a = spawn_fake_resp_server(&port_a);
+    pid_t srv_b = spawn_fake_resp_server(&port_b);
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *ctl_a = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port_a, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *ctl_b = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port_b, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl_a != NULL && ctl_b != NULL, "ctl connect");
+
+    char pa_s[16], pb_s[16];
+    snprintf(pa_s, sizeof(pa_s), "%d", port_a);
+    snprintf(pb_s, sizeof(pb_s), "%d", port_b);
+
+    /* CL-2a: Empty string host for 0..8191 and NULL bulk host for 8192..16383 in CLUSTER SLOTS. */
+    const char *slots_cfg[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "", pa_s, "8192", "16383", "__NULL__", pb_s};
+    fake_cmd(ctl_a, 10, slots_cfg);
+    fake_cmd(ctl_b, 10, slots_cfg);
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port_a);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_node_count(cl) == 2, "CL-2: both empty and null host nodes discovered");
+
+    char ka[32], kb[32];
+    int sa = find_key_for_slot_range(0, 8191, -1, ka, sizeof(ka));
+    int sb = find_key_for_slot_range(8192, 16383, -1, kb, sizeof(kb));
+    CHECK(sa >= 0 && sb >= 0, "find keys");
+
+    CHECK(valkey_rdma_cluster_set(cl, ka, (uint32_t)strlen(ka), "va", 2, 0, VK_SET_FLAG_NONE) == 1, "CL-2: SET on empty-host node");
+    CHECK(valkey_rdma_cluster_set(cl, kb, (uint32_t)strlen(kb), "vb", 2, 0, VK_SET_FLAG_NONE) == 1, "CL-2: SET on null-host node");
+
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(ctl_a, ka, (uint32_t)strlen(ka), &gp, &gl) == 1 && gl == 2 && memcmp(gp, "va", 2) == 0,
+          "CL-2: ka landed on Node A");
+    CHECK(valkey_rdma_cmd_get(ctl_b, kb, (uint32_t)strlen(kb), &gp, &gl) == 1 && gl == 2 && memcmp(gp, "vb", 2) == 0,
+          "CL-2: kb landed on Node B");
+
+    /* CL-2b: Empty host in MOVED and ASK redirects ("MOVED <slot> :<portB>" / "ASK <slot> :<portB>"). */
+    char moved_err[64];
+    snprintf(moved_err, sizeof(moved_err), "MOVED %d :%d", sa, port_b);
+    const char *redir_moved[] = {"FAKE", "REDIRECT", moved_err, "SET", "1"};
+    fake_cmd(ctl_a, 5, redir_moved);
+    CHECK(valkey_rdma_cluster_set(cl, ka, (uint32_t)strlen(ka), "moved-empty-host", 16, 0, VK_SET_FLAG_NONE) == 1,
+          "CL-2: MOVED with empty host succeeded");
+    CHECK(valkey_rdma_cmd_get(ctl_b, ka, (uint32_t)strlen(ka), &gp, &gl) == 1 && gl == 16 &&
+              memcmp(gp, "moved-empty-host", 16) == 0,
+          "CL-2: MOVED with empty host wrote to Node B");
+
+    char ka2[32];
+    int sa2 = find_key_for_slot_range(0, 8191, sa, ka2, sizeof(ka2));
+    CHECK(sa2 >= 0, "find ka2");
+    char ask_err[64];
+    snprintf(ask_err, sizeof(ask_err), "ASK %d :%d", sa2, port_b);
+    const char *redir_ask[] = {"FAKE", "REDIRECT", ask_err, "SET", "1"};
+    fake_cmd(ctl_a, 5, redir_ask);
+    CHECK(valkey_rdma_cluster_set(cl, ka2, (uint32_t)strlen(ka2), "ask-empty-host", 14, 0, VK_SET_FLAG_NONE) == 1,
+          "CL-2: ASK with empty host succeeded");
+    CHECK(valkey_rdma_cmd_get(ctl_b, ka2, (uint32_t)strlen(ka2), &gp, &gl) == 1 && gl == 14 &&
+              memcmp(gp, "ask-empty-host", 14) == 0,
+          "CL-2: ASK with empty host wrote to Node B");
+
+    valkey_rdma_cluster_close(cl);
+    valkey_rdma_engine_close(ctl_a);
+    valkey_rdma_engine_close(ctl_b);
+    kill(srv_a, SIGTERM);
+    kill(srv_b, SIGTERM);
+    waitpid(srv_a, NULL, 0);
+    waitpid(srv_b, NULL, 0);
+    printf("  [PASS] test_cl2_empty_and_null_hosts\n");
+}
+
+static void test_cl3_topology_refresh_pruning_and_ask_tryagain(void) {
+    int port_a = 0, port_b = 0, port_c = 0;
+    pid_t srv_a = spawn_fake_resp_server(&port_a);
+    pid_t srv_b = spawn_fake_resp_server(&port_b);
+    pid_t srv_c = spawn_fake_resp_server(&port_c);
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *ctl_a = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port_a, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *ctl_b = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port_b, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *ctl_c = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port_c, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl_a && ctl_b && ctl_c, "ctl connects");
+
+    char pa_s[16], pb_s[16], pc_s[16];
+    snprintf(pa_s, sizeof(pa_s), "%d", port_a);
+    snprintf(pb_s, sizeof(pb_s), "%d", port_b);
+    snprintf(pc_s, sizeof(pc_s), "%d", port_c);
+
+    /* Initial topology: Node A owns 0..8191, Node B owns 8192..16383. */
+    const char *slots_ab[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "127.0.0.1", pa_s, "8192", "16383", "127.0.0.1", pb_s};
+    fake_cmd(ctl_a, 10, slots_ab);
+    fake_cmd(ctl_b, 10, slots_ab);
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port_a);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_node_count(cl) == 2, "CL-3: initial 2 nodes");
+
+    char k1[32], k2[32], k3[32];
+    int s1 = find_key_for_slot_range(0, 8191, -1, k1, sizeof(k1));
+    int s2 = find_key_for_slot_range(0, 8191, s1, k2, sizeof(k2));
+    int s3 = find_key_for_slot_range(8192, 16383, -1, k3, sizeof(k3));
+    CHECK(s1 >= 0 && s2 >= 0 && s3 >= 0, "find keys");
+
+    /* Seed k1 and k2 on Node B, then migrate all slots 0..16383 to Node B (Node A leaves). */
+    CHECK(valkey_rdma_cmd_set(ctl_b, k1, (uint32_t)strlen(k1), "v1", 2, 0, VK_SET_FLAG_NONE) == 1, "seed k1 on B");
+    CHECK(valkey_rdma_cmd_set(ctl_b, k2, (uint32_t)strlen(k2), "v2", 2, 0, VK_SET_FLAG_NONE) == 1, "seed k2 on B");
+    const char *slots_b_only[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pb_s};
+    fake_cmd(ctl_a, 6, slots_b_only);
+    fake_cmd(ctl_b, 6, slots_b_only);
+
+    char moved_msg[64];
+    snprintf(moved_msg, sizeof(moved_msg), "MOVED %d 127.0.0.1:%d", s1, port_b);
+    const char *redir_m1[] = {"FAKE", "REDIRECT", moved_msg, "GET", "1"};
+    fake_cmd(ctl_a, 5, redir_m1);
+    const char *clr_log[] = {"FAKE", "CLEAR_LOG"};
+    fake_cmd(ctl_a, 2, clr_log);
+
+    /* CL-3a & CL-3b: MOVED on k1 refreshes ALL slots and prunes departed Node A. */
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cluster_get(cl, k1, (uint32_t)strlen(k1), &gp, &gl) == 1 && gl == 2 && memcmp(gp, "v1", 2) == 0,
+          "CL-3: GET k1 followed MOVED to B");
+    valkey_rdma_buffer_free((void *)gp);
+    CHECK(valkey_rdma_cluster_node_count(cl) == 1, "CL-3: departed Node A pruned (node_count == 1)");
+
+    /* k2 is in a DIFFERENT slot of 0..8191 -> must go directly to B with ZERO requests to A. */
+    fake_cmd(ctl_a, 2, clr_log);
+    CHECK(valkey_rdma_cluster_get(cl, k2, (uint32_t)strlen(k2), &gp, &gl) == 1 && gl == 2 && memcmp(gp, "v2", 2) == 0,
+          "CL-3: GET k2 went straight to B after full slot refresh");
+    valkey_rdma_buffer_free((void *)gp);
+    const char *cnt_get[] = {"FAKE", "COUNT", "GET"};
+    CHECK(fake_get_int_cmd(ctl_a, 3, cnt_get) == 0, "CL-3: Node A received zero GETs for k2");
+
+    /* Now split topology: Node B owns 0..8191, Node C owns 8192..16383. */
+    const char *slots_bc[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "127.0.0.1", pb_s, "8192", "16383", "127.0.0.1", pc_s};
+    fake_cmd(ctl_b, 10, slots_bc);
+    fake_cmd(ctl_c, 10, slots_bc);
+    CHECK(valkey_rdma_cluster_refresh_slots(cl) == VALKEY_RDMA_FFM_OK, "refresh to B+C");
+    CHECK(valkey_rdma_cluster_node_count(cl) == 2, "CL-3: topology is B+C (node_count == 2)");
+    CHECK(valkey_rdma_cluster_set(cl, k3, (uint32_t)strlen(k3), "on-c", 4, 0, VK_SET_FLAG_NONE) == 1, "SET k3 on C");
+
+    /* CL-3c: Temporary CLUSTER SLOTS error (LOADING) must NOT wipe slot_to_node to node 0. */
+    const char *loading_err[] = {"FAKE", "CLUSTER_SLOTS_ERROR", "LOADING Valkey is loading the dataset in memory", "1"};
+    fake_cmd(ctl_a, 4, loading_err);
+    fake_cmd(ctl_b, 4, loading_err);
+    fake_cmd(ctl_c, 4, loading_err);
+    CHECK(valkey_rdma_cluster_refresh_slots(cl) != VALKEY_RDMA_FFM_OK, "CL-3: LOADING returns error");
+    CHECK(valkey_rdma_cluster_node_count(cl) == 2, "CL-3: LOADING preserves node_count");
+    /* k3 must still route to Node C (not wiped to node 0 = Node B). */
+    CHECK(valkey_rdma_cluster_get(cl, k3, (uint32_t)strlen(k3), &gp, &gl) == 1 && gl == 4 && memcmp(gp, "on-c", 4) == 0,
+          "CL-3: LOADING preserved slot table so k3 still routes to C");
+    valkey_rdma_buffer_free((void *)gp);
+
+    /* CL-3d: Unreachable MOVED target triggers slot refresh instead of failing immediately. */
+    int dead_port = reserve_unused_tcp_port();
+    char dead_moved[64];
+    snprintf(dead_moved, sizeof(dead_moved), "MOVED %d 127.0.0.1:%d", s1, dead_port);
+    const char *redir_dead[] = {"FAKE", "REDIRECT", dead_moved, "GET", "1"};
+    fake_cmd(ctl_b, 5, redir_dead);
+    /* Update CLUSTER SLOTS so s1 (0..8191) is now owned by live Node C, and seed k1 on C. */
+    CHECK(valkey_rdma_cmd_set(ctl_c, k1, (uint32_t)strlen(k1), "from-c-after-dead-moved", 23, 0, VK_SET_FLAG_NONE) == 1,
+          "seed k1 on C");
+    const char *slots_c_all[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pc_s};
+    fake_cmd(ctl_b, 6, slots_c_all);
+    fake_cmd(ctl_c, 6, slots_c_all);
+    CHECK(valkey_rdma_cluster_get(cl, k1, (uint32_t)strlen(k1), &gp, &gl) == 1 && gl == 23 &&
+              memcmp(gp, "from-c-after-dead-moved", 23) == 0,
+          "CL-3: unreachable MOVED refreshed slots and recovered on C");
+    valkey_rdma_buffer_free((void *)gp);
+
+    /* CL-3e: ASK target replies TRYAGAIN -> client must re-send ASKING before retrying command. */
+    const char *slots_b_all[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pb_s};
+    fake_cmd(ctl_c, 6, slots_b_all);
+    fake_cmd(ctl_b, 6, slots_b_all);
+    CHECK(valkey_rdma_cluster_refresh_slots(cl) == VALKEY_RDMA_FFM_OK, "refresh to B");
+
+    const char *ask_cnt_cmd[] = {"FAKE", "ASKING_COUNT"};
+    int64_t asking_before = fake_get_int_cmd(ctl_c, 2, ask_cnt_cmd);
+    char ask_to_c[64];
+    snprintf(ask_to_c, sizeof(ask_to_c), "ASK %d 127.0.0.1:%d", s1, port_c);
+    const char *redir_ask_c[] = {"FAKE", "REDIRECT", ask_to_c, "GET", "1"};
+    fake_cmd(ctl_b, 5, redir_ask_c);
+    const char *tryagain_c[] = {"FAKE", "REDIRECT", "TRYAGAIN Multiple keys request during rehashing of slot", "GET", "1"};
+    fake_cmd(ctl_c, 5, tryagain_c);
+
+    CHECK(valkey_rdma_cluster_get(cl, k1, (uint32_t)strlen(k1), &gp, &gl) == 1 && gl == 23 &&
+              memcmp(gp, "from-c-after-dead-moved", 23) == 0,
+          "CL-3: ASK -> TRYAGAIN succeeded");
+    valkey_rdma_buffer_free((void *)gp);
+    int64_t asking_after = fake_get_int_cmd(ctl_c, 2, ask_cnt_cmd);
+    CHECK(asking_after - asking_before >= 2, "CL-3: ASKING re-sent after TRYAGAIN on ASK target");
+
+    valkey_rdma_cluster_close(cl);
+    valkey_rdma_engine_close(ctl_a);
+    valkey_rdma_engine_close(ctl_b);
+    valkey_rdma_engine_close(ctl_c);
+    kill(srv_a, SIGTERM);
+    kill(srv_b, SIGTERM);
+    kill(srv_c, SIGTERM);
+    waitpid(srv_a, NULL, 0);
+    waitpid(srv_b, NULL, 0);
+    waitpid(srv_c, NULL, 0);
+
+    /*
+     * CL-3f (seed persistence across pruning): connect with seeds A,B while
+     * CLUSTER SLOTS lists only A (so B is pruned from cl->nodes[]). Kill A,
+     * promote B to own 0..16383, and verify the next command recovers via
+     * persistent seed B.
+     */
+    int sp_a = 0, sp_b = 0;
+    pid_t ss_a = spawn_fake_resp_server(&sp_a);
+    pid_t ss_b = spawn_fake_resp_server(&sp_b);
+    valkey_rdma_engine_t *sctl_a = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", sp_a, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *sctl_b = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", sp_b, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(sctl_a && sctl_b, "seed failover ctl connects");
+
+    char spa_s[16], spb_s[16];
+    snprintf(spa_s, sizeof(spa_s), "%d", sp_a);
+    snprintf(spb_s, sizeof(spb_s), "%d", sp_b);
+    const char *only_a[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", spa_s};
+    const char *only_b[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", spb_s};
+    fake_cmd(sctl_a, 6, only_a);
+    fake_cmd(sctl_b, 6, only_b);
+    CHECK(valkey_rdma_cmd_set(sctl_b, "seed:k", 6, "promoted-b", 10, 0, VK_SET_FLAG_NONE) == 1, "seed key on B");
+
+    char seeds_ab[128];
+    snprintf(seeds_ab, sizeof(seeds_ab), "127.0.0.1:%d,127.0.0.1:%d", sp_a, sp_b);
+    valkey_rdma_cluster_t *scl = valkey_rdma_cluster_connect_ex(
+        seeds_ab, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(scl != NULL, err);
+    CHECK(valkey_rdma_cluster_node_count(scl) == 1, "seed failover: initial CLUSTER SLOTS pruned B from nodes");
+
+    /* Kill A completely and verify GET recovers via persistent seed B. */
+    valkey_rdma_engine_close(sctl_a);
+    kill(ss_a, SIGTERM);
+    waitpid(ss_a, NULL, 0);
+
+    const void *sgp = NULL;
+    uint32_t sgl = 0;
+    CHECK(valkey_rdma_cluster_get(scl, "seed:k", 6, &sgp, &sgl) == 1 && sgl == 10 &&
+              memcmp(sgp, "promoted-b", 10) == 0,
+          "CL-3f: failover to pruned seed B succeeded after A died");
+    valkey_rdma_buffer_free((void *)sgp);
+    CHECK(valkey_rdma_cluster_node_count(scl) == 1, "CL-3f: dead A pruned, only B remains");
+
+    /* CL-1 nested array clone coverage (3-level nested CLUSTER SLOTS reply). */
+    const void *cs_argv[2] = {"CLUSTER", "SLOTS"};
+    uint32_t cs_lens[2] = {7, 5};
+    valkey_rdma_reply_t nested;
+    CHECK(valkey_rdma_cluster_exec(scl, "seed:k", 6, 2, cs_argv, cs_lens, &nested) == VALKEY_RDMA_FFM_OK,
+          "CL-1: nested CLUSTER SLOTS exec");
+    CHECK(nested.type == VK_REPLY_ARRAY && nested.str_len == 1 && nested.ptr != NULL, "CL-1: nested outer array");
+    const valkey_rdma_reply_t *n_entry = (const valkey_rdma_reply_t *)((const valkey_rdma_reply_t *)nested.ptr)[0].ptr;
+    CHECK(n_entry != NULL && n_entry[2].type == VK_REPLY_ARRAY && n_entry[2].str_len == 2 && n_entry[2].ptr != NULL,
+          "CL-1: nested master array");
+    const valkey_rdma_reply_t *n_master = (const valkey_rdma_reply_t *)n_entry[2].ptr;
+    CHECK(n_master[0].type == VK_REPLY_STRING && n_master[0].str_len == 9 && memcmp(n_master[0].ptr, "127.0.0.1", 9) == 0 &&
+              n_master[1].type == VK_REPLY_INTEGER && n_master[1].integer == sp_b,
+          "CL-1: nested cloned host/port intact");
+    valkey_rdma_reply_free(&nested);
+
+    /* CL-3g: refresh_slots must skip engines inside MULTI and set a clear error without injecting CLUSTER SLOTS. */
+    const void *m_argv[1] = {"MULTI"};
+    uint32_t m_lens[1] = {5};
+    valkey_rdma_reply_t txrep;
+    CHECK(valkey_rdma_cluster_exec(scl, "tx:k", 4, 1, m_argv, m_lens, &txrep) == VALKEY_RDMA_FFM_OK, "cluster MULTI");
+    valkey_rdma_reply_free(&txrep);
+    const void *q_argv[3] = {"SET", "tx:k", "txval"};
+    uint32_t q_lens[3] = {3, 4, 5};
+    CHECK(valkey_rdma_cluster_exec(scl, "tx:k", 4, 3, q_argv, q_lens, &txrep) == VALKEY_RDMA_FFM_OK, "cluster queued SET");
+    valkey_rdma_reply_free(&txrep);
+    CHECK(valkey_rdma_cluster_refresh_slots(scl) != VALKEY_RDMA_FFM_OK, "CL-3g: refresh skips in-tx node");
+    CHECK(strlen(valkey_rdma_cluster_last_error(scl)) > 0, "CL-3g: explicit error set when all nodes skipped");
+    const void *e_argv[1] = {"EXEC"};
+    uint32_t e_lens[1] = {4};
+    CHECK(valkey_rdma_cluster_exec(scl, "tx:k", 4, 1, e_argv, e_lens, &txrep) == VALKEY_RDMA_FFM_OK &&
+              txrep.type == VK_REPLY_ARRAY && txrep.str_len == 1,
+          "CL-3g: EXEC has exactly 1 reply (CLUSTER SLOTS was NOT injected into MULTI)");
+    valkey_rdma_reply_free(&txrep);
+
+    /* CL-3h: 64-bit port validation + non-zero rdma_port_offset ignores out-of-range ports safely. */
+    char spb_plus1[16];
+    snprintf(spb_plus1, sizeof(spb_plus1), "%d", sp_b + 1);
+    const char *bad_and_good_ports[] = {
+        "FAKE", "SET_CLUSTER_SLOTS",
+        "0", "8191", "127.0.0.1", "2147483647",
+        "8192", "16383", "127.0.0.1", spb_plus1
+    };
+    fake_cmd(sctl_b, 10, bad_and_good_ports);
+    char seed_b[64];
+    snprintf(seed_b, sizeof(seed_b), "127.0.0.1:%d", sp_b);
+    valkey_rdma_cluster_t *ocl = valkey_rdma_cluster_connect_ex(
+        seed_b, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, -1, NULL, NULL, err, sizeof(err));
+    CHECK(ocl != NULL, err);
+    CHECK(valkey_rdma_cluster_node_count(ocl) == 1, "CL-3h: out-of-range port ignored, offset-mapped port accepted");
+    CHECK(valkey_rdma_cluster_get(ocl, "seed:k", 6, &sgp, &sgl) == 1 && sgl == 10 &&
+              memcmp(sgp, "promoted-b", 10) == 0,
+          "CL-3h: rdma_port_offset=-1 routed cleanly to sp_b");
+    valkey_rdma_buffer_free((void *)sgp);
+    valkey_rdma_cluster_close(ocl);
+
+    valkey_rdma_cluster_close(scl);
+    valkey_rdma_engine_close(sctl_b);
+    kill(ss_b, SIGTERM);
+    waitpid(ss_b, NULL, 0);
+
+    printf("  [PASS] test_cl3_topology_refresh_pruning_and_ask_tryagain\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -1260,8 +1743,12 @@ int main(void) {
     test_ce9_unix_backlog_retry();
     test_ce10_tcp_src_addr_bind_error(fake_port);
     test_rt2_cluster_retry_policy(fake_port);
+    test_cl1_cluster_thread_safety_stress(fake_port);
     kill(fake_srv, SIGTERM);
     waitpid(fake_srv, NULL, 0);
+
+    test_cl2_empty_and_null_hosts();
+    test_cl3_topology_refresh_pruning_and_ask_tryagain();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

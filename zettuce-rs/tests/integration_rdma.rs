@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -190,7 +191,7 @@ fn phase2_retries_cluster_and_transactions() {
         io_timeout_ms: 2000,
         ..RdmaOptions::defaults()
     };
-    let mut cl = ClusterClient::connect_with_options("127.0.0.1", port, cl_opts).expect("cluster connect");
+    let cl = ClusterClient::connect_with_options("127.0.0.1", port, cl_opts).expect("cluster connect");
     ctl.execute(&["FAKE", "APPLY_AND_DROP", "INCRBY"]).unwrap();
     assert!(cl.incr_by("rt2:rcnt", 1).is_err(), "cluster INCRBY must fail on drop under SafeOnly");
     assert_eq!(ctl.get("rt2:rcnt").unwrap().as_deref(), Some("1"));
@@ -232,6 +233,75 @@ fn phase2_retries_cluster_and_transactions() {
     assert!(c.exec().is_err(), "dropped EXEC must fail with transport error under Always");
     assert_eq!(ctl.execute(&["FAKE", "COUNT", "EXEC"]).unwrap().as_i64(), Some(1));
     c.set("rt3:after_exec", "ok").unwrap();
+}
+
+#[test]
+fn phase3_cluster_thread_safety_cl1() {
+    let (_srv, port) = start_fake_resp_server();
+    let opts = RdmaOptions::tcp().io_timeout_ms(5000);
+    let cluster = Arc::new(ClusterClient::connect_with_options("127.0.0.1", port, opts).unwrap());
+
+    let mut keys = Vec::new();
+    let mut vals = Vec::new();
+    for t in 0..8usize {
+        let key = format!("rscl1:k{t}");
+        let sz = if t % 2 == 0 { 3 * 1024 } else { 900 * 1024 };
+        let val: String = (0..sz)
+            .map(|i| (b'A' + ((t * 5 + i) % 26) as u8) as char)
+            .collect();
+        cluster.set(&key, &val).unwrap();
+        keys.push(key);
+        vals.push(val);
+    }
+    cluster
+        .execute("rscl1:list", &["LPUSH", "rscl1:list", "x3", "x2", "x1"])
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for t in 0..8usize {
+        let cl = Arc::clone(&cluster);
+        let key = keys[t].clone();
+        let expected = vals[t].clone();
+        let iters = if expected.len() > 100_000 { 20 } else { 80 };
+        handles.push(thread::spawn(move || {
+            for i in 0..iters {
+                let got = cl.get(&key).unwrap();
+                assert_eq!(got.as_deref(), Some(expected.as_str()));
+                if (i & 7) == 0 {
+                    let arr = cl
+                        .execute("rscl1:list", &["LRANGE", "rscl1:list", "0", "-1"])
+                        .unwrap();
+                    assert_eq!(
+                        arr,
+                        Value::Array(vec![
+                            Value::Bytes(b"x1".to_vec()),
+                            Value::Bytes(b"x2".to_vec()),
+                            Value::Bytes(b"x3".to_vec()),
+                        ])
+                    );
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("CL-1 worker thread panicked");
+    }
+
+    // Verify rc < 0 transport error text is populated from caller-owned ReplyGuard and freed cleanly.
+    let mut ctl = Client::with_options("127.0.0.1", port, RdmaOptions::tcp()).connect().unwrap();
+    let cl_no_retry = ClusterClient::connect_with_options(
+        "127.0.0.1",
+        port,
+        RdmaOptions::tcp().retry_policy(zettuce::RetryPolicy::None).io_timeout_ms(2000),
+    )
+    .unwrap();
+    ctl.execute(&["FAKE", "APPLY_AND_DROP", "GET"]).unwrap();
+    let err = cl_no_retry.execute("rscl1:err", &["GET", "rscl1:err"]).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("cluster exec failed: ") && msg.len() > "cluster exec failed: ".len() + 5,
+        "expected non-empty error detail, got: {msg}"
+    );
 }
 
 #[test]
@@ -367,21 +437,22 @@ fn end_to_end_rust_rdma_client_pool_reconnect_pubsub_sentinel_and_cluster() {
         );
 
         assert_eq!(key_slot(b"foo"), 12182);
-        let mut cluster = ClusterClient::connect(&host, node_a_port).unwrap();
+        let cluster = ClusterClient::connect(&host, node_a_port).unwrap();
         assert_eq!(cluster.node_count(), 1);
 
         cluster.set("local:rs", "on-a").unwrap();
         assert_eq!(cluster.get("local:rs").unwrap().as_deref(), Some("on-a"));
         assert_eq!(cluster.node_count(), 1);
 
-        // MOVED -> discovers Node B, updates slot table, writes to Node B
-        cluster.set("moved:rs_key", "on-b-moved").unwrap();
-        assert_eq!(cluster.node_count(), 2);
-        assert_eq!(cluster.get("moved:rs_key").unwrap().as_deref(), Some("on-b-moved"));
-
-        // ASK -> sends ASKING + command to Node B
+        // ASK -> sends ASKING + command to Node B (one-shot redirect; Node A remains in slot table)
         cluster.set("ask:rs_key", "on-b-ask").unwrap();
+        assert_eq!(cluster.node_count(), 2);
         assert_eq!(cluster.get("ask:rs_key").unwrap().as_deref(), Some("on-b-ask"));
+
+        // MOVED -> discovers Node B, refreshes full topology from Node B (pruning Node A), writes to Node B
+        cluster.set("moved:rs_key", "on-b-moved").unwrap();
+        assert_eq!(cluster.node_count(), 1);
+        assert_eq!(cluster.get("moved:rs_key").unwrap().as_deref(), Some("on-b-moved"));
 
         // Confirm keys landed directly on Node B
         let mut direct_b = Client::new(&host, node_b_port).connect().unwrap();

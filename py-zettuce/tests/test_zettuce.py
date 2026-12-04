@@ -203,6 +203,57 @@ class Phase2RetriesAndTransactionsTests(unittest.TestCase):
             self.assertEqual(self.srv.count_command("EXEC"), 1)
             self.assertTrue(c.set("rt3:after_exec", "ok"))
 
+    def test_cl1_cluster_thread_safety_stress(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=5000)
+        with zt.ValkeyRdmaClusterClient("127.0.0.1", self.port, opts) as cl:
+            keys = [f"pycl1:k{t}" for t in range(8)]
+            vals = [
+                (chr(ord("A") + t) * (3 * 1024 if t % 2 == 0 else 900 * 1024))
+                for t in range(8)
+            ]
+            for k, v in zip(keys, vals):
+                self.assertTrue(cl.set(k, v))
+            self.assertEqual(cl.execute("pycl1:list", "LPUSH", "pycl1:list", "p3", "p2", "p1"), 3)
+
+            def worker(tid: int) -> None:
+                k = keys[tid]
+                expected = vals[tid]
+                iters = 20 if len(expected) > 100_000 else 80
+                for i in range(iters):
+                    got = cl.get(k)
+                    if got != expected:
+                        raise AssertionError(f"CL-1 Python mismatch tid={tid} iter={i} len={len(got) if got else -1}")
+                    if (i & 7) == 0:
+                        arr = cl.execute("pycl1:list", "LRANGE", "pycl1:list", "0", "-1")
+                        if arr != ["p1", "p2", "p3"]:
+                            raise AssertionError(f"CL-1 Python LRANGE mismatch: {arr!r}")
+                # Also verify error path raises ValkeyCommandError and frees reply cleanly
+                with self.assertRaises(zt.ValkeyCommandError):
+                    cl.execute(k, "NO_SUCH_CLUSTER_CMD")
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                futs = [ex.submit(worker, t) for t in range(8)]
+                for f in futs:
+                    f.result(timeout=30.0)
+
+        # Verify rc < 0 transport error text is formatted cleanly (no "%.*s" on Python < 3.12)
+        from fake_resp_server import FaultRule
+
+        no_retry_opts = zt.RdmaOptions(
+            transport=zt.TRANSPORT_TCP,
+            retry_policy=zt.RETRY_NONE,
+            io_timeout_ms=2000,
+        )
+        with zt.ValkeyRdmaClusterClient("127.0.0.1", self.port, no_retry_opts) as cl:
+            self.srv.add_fault(FaultRule(kind="apply_and_drop", cmd="GET"))
+            with self.assertRaises(zt.RdmaError) as ctx:
+                cl.execute("pycl1:err", "GET", "pycl1:err")
+            msg = str(ctx.exception)
+            self.assertNotIn("%.*s", msg)
+            self.assertTrue(msg.startswith("Cluster exec failed: ") and len(msg) > len("Cluster exec failed: "))
+
 
 class LiveRdmaIntegrationTests(unittest.TestCase):
     host: str | None = None
@@ -330,14 +381,15 @@ class LiveRdmaIntegrationTests(unittest.TestCase):
                 self.assertEqual(cl.get("local:py"), "on-a")
                 self.assertEqual(cl.node_count, 1)
 
-                # MOVED -> connects to Node B & updates slot table
-                self.assertTrue(cl.set("moved:py_key", "on-b-moved"))
-                self.assertEqual(cl.node_count, 2)
-                self.assertEqual(cl.get("moved:py_key"), "on-b-moved")
-
-                # ASK -> sends ASKING + command on Node B
+                # ASK -> sends ASKING + command on Node B (one-shot; Node A stays in topology)
                 self.assertTrue(cl.set("ask:py_key", "on-b-ask"))
+                self.assertEqual(cl.node_count, 2)
                 self.assertEqual(cl.get("ask:py_key"), "on-b-ask")
+
+                # MOVED -> connects to Node B, refreshes full topology from Node B (pruning Node A)
+                self.assertTrue(cl.set("moved:py_key", "on-b-moved"))
+                self.assertEqual(cl.node_count, 1)
+                self.assertEqual(cl.get("moved:py_key"), "on-b-moved")
 
             with zt.ValkeyRdmaClient(self.host, node_b_port).connect() as direct_b:
                 self.assertEqual(direct_b.get("moved:py_key"), "on-b-moved")

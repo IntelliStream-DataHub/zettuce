@@ -165,6 +165,10 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_ENG_LAST_ERROR;
 
+    private static final MethodHandle MH_REPLY_FREE;
+
+    private static final MethodHandle MH_BUFFER_FREE;
+
     /* Fast single-call C commands */
     private static final MethodHandle MH_CMD_PING;
 
@@ -287,6 +291,10 @@ public final class RdmaEngineNative {
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
         MH_ENG_LAST_ERROR = bind(linker, lookup, "valkey_rdma_engine_last_error",
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_REPLY_FREE = bind(linker, lookup, "valkey_rdma_reply_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_BUFFER_FREE = bind(linker, lookup, "valkey_rdma_buffer_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
 
         MH_CMD_PING = bind(linker, lookup, "valkey_rdma_cmd_ping",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
@@ -777,6 +785,45 @@ public final class RdmaEngineNative {
         }
     }
 
+    public static void replyFree(MemorySegment replySeg) {
+        if (replySeg == null || replySeg.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_REPLY_FREE.invokeExact(replySeg);
+        } catch (Throwable t) {
+            throw new RdmaException("replyFree error", t);
+        }
+    }
+
+    public static void bufferFree(MemorySegment ptr) {
+        if (ptr == null || ptr.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_BUFFER_FREE.invokeExact(ptr);
+        } catch (Throwable t) {
+            throw new RdmaException("bufferFree error", t);
+        }
+    }
+
+    /**
+     * Extract an error string populated in a caller-owned {@code valkey_rdma_reply_t}
+     * (e.g. on failed {@code clusterExec}), or {@code null} if not an error reply.
+     */
+    public static String readReplyError(MemorySegment replySeg) {
+        if (replySeg == null || replySeg.equals(MemorySegment.NULL)) {
+            return null;
+        }
+        int type = replySeg.get(ValueLayout.JAVA_INT, REPLY_OFF_TYPE);
+        if (type != REPLY_ERROR) {
+            return null;
+        }
+        int len = replySeg.get(ValueLayout.JAVA_INT, REPLY_OFF_LEN);
+        MemorySegment ptr = replySeg.get(ValueLayout.ADDRESS, REPLY_OFF_PTR);
+        return readString(ptr, len);
+    }
+
     public static int clusterExec(MemorySegment cl, MemorySegment routingKey, int rkLen, int argc, MemorySegment argvPtrs,
             MemorySegment argvLens, MemorySegment outReply) {
         try {
@@ -786,6 +833,10 @@ public final class RdmaEngineNative {
         }
     }
 
+    /**
+     * Low-level C {@code valkey_rdma_cluster_get} binding. When this returns {@code 1}, the address written to
+     * {@code outPtr} is caller-owned and MUST be released via {@link #bufferFree(MemorySegment)}.
+     */
     public static int clusterGet(MemorySegment cl, MemorySegment key, int keyLen, MemorySegment outPtr, MemorySegment outLen) {
         try {
             return (int) MH_CLUSTER_GET.invokeExact(cl, key, keyLen, outPtr, outLen);

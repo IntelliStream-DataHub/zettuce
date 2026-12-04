@@ -84,12 +84,33 @@ void valkey_rdma_cluster_close(valkey_rdma_cluster_t *cluster);
 
 int32_t valkey_rdma_cluster_refresh_slots(valkey_rdma_cluster_t *cluster);
 
+/*
+ * valkey_rdma_cluster_set_retry_policy
+ *      Configure the mid-flight retry policy (VK_RETRY_NONE, VK_RETRY_SAFE_ONLY
+ *      [default], or VK_RETRY_ALWAYS) for transport drops/timeouts. Cluster
+ *      redirects (MOVED, ASK, TRYAGAIN, CLUSTERDOWN) always remain retryable.
+ */
 int32_t valkey_rdma_cluster_set_retry_policy(valkey_rdma_cluster_t *cluster, int32_t policy);
 
 int32_t valkey_rdma_cluster_node_count(valkey_rdma_cluster_t *cluster);
 
+/*
+ * valkey_rdma_cluster_last_error
+ *      Return the calling thread's most recent cluster error message (stored
+ *      in thread-local storage so concurrent callers never race), falling back
+ *      to the cluster handle's last error if the calling thread has none.
+ *      For valkey_rdma_cluster_exec(), prefer reading the error text directly
+ *      from `out_reply` on rc < 0 (safe even across virtual-thread migrations).
+ */
 const char *valkey_rdma_cluster_last_error(valkey_rdma_cluster_t *cluster);
 
+/*
+ * valkey_rdma_cluster_exec
+ *      Execute a cluster-routed command and deep-copy the entire reply (or
+ *      transport error text on rc < 0) into a single caller-owned heap block
+ *      in `out_reply` before releasing internal locks. The caller MUST release
+ *      `out_reply` with valkey_rdma_reply_free() on both success and failure.
+ */
 int32_t valkey_rdma_cluster_exec(valkey_rdma_cluster_t *cluster,
                                  const void *routing_key,
                                  uint32_t routing_key_len,
@@ -98,6 +119,12 @@ int32_t valkey_rdma_cluster_exec(valkey_rdma_cluster_t *cluster,
                                  const uint32_t *argv_lens,
                                  valkey_rdma_reply_t *out_reply);
 
+/*
+ * valkey_rdma_cluster_get
+ *      Execute cluster-routed GET. On rc == 1, `*out_ptr` receives a
+ *      caller-owned NUL-terminated buffer that MUST be freed with
+ *      valkey_rdma_buffer_free().
+ */
 int32_t valkey_rdma_cluster_get(valkey_rdma_cluster_t *cluster,
                                 const void *key,
                                 uint32_t key_len,

@@ -175,6 +175,19 @@ void valkey_rdma_engine_set_push_cb(valkey_rdma_engine_t *eng, valkey_rdma_push_
 /* Standalone RESP2/3 parser fuzz entry point (parses arbitrary untrusted bytes). */
 int32_t valkey_rdma_resp_fuzz_one(const uint8_t *buf, size_t len);
 
+/*
+ * valkey_rdma_reply_free / valkey_rdma_buffer_free
+ *      Free caller-owned heap memory returned by thread-safe cluster calls
+ *      (valkey_rdma_cluster_exec / valkey_rdma_cluster_get). Safe on NULL or
+ *      scalar/nil replies with no heap payload.
+ *
+ *      IMPORTANT: NEVER call valkey_rdma_reply_free() on replies returned by
+ *      valkey_rdma_cmd_exec() or valkey_rdma_batch_exec(); those point into
+ *      engine-owned arena memory and freeing them would be an invalid free.
+ */
+void valkey_rdma_reply_free(valkey_rdma_reply_t *reply);
+void valkey_rdma_buffer_free(void *ptr);
+
 /*-------------------------------------------------------------------------
  * Single-Call Fast Commands (1 FFM call = encode + RDMA RTT + decode)
  *-------------------------------------------------------------------------

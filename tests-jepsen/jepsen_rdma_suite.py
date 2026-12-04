@@ -420,13 +420,15 @@ def scenario_live_cluster_migration_chaos(host: str, port_a: int, port_b: int) -
         nt.join()
 
         assert not errors, f"Cluster migrator error: {errors}"
-        # Final convergence check: new cluster client routes moved:/ask: cleanly to Node B
+        # Final convergence check: new cluster client routes ask: (keeping both nodes)
+        # and moved: (refreshing full topology from Node B and pruning Node A) cleanly
         with zt.ValkeyRdmaClusterClient(host, port_a) as cl:
-            assert cl.set("moved:final", "b-ok")
-            assert cl.node_count == 2
-            assert cl.get("moved:final") == "b-ok"
             assert cl.set("ask:final", "b-ask")
+            assert cl.node_count == 2
             assert cl.get("ask:final") == "b-ask"
+            assert cl.set("moved:final", "b-ok")
+            assert cl.node_count == 1
+            assert cl.get("moved:final") == "b-ok"
         print(f"  PASS: {ops_done[0]} cluster ops survived {flips[0]} live MOVED/ASK topology flips with zero desync")
     finally:
         stop_server(srv_a)

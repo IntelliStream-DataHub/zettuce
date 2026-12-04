@@ -2486,3 +2486,31 @@ int32_t valkey_rdma_batch_ping_exec(valkey_rdma_engine_t *eng, int32_t count) {
     }
     return valkey_rdma_batch_exec(eng, NULL, 0);
 }
+
+/*
+ * valkey_rdma_reply_free
+ *      Release the single heap block owned by a caller-owned reply returned
+ *      from valkey_rdma_cluster_exec(). Safe on NULL or scalar/nil replies.
+ */
+void valkey_rdma_reply_free(valkey_rdma_reply_t *reply) {
+    if (!reply) return;
+    if (reply->ptr != NULL &&
+        (reply->type == VK_REPLY_STRING ||
+         reply->type == VK_REPLY_ERROR ||
+         reply->type == VK_REPLY_ARRAY ||
+         reply->type == VK_REPLY_MAP ||
+         reply->type == VK_REPLY_PUSH)) {
+        free((void *)reply->ptr);
+    }
+    reply->ptr = NULL;
+    reply->str_len = 0;
+    reply->type = VK_REPLY_NIL;
+}
+
+/*
+ * valkey_rdma_buffer_free
+ *      Release a heap buffer returned by valkey_rdma_cluster_get().
+ */
+void valkey_rdma_buffer_free(void *ptr) {
+    free(ptr);
+}

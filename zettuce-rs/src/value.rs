@@ -61,12 +61,14 @@ impl Value {
     }
 }
 
-/// Decode a C `valkey_rdma_reply_t` (valid until the next engine call) into an owned Rust `Value`.
+/// Decode a C `valkey_rdma_reply_t` into an owned Rust `Value`.
 ///
 /// # Safety
 /// `reply` must have been populated by a successful call to `valkey_rdma_cmd_exec`,
-/// `valkey_rdma_batch_exec`, or `valkey_rdma_cluster_exec`, and no subsequent engine call
-/// may have invalidated its arena pointers yet.
+/// `valkey_rdma_batch_exec`, or `valkey_rdma_cluster_exec`. For single-connection
+/// engine calls (`cmd_exec` / `batch_exec`), no subsequent engine call may have
+/// invalidated the engine arena pointers yet. For `valkey_rdma_cluster_exec`, the
+/// reply is caller-owned until released via `valkey_rdma_reply_free`.
 pub(crate) unsafe fn decode_reply(reply: &ffi::ValkeyRdmaReply) -> Result<Value> {
     match reply.r#type {
         ffi::VK_REPLY_NIL => Ok(Value::Nil),

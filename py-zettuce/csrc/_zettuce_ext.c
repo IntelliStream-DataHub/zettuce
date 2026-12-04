@@ -1111,10 +1111,14 @@ static PyObject *py_cluster_get(PyObject *self, PyObject *const *args, Py_ssize_
         return NULL;
     }
     if (rc == 0) Py_RETURN_NONE;
+    PyObject *res;
     if (decode_str) {
-        return PyUnicode_DecodeUTF8(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len, "replace");
+        res = PyUnicode_DecodeUTF8(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len, "replace");
+    } else {
+        res = PyBytes_FromStringAndSize(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len);
     }
-    return PyBytes_FromStringAndSize(out_ptr ? (const char *)out_ptr : "", (Py_ssize_t)out_len);
+    valkey_rdma_buffer_free((void *)out_ptr);
+    return res;
 }
 
 static PyObject *py_cluster_set(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -1249,10 +1253,17 @@ static PyObject *py_cluster_exec(PyObject *self, PyObject *const *args, Py_ssize
     Py_XDECREF(rkown);
 
     if (rc != VALKEY_RDMA_FFM_OK) {
-        PyErr_Format(RdmaError, "Cluster exec failed: %s", valkey_rdma_cluster_last_error(cl));
+        if (reply.type == VK_REPLY_ERROR && reply.ptr && reply.str_len > 0) {
+            PyErr_Format(RdmaError, "Cluster exec failed: %s", (const char *)reply.ptr);
+        } else {
+            PyErr_Format(RdmaError, "Cluster exec failed: %s", valkey_rdma_cluster_last_error(cl));
+        }
+        valkey_rdma_reply_free(&reply);
         return NULL;
     }
-    return decode_reply_to_py(&reply, decode_str);
+    PyObject *res = decode_reply_to_py(&reply, decode_str);
+    valkey_rdma_reply_free(&reply);
+    return res;
 }
 
 /*-------------------------------------------------------------------------
