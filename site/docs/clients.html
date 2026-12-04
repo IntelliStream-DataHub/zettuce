@@ -52,7 +52,7 @@
 <p class="lead">Zettuce provides first-class clients for <strong>Java 22+ FFM</strong>, <strong>Rust</strong>, <strong>Python 3.10+</strong>, and <strong>C11</strong>, all backed by the same zero-dependency C engine. Pick your language on any tab below—every example across all pages switches with it and remembers your choice.</p>
 
 <h2 id="install">1. Install &amp; build</h2>
-<p>Build all four libraries from a checkout with <code>make</code> on Linux. RDMA libraries (<code>libibverbs.so.1</code>, <code>librdmacm.so.1</code>) are loaded dynamically at runtime via <code>dlopen</code>, so TCP mode works even on machines without RDMA hardware.</p>
+<p>Build all four libraries from a checkout with <code>make</code> on Linux (compiling from source requires <code>libibverbs-dev</code> on Debian/Ubuntu or <code>rdma-core-devel</code> on RHEL/AlmaLinux/Fedora). RDMA <em>runtime</em> libraries (<code>libibverbs.so.1</code>, <code>librdmacm.so.1</code>) are loaded dynamically via <code>dlopen</code>, so TCP and Unix modes work even on machines without RDMA hardware or RDMA packages (prebuilt Java JARs on Maven Central—and Linux <code>x86_64</code>/<code>aarch64</code> Python wheels built in CI—need neither a compiler nor RDMA headers).</p>
 
 <div class="tabs">
 <div class="tablist" role="tablist" aria-label="Language">
@@ -71,15 +71,14 @@
 <p>Restrict Panama FFM native access exclusively to Zettuce by placing it on the module path (<code>-p zettuce-java-0.9.2.jar --add-modules ai.intellistream.zettuce --enable-native-access=ai.intellistream.zettuce</code>), or pass <code>--enable-native-access=ALL-UNNAMED</code> for classpath / fat-JAR launches.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">
-<p>Requires Rust 1.75+ and <code>make -C zettuce-c</code>. Zero external crate dependencies—add the path dependency to <code>Cargo.toml</code>:</p>
+<p>Requires Rust 1.75+. Zero runtime crate dependencies—<code>build.rs</code> compiles and statically links the bundled C11 <code>zettuce-c</code> engine with hidden symbol visibility (no external <code>.so</code> or rpath required). Add the dependency to <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[dependencies]
 zettuce-rs = { path = "path/to/zettuce/zettuce-rs" }</code></pre>
-<p>Import as <code>use zettuce::*;</code> (the crate exports library name <code>zettuce</code>).</p>
+<p>Import as <code>use zettuce::*;</code> (the crate exports library name <code>zettuce</code>). To opt into linking a custom prebuilt <code>libvalkey_rdma_ffm.{a,so}</code> instead of compiling from source, set <code>ZETTUCE_LIB_DIR=/path/to/dir</code>.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="python">
-<p>Requires Python 3.10+ and <code>python3-devel</code> / <code>python3-dev</code>. Build the native <code>METH_FASTCALL</code> C-extension:</p>
-<pre><code class="language-sh">make -C zettuce-c
-make -C py-zettuce
+<p>Requires Python 3.10+. <code>py-zettuce</code> statically embeds <code>zettuce-c</code> directly into <code>_zettuce_ext</code> (no external <code>.so</code> required; Linux <code>x86_64</code> and <code>aarch64</code> wheels are built and verified in CI, with PyPI publishing planned). To build from source (requires <code>python3-devel</code> / <code>python3-dev</code> and RDMA headers):</p>
+<pre><code class="language-sh">make -C py-zettuce
 PYTHONPATH=py-zettuce python3 -c "import zettuce; print('RDMA:', zettuce.is_available())"</code></pre>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="c">
@@ -209,7 +208,7 @@ valkey_rdma_engine_set_retry_policy(eng, VALKEY_RETRY_SAFE_ONLY, 2, 5);</code></
 </div>
 
 <h2 id="commands">3. Commands &amp; single-doorbell batching</h2>
-<p>Hot commands (<code>ping</code>, <code>get</code>, <code>set</code>, <code>del</code>, <code>incrBy</code>, <code>hget</code>, <code>hset</code>) take dedicated fast C entry points with zero intermediate allocations. For maximum throughput, <code>batch()</code> queues commands directly into the C TX ring and flushes them in <strong>one RDMA doorbell</strong> or <strong>one TCP write</strong>.</p>
+<p>Hot commands (<code>ping</code>, <code>get</code>, <code>set</code>, <code>del</code>, <code>incrBy</code>, <code>hget</code>, <code>hset</code>) take dedicated fast C entry points with zero intermediate allocations. For maximum throughput, <code>batch()</code> queues commands directly into the C TX ring and flushes them in <strong>one RDMA doorbell</strong> or <strong>one TCP write</strong>. If a single command inside a batch or <code>MULTI</code>/<code>EXEC</code> returns a server error, Zettuce returns it as a per-element error value (Java <code>ValkeyCommandException</code>, Rust <code>Value::Error(String)</code>, Python <code>ValkeyCommandError</code>) without discarding sibling results. In Python, binary arguments accept any buffer-protocol object (<code>bytes</code>, <code>bytearray</code>, <code>memoryview</code>) pinned safely across GIL release and reject unsupported types such as <code>None</code> or <code>bool</code> with <code>TypeError</code>.</p>
 
 <div class="tabs">
 <div class="tablist" role="tablist" aria-label="Language">
@@ -288,7 +287,7 @@ int32_t n = valkey_rdma_batch_exec(eng, replies, 16);</code></pre>
 </div>
 
 <h2 id="pooling">4. Bounded connection pools &amp; concurrency</h2>
-<p>A single connection is single-owner (no mutex contention on the hot path). For multi-threaded servers, use the bounded connection pool—it enforces a hard upper bound on HCA Queue Pairs / TCP sockets with configurable borrow timeout, idle eviction, and automatic transaction-leak cleanup.</p>
+<p>A single connection is single-owner (no mutex contention on the hot path). For multi-threaded servers, use the bounded connection pool—it enforces a hard upper bound on HCA Queue Pairs / TCP sockets with configurable borrow timeout, idle eviction, and automatic eviction on release whenever a connection's session state changed (<code>SELECT</code>, <code>AUTH</code>, <code>HELLO</code>, <code>CLIENT SETNAME</code>) or it was left in <code>MULTI</code>/<code>WATCH</code>. In Java, <code>pool.borrow()</code> returns a single-use lease (<code>try (var c = pool.borrow())</code>) that returns the permit once.</p>
 
 <div class="tabs">
 <div class="tablist" role="tablist" aria-label="Language">
@@ -365,7 +364,7 @@ valkey_rdma_engine_t *worker_conn(void) {
 </div>
 
 <h2 id="cluster">5. Valkey Cluster</h2>
-<p>The C cluster router computes CRC-16/XMODEM hash slots (honoring <code>{hash-tag}</code>), maintains a mutex-protected 16,384-slot map, supports comma-separated multi-seed failover, automatically follows <code>MOVED</code> and <code>ASK</code> redirects, backs off on <code>TRYAGAIN</code> / <code>CLUSTERDOWN</code>, and supports <code>rdmaPortOffset</code> when a cluster advertises TCP ports in <code>CLUSTER SLOTS</code> alongside RDMA listeners.</p>
+<p>The C cluster router computes CRC-16/XMODEM hash slots (honoring <code>{hash-tag}</code>), uses <strong>per-node I/O locks</strong> (so a slow shard never blocks healthy shards) and returns <strong>caller-owned heap replies</strong> for thread-safe concurrent access, supports comma-separated multi-seed failover, automatically follows <code>MOVED</code> and <code>ASK</code> redirects, backs off on <code>TRYAGAIN</code> / <code>CLUSTERDOWN</code>, and supports <code>rdmaPortOffset</code> when a cluster advertises TCP ports in <code>CLUSTER SLOTS</code> alongside RDMA listeners.</p>
 
 <div class="tabs">
 <div class="tablist" role="tablist" aria-label="Language">
@@ -506,7 +505,7 @@ valkey_rdma_sentinel_get_master("10.99.99.41", 26379, "mymaster", 3000,
 <h2 id="metrics">7. Observability metrics &amp; retry safety</h2>
 <p>Every connection exposes a zero-allocation 80-byte metrics snapshot (<code>tx_bytes</code>, <code>rx_bytes</code>, <code>tx_ops</code>, <code>rx_wraps</code>, <code>cq_errors</code>, <code>commands_total</code>, <code>commands_failed</code>, <code>reconnects</code>, <code>retries</code>, and <code>active_transport</code>) preserved cumulatively across reconnects.</p>
 <div class="note">
-<p><strong>Retry safety guarantee:</strong> Under the default <code>SAFE_ONLY</code> policy, Zettuce only retries idempotent read operations (<code>PING</code>, <code>GET</code>) if a transport drops mid-flight. Writes (<code>SET</code>, <code>INCR</code>, <code>LPUSH</code>) and commands inside a <code>MULTI</code>/<code>EXEC</code> transaction are <strong>never</strong> silently retried mid-flight, preventing double-execution anomalies.</p>
+<p><strong>Retry safety &amp; transaction guarantee:</strong> Under the default <code>SAFE_ONLY</code> policy, Zettuce reconnects before sending on a dropped connection (outside transactions) and only retries idempotent read operations (<code>PING</code>, <code>GET</code>, <code>HGET</code>) if a transport drops mid-flight. Writes (<code>SET</code>, <code>INCR</code>, <code>LPUSH</code>, generic <code>execute</code>) are <strong>never</strong> silently retried mid-flight. On a drop inside <code>MULTI</code> or after <code>WATCH</code>, Zettuce never silently reconnects—every command fails until <code>EXEC</code>/<code>DISCARD</code> (which returns an error and clears transaction state) or explicit <code>reconnect()</code>. Always run <code>MULTI</code>/<code>WATCH</code> on a dedicated connection.</p>
 </div>
 
 <nav class="pager" aria-label="Previous and next page">

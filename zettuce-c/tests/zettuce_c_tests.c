@@ -32,6 +32,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <stddef.h>
@@ -2009,6 +2010,28 @@ static void *pf4_slow_node_worker(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    int lfd;
+    atomic_int stop;
+    int accepts;
+} pf4_accept_drop_t;
+
+static void *pf4_accept_drop_worker(void *arg) {
+    pf4_accept_drop_t *ctx = (pf4_accept_drop_t *)arg;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        struct pollfd pfd = {.fd = ctx->lfd, .events = POLLIN};
+        int prc = poll(&pfd, 1, 20);
+        if (prc > 0 && (pfd.revents & POLLIN)) {
+            int cfd = accept(ctx->lfd, NULL, NULL);
+            if (cfd >= 0) {
+                ctx->accepts++;
+                close(cfd);
+            }
+        }
+    }
+    return NULL;
+}
+
 static void test_pf4_cluster_per_node_concurrency(void) {
     /*
      * PF-4 regression: a stalled command on Node A must NOT block concurrent
@@ -2175,6 +2198,102 @@ static void test_pf4_cluster_per_node_concurrency(void) {
         CHECK(valkey_rdma_cluster_refresh_slots(cl_drop) == VALKEY_RDMA_FFM_OK,
               "PF-4 refresh_slots must reconnect stale cached socket in Pass 1");
         valkey_rdma_cluster_close(cl_drop);
+    }
+
+    /*
+     * PF-4 Pass 1a non-blocking trylock reconnect regression: when Node A is
+     * stalled in flight and Node B's cached connection drops, refresh_slots
+     * must trylock & reconnect idle Node B without waiting for stalled Node A.
+     */
+    {
+        fake_cmd(ctl_a, 10, set_slots);
+        fake_cmd(ctl_b, 10, set_slots);
+        valkey_rdma_cluster_t *cl_p1a = valkey_rdma_cluster_connect_ex(
+            seed, 65536, 2000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+        CHECK(cl_p1a != NULL, err);
+        const void *vp = NULL;
+        uint32_t vl = 0;
+        CHECK(valkey_rdma_cluster_get(cl_p1a, key_a, (uint32_t)strlen(key_a), &vp, &vl) == 1, "p1a prime A");
+        valkey_rdma_buffer_free((void *)vp);
+        CHECK(valkey_rdma_cluster_get(cl_p1a, key_b, (uint32_t)strlen(key_b), &vp, &vl) == 1, "p1a prime B");
+        valkey_rdma_buffer_free((void *)vp);
+
+        const char *stall_a[] = {"FAKE", "DELAY_REPLY", "2000", "GET", "1"};
+        fake_cmd(ctl_a, 5, stall_a);
+        const char *drop_b[] = {"FAKE", "DROP_NEXT", "CLUSTER", "1"};
+        fake_cmd(ctl_b, 4, drop_b);
+
+        pf4_slow_arg_t stalled_a = {cl_p1a, key_a, 0, 0};
+        pthread_t th_p1a;
+        CHECK(pthread_create(&th_p1a, NULL, pf4_slow_node_worker, &stalled_a) == 0, "p1a pthread_create");
+        struct timespec wait_ts = {0, 60 * 1000 * 1000L};
+        nanosleep(&wait_ts, NULL);
+
+        struct timespec p0, p1;
+        clock_gettime(CLOCK_MONOTONIC, &p0);
+        CHECK(valkey_rdma_cluster_refresh_slots(cl_p1a) == VALKEY_RDMA_FFM_OK,
+              "PF-4 Pass 1a refresh must reconnect dropped idle Node B while Node A is stalled");
+        clock_gettime(CLOCK_MONOTONIC, &p1);
+        int64_t p1a_ms = (int64_t)(p1.tv_sec - p0.tv_sec) * 1000LL + (p1.tv_nsec - p0.tv_nsec) / 1000000LL;
+        CHECK(p1a_ms < 400, "PF-4 Pass 1a refresh did not block on stalled Node A");
+
+        valkey_rdma_cluster_interrupt(cl_p1a);
+        pthread_join(th_p1a, NULL);
+        valkey_rdma_cluster_close(cl_p1a);
+    }
+
+    /*
+     * PF-4 Pass 1a unreachable-node regression: when a node fails inside
+     * cluster_node_ensure_connected_locked() during Pass 1a (e.g. AUTH handshake
+     * hits immediate EOF so connect returns NULL), Pass 1a must mark it tried so
+     * Pass 1b does NOT connect to the same failing node a second time before
+     * Pass 2 falls back to the healthy seed.
+     */
+    {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(lfd >= 0, "p1a dead-node listener socket");
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = 0;
+        CHECK(bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) == 0, "p1a listener bind");
+        CHECK(listen(lfd, 8) == 0, "p1a listener listen");
+        socklen_t slen = sizeof(sin);
+        CHECK(getsockname(lfd, (struct sockaddr *)&sin, &slen) == 0, "p1a getsockname");
+        int lport = (int)ntohs(sin.sin_port);
+
+        pf4_accept_drop_t drop_ctx = {.lfd = lfd, .accepts = 0};
+        atomic_init(&drop_ctx.stop, 0);
+        pthread_t th_drop;
+        CHECK(pthread_create(&th_drop, NULL, pf4_accept_drop_worker, &drop_ctx) == 0, "p1a drop listener thread");
+
+        char lp_s[16];
+        snprintf(lp_s, sizeof(lp_s), "%d", lport);
+        const char *only_dead_slot[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", lp_s};
+        fake_cmd(ctl_b, 6, only_dead_slot);
+        char seed_b[64];
+        snprintf(seed_b, sizeof(seed_b), "127.0.0.1:%d", port_b);
+        /* Supply auth_pass so ensure_connected runs AUTH against lport and fails with NULL on EOF. */
+        valkey_rdma_cluster_t *cl_dead = valkey_rdma_cluster_connect_ex(
+            seed_b, 65536, 1000, 1000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, "p1a-auth", err, sizeof(err));
+        CHECK(cl_dead != NULL, err);
+        CHECK(valkey_rdma_cluster_node_count(cl_dead) == 1, "p1a dead-node cluster has 1 failing node");
+
+        /* Now point seed port_b back to itself so Pass 2 succeeds after Pass 1a fails once on lport. */
+        const char *only_b_slots[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pb_s};
+        fake_cmd(ctl_b, 6, only_b_slots);
+
+        CHECK(valkey_rdma_cluster_refresh_slots(cl_dead) == VALKEY_RDMA_FFM_OK,
+              "PF-4 Pass 1a refresh must recover via Pass 2 seed after failing node");
+        CHECK(valkey_rdma_cluster_node_count(cl_dead) == 1, "PF-4 dead node pruned after refresh");
+
+        atomic_store_explicit(&drop_ctx.stop, 1, memory_order_release);
+        pthread_join(th_drop, NULL);
+        close(lfd);
+        CHECK(drop_ctx.accepts == 1,
+              "PF-4 Pass 1a failing node must be attempted ONCE (not retried in Pass 1b)");
+        valkey_rdma_cluster_close(cl_dead);
     }
 
     valkey_rdma_engine_close(ctl_a);

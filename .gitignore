@@ -1,5 +1,6 @@
 # Build artifacts
 **/build/
+**/dist/
 **/target/
 **/__pycache__/
 **/*.pyc
@@ -12,8 +13,10 @@
 .pytest_cache/
 Cargo.lock
 
-# Generated native resource copies inside zettuce-java
+# Generated native resource copies & release-vendored C sources
 zettuce-java/src/main/resources/META-INF/
+zettuce-rs/vendor/
+py-zettuce/vendor/
 
 # Runtime & editor artifacts
 *.log

@@ -26,6 +26,9 @@
 #define VALKEY_RDMA_CMA_COMPAT_H
 
 #if defined(__has_include)
+#if !__has_include(<infiniband/verbs.h>)
+#error "zettuce-c requires RDMA development headers (<infiniband/verbs.h>) to compile from source. Install libibverbs-dev (Debian/Ubuntu) or rdma-core-devel (RHEL/AlmaLinux/Fedora), or use a prebuilt binary package."
+#endif
 #if __has_include(<rdma/rdma_cma.h>)
 #include <rdma/rdma_cma.h>
 #define VALKEY_HAVE_SYSTEM_RDMA_CMA_H 1

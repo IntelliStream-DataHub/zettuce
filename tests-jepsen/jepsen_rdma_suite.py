@@ -500,13 +500,12 @@ public class ZettuceXlangWorker {
         py_thread = threading.Thread(target=run_py_worker)
         py_thread.start()
 
-        # Run Rust counter worker via cargo test helper or direct compiled rustc binary linked to libvalkey_rdma_ffm.so
+        # Run Rust counter worker linked statically against zettuce-rs (bundled zettuce-c)
         rs_src = Path("/tmp/zettuce_xlang_rs.rs")
         rs_bin = Path("/tmp/zettuce_xlang_rs")
-        rs_rlib = list((ROOT / "zettuce-rs" / "target" / "release" / "deps").glob("libzettuce-*.rlib"))
-        if not rs_rlib:
+        rs_rlib = ROOT / "zettuce-rs" / "target" / "release" / "libzettuce.rlib"
+        if not rs_rlib.is_file():
             subprocess.check_call(["cargo", "build", "--release", "--manifest-path", str(ROOT / "zettuce-rs" / "Cargo.toml")])
-            rs_rlib = list((ROOT / "zettuce-rs" / "target" / "release" / "deps").glob("libzettuce-*.rlib"))
         rs_src.write_text(
             """
 extern crate zettuce;
@@ -525,21 +524,16 @@ fn main() {
 }
 """
         )
-        native_lib_dir = str(ROOT / "zettuce-c" / "build")
         subprocess.check_call(
             [
                 "rustc",
                 "-O",
                 "--edition=2021",
                 str(rs_src),
-                "--extern",
-                f"zettuce={rs_rlib[0]}",
                 "-L",
-                f"native={native_lib_dir}",
-                "-l",
-                "dylib=valkey_rdma_ffm",
-                "-C",
-                f"link-arg=-Wl,-rpath,{native_lib_dir}",
+                str(ROOT / "zettuce-rs" / "target" / "release" / "deps"),
+                "--extern",
+                f"zettuce={rs_rlib}",
                 "-o",
                 str(rs_bin),
             ]

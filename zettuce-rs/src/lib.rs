@@ -1,7 +1,7 @@
-//! Ultra-low-latency Valkey-over-RDMA Rust client backed by `libvalkey_rdma_ffm.so`.
+//! Ultra-low-latency Valkey-over-RDMA Rust client backed by statically linked `zettuce-c`.
 //!
-//! Zero external crate dependencies: wraps the C RDMA engine directly via `extern "C"`,
-//! supporting:
+//! Zero runtime crate dependencies: compiles and statically links the C11 RDMA/TCP engine
+//! directly via `extern "C"`, supporting:
 //! - Single-call fast commands (`ping`, `get`, `set`, `del`, `incr_by`, `hget`, `hset`)
 //! - Full Valkey command coverage (Hashes, Lists, Sets, Sorted Sets, Streams, Lua, Scan, Tx)
 //! - Transparent auto-reconnect on peer disconnect

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Spring Boot, Micronaut &amp; Quarkus — Zettuce Docs</title>
-<meta name="description" content="Production-optimized Zettuce setup for Spring Boot, Micronaut, and Quarkus: bounded ValkeyRdmaPool beans, pre-warming, virtual threads, non-blocking event-loop safety, health checks, and JVM flags.">
+<meta name="description" content="Production-optimized Zettuce setup for Spring Boot, Micronaut, and Quarkus: bounded ValkeyRdmaPool beans, pre-warming, bounded platform worker pools, non-blocking event-loop safety, health checks, and JVM flags.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070a17">
 <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
@@ -49,7 +49,7 @@
 
 <main id="main" class="doc">
 <h1>Spring Boot, Micronaut &amp; Quarkus</h1>
-<p class="lead">Production-optimized dependency injection, connection pooling, startup pre-warming, virtual-thread / worker isolation, health probes, and JVM tuning for <code>zettuce-java</code> (Java 22+ FFM).</p>
+<p class="lead">Production-optimized dependency injection, connection pooling, startup pre-warming, platform worker-thread isolation, health probes, and JVM tuning for <code>zettuce-java</code> (Java 22+ FFM).</p>
 
 <h2 id="prod-tuning">Production performance checklist</h2>
 <p>Unlike Lettuce (which multiplexes onto Netty event loops), each <code>ValkeyRdmaConnection</code> is a dedicated, single-owner native handle backed by an RDMA Queue Pair + pinned Memory Region (or a Linux <code>io_uring</code> ring). Follow five rules for peak throughput and minimal p99 tail latency:</p>
@@ -66,7 +66,7 @@
 </div>
 
 <h2 id="sync-vs-async">Sync pool vs. async <code>CompletableFuture</code> overhead</h2>
-<p>To get the lowest possible latency in Spring Boot, Micronaut, and Quarkus, understand what each threading layer costs:</p>
+<p>Measured on AlmaLinux 10.3 / OpenJDK 25 (50,000 <code>GET 64B</code> ops) over both 56G InfiniBand RDMA and native <code>io_uring</code> TCP so you can see what each threading layer costs:</p>
 
 <table>
 <thead>
@@ -91,10 +91,8 @@
 <p>Bind configuration via a Java record, expose a singleton <code>ValkeyRdmaPool</code> with <code>destroyMethod = "close"</code>, pre-warm the pool on startup, and export pool metrics to Micrometer/Actuator.</p>
 
 <pre><code class="language-yaml"># src/main/resources/application.yml
-spring:
-  threads:
-    virtual:
-      enabled: true   # Java 21+/25 virtual threads: ideal for synchronous FFM I/O
+# Keep standard platform servlet worker threads (do NOT enable virtual threads for
+# blocking native FFM I/O, which can pin virtual-thread carriers under slow replies).
 
 zettuce:
   host: 10.99.99.41
@@ -270,7 +268,7 @@ public class OrderCacheService {
 }</code></pre>
 
 <h2 id="micronaut">Micronaut (5.x / 4.x)</h2>
-<p>Use a <code>@Factory</code> with <code>@Singleton @Bean(preDestroy = "close")</code>, pre-warm on <code>StartupEvent</code>, and offload synchronous Zettuce calls off Netty's HTTP event-loop threads via <code>@ExecuteOn(TaskExecutors.BLOCKING)</code> (which maps to virtual threads out of the box on Java 22+/25 in Micronaut 5). For callers that run directly on Netty event loops and return <code>CompletableFuture</code>, inject <code>ValkeyRdmaAsyncCommands</code> backed by <code>TaskExecutors.BLOCKING</code>.</p>
+<p>Use a <code>@Factory</code> with <code>@Singleton @Bean(preDestroy = "close")</code>, pre-warm on <code>StartupEvent</code>, and offload synchronous Zettuce calls off Netty's HTTP event-loop threads via <code>@ExecuteOn(TaskExecutors.BLOCKING)</code> backed by a fixed platform-thread pool (avoiding virtual-thread carrier pinning during native FFM I/O). For callers that run directly on Netty event loops and return <code>CompletableFuture</code>, inject <code>ValkeyRdmaAsyncCommands</code> backed by <code>TaskExecutors.BLOCKING</code> (or <code>pool.async()</code>'s own bounded platform pool).</p>
 
 <pre><code class="language-yaml"># src/main/resources/application.yml
 zettuce:
@@ -291,7 +289,8 @@ zettuce:
 micronaut:
   executors:
     blocking:
-      type: virtual   # Default on Java 22+/25 in Micronaut 5; explicit for Micronaut 4.x</code></pre>
+      type: fixed     # Bounded platform worker threads (avoids pinning virtual-thread carriers on native FFM I/O)
+      nThreads: 32</code></pre>
 
 <pre><code class="language-java">package com.example.cache;
 
@@ -411,7 +410,7 @@ public class OrderController {
     }
 
     @Get("/{id}")
-    @ExecuteOn(TaskExecutors.BLOCKING)   // Fastest path: single dispatch onto virtual blocking executor (~2.8 us RDMA p50)
+    @ExecuteOn(TaskExecutors.BLOCKING)   // Fastest path: single dispatch onto platform blocking executor (~2.8 us RDMA p50)
     public String getOrder(String id) {
         return pool.execute(c -&gt; c.get("order:" + id));
     }
@@ -431,7 +430,7 @@ public class OrderController {
 }</code></pre>
 
 <h2 id="quarkus">Quarkus (3.x)</h2>
-<p>Use SmallRye <code>@ConfigMapping</code>, an <code>@ApplicationScoped</code> CDI producer with <code>@Disposes</code> for deterministic QP/MR cleanup, <code>@Startup</code> pre-warming, SmallRye <code>@Readiness</code> health checks, and <code>@RunOnVirtualThread</code> on REST endpoints so Quarkus's Vert.x event loop is never blocked.</p>
+<p>Use SmallRye <code>@ConfigMapping</code>, an <code>@ApplicationScoped</code> CDI producer with <code>@Disposes</code> for deterministic QP/MR cleanup, <code>@Startup</code> pre-warming, SmallRye <code>@Readiness</code> health checks, and <code>@Blocking</code> on REST endpoints so Quarkus executes synchronous FFM I/O on platform worker threads without blocking Vert.x event loops or pinning virtual-thread carriers.</p>
 
 <pre><code class="language-properties"># src/main/resources/application.properties
 zettuce.host=10.99.99.41
@@ -452,7 +451,7 @@ zettuce.pool.idle-timeout=PT5M</code></pre>
 <pre><code class="language-java">package com.example.cache;
 
 import io.quarkus.runtime.StartupEvent;
-import io.smallrye.common.annotation.RunOnVirtualThread;
+import io.smallrye.common.annotation.Blocking;
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
 import ai.intellistream.zettuce.*;
@@ -579,7 +578,7 @@ public class OrderResource {
 
     @GET
     @Path("/{id}")
-    @RunOnVirtualThread   // Never blocks Quarkus Vert.x event-loop threads
+    @Blocking             // Runs on Quarkus platform worker pool (never blocks Vert.x event loop or pins virtual threads)
     public String getOrder(@PathParam("id") String id) {
         return pool.execute(c -&gt; c.get("order:" + id));
     }

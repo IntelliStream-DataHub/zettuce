@@ -1,0 +1,7 @@
+include pyproject.toml
+include setup.py
+include csrc/*.c
+include vendor/zettuce-c/LICENSE
+include vendor/zettuce-c/src/*.c
+include vendor/zettuce-c/src/*.h
+include vendor/zettuce-c/include/*.h

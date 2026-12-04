@@ -1,6 +1,6 @@
-//! Raw C FFI bindings to `libvalkey_rdma_ffm.so`.
+//! Raw C FFI bindings to the statically linked `zettuce-c` engine (`libvalkey_rdma_ffm`).
 //!
-//! Matches `native/include/valkey_rdma_{ffm,resp,cluster,pubsub}.h` byte-for-byte.
+//! Matches `zettuce-c/include/valkey_rdma_{ffm,resp,cluster,pubsub}.h` byte-for-byte.
 
 #![allow(dead_code, non_camel_case_types)]
 

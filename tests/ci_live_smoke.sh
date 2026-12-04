@@ -193,9 +193,7 @@ fn main() {
 RUST
 rustc --edition=2021 "$TMPDIR_TEST/ci_live_rs.rs" \
     -L "$ROOT/zettuce-rs/target/release/deps" \
-    -L "$ROOT/zettuce-c/build" \
     --extern "zettuce=$ROOT/zettuce-rs/target/release/libzettuce.rlib" \
-    -C "link-arg=-Wl,-rpath,$ROOT/zettuce-c/build" \
     -o "$TMPDIR_TEST/ci_live_rs"
 "$TMPDIR_TEST/ci_live_rs" "$PORT" "$SOCK"
 

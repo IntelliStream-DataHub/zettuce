@@ -1,5 +1,5 @@
 """
-Valkey-over-RDMA high-performance Python client backed by CPython METH_FASTCALL + libvalkey_rdma_ffm.so.
+Valkey-over-RDMA high-performance Python client backed by CPython METH_FASTCALL + statically linked zettuce-c.
 """
 
 from . import _zettuce_ext as _ext

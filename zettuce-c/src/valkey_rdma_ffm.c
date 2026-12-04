@@ -28,7 +28,7 @@
  *      ring the RX doorbell once every 64 completions.
  *   4. Fused TX + Bounded CQ Spin (valkey_rdma_tx_commit_and_poll):
  *      Posts the RDMA_WRITE_WITH_IMM doorbell and immediately begins polling
- *      the CQ inside the same critical FFM call, reducing a complete Valkey
+ *      the CQ inside the same FFM downcall, reducing a complete Valkey
  *      round-trip from 7 FFM calls (plus ~100 spin crossings) down to ONE.
  *   5. Inline Sends (IBV_SEND_INLINE):
  *      Small commands (<= max_inline_data, typically 256 B) are copied inline
@@ -2602,7 +2602,7 @@ int32_t valkey_rdma_tx_commit(valkey_rdma_conn_t *conn, uint32_t length) {
 
 /*
  * valkey_rdma_rx_poll_spin
- *      FFM critical-safe bounded userspace CQ spin.
+ *      Bounded userspace CQ spin (over RDMA) or non-blocking TCP poll.
  *
  * Polls ibv_poll_cq() up to `max_spins` times without crossing back into Java,
  * returning immediately once any unread RX bytes are present.
@@ -2639,8 +2639,8 @@ int64_t valkey_rdma_rx_poll_spin(valkey_rdma_conn_t *conn, int32_t max_spins) {
 
 /*
  * valkey_rdma_tx_commit_and_poll
- *      Fused TX doorbell + bounded userspace CQ spin in a single critical FFM
- *      downcall. Cuts synchronous Valkey RTT down to 1 FFM transition total.
+ *      Fused TX doorbell + bounded userspace CQ spin in a single FFM downcall.
+ *      Cuts synchronous Valkey RTT down to 1 FFM transition total.
  */
 int64_t valkey_rdma_tx_commit_and_poll(valkey_rdma_conn_t *conn, uint32_t length, int32_t max_spins) {
     if (UNLIKELY(conn && conn->transport != VALKEY_TRANSPORT_RDMA)) {

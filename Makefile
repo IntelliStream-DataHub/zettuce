@@ -5,7 +5,7 @@ CARGO  ?= cargo
 PYTHON ?= python3
 JAVA   ?= java
 
-.PHONY: all c java rust python test test-harness test-c test-java test-rust test-python test-jepsen clean
+.PHONY: all c java rust python test test-harness test-c test-java test-rust test-python test-jepsen test-packaging clean
 
 all: c java rust python
 
@@ -15,10 +15,10 @@ c:
 java: c
 	$(MVN) -f zettuce-java/pom.xml package
 
-rust: c
+rust:
 	$(CARGO) build --release --manifest-path zettuce-rs/Cargo.toml
 
-python: c
+python:
 	$(MAKE) -C py-zettuce all
 
 test: test-harness test-c test-java test-rust test-python test-jepsen
@@ -45,11 +45,14 @@ test-java: java
 test-rust: c
 	$(CARGO) test --manifest-path zettuce-rs/Cargo.toml
 
-test-python: python
+test-python: c python
 	$(MAKE) -C py-zettuce test
 
 test-jepsen: all
 	$(PYTHON) tests-jepsen/jepsen_rdma_suite.py
+
+test-packaging:
+	bash tests/test_packaging.sh
 
 clean:
 	$(MAKE) -C zettuce-c clean

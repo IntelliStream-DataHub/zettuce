@@ -26,9 +26,10 @@ It works over **RDMA** (RoCE / InfiniBand with Valkey) for single-digit microsec
 - **One consistent engine for Java, C, Rust, and Python**
   - Share the exact same protocol parser, pipelined batching, Cluster routing, Sentinel discovery, Pub/Sub, and metrics across polyglot microservices (Python's C-extension releases the GIL on every round-trip and supports `asyncio`).
 - **Built for production safety**
-  - Automatic session state replay on reconnect (`AUTH` / ACL, `HELLO 3` RESP3, `SELECT`, `CLIENT SETNAME`) with exponential backoff + jitter.
-  - Linearizable retry safety (`SAFE_ONLY` default: never blindly retries non-idempotent writes mid-flight or commands inside `MULTI`/`EXEC`), unsolicited RESP3 push handling (`CLIENT TRACKING`), and blocking-command timeout desync protection.
-  - Bounded connection pools with borrow & idle timeouts, thread-safe Cluster failover (`MOVED`/`ASK`/`TRYAGAIN`/`CLUSTERDOWN`), Sharded Pub/Sub (`SSUBSCRIBE`/`SPUBLISH`), built-in metrics, ASan/UBSan/100k-iteration parser fuzzing, and a 5-scenario **Jepsen linearizability & chaos suite**.
+  - Automatic session state replay on reconnect (`AUTH` / ACL → `HELLO 3` → `SELECT` → `CLIENT SETNAME`, with in-transaction changes deferred until `EXEC` commits) using exponential backoff + full jitter.
+  - Linearizable retry safety (`SAFE_ONLY` default: never blindly retries non-idempotent writes mid-flight; drops inside `MULTI` or after `WATCH` never silently reconnect—every command fails until `EXEC`/`DISCARD` or explicit `reconnect()`), unsolicited RESP3 push handling (`CLIENT TRACKING`), and blocking-command timeout desync protection.
+  - Per-command error values inside pipelined batches and `MULTI`/`EXEC` (Java `ValkeyCommandException`, Rust `Value::Error(String)`, Python `ValkeyCommandError`) so a single failed command never hides sibling results.
+  - Bounded connection pools (evicting any connection whose session state changed or that was left in `MULTI`/`WATCH`; Java `pool.borrow()` returns a single-use lease), per-node locked Cluster failover (`MOVED`/`ASK`/`TRYAGAIN`/`CLUSTERDOWN`) with caller-owned replies, Sharded Pub/Sub (`SSUBSCRIBE`/`SPUBLISH`), built-in metrics, ASan/UBSan/100k-iteration parser fuzzing, and a 5-scenario **Jepsen linearizability & chaos suite**.
 
 > **Platform Support (Native Linux Engine + Pure-Java Dev Fallback):** Zettuce's native C11 engine (`zettuce-c`) targets **Linux `x86_64` and `aarch64` (ARM64)** for RDMA verbs (`libibverbs`/`librdmacm`), Linux `io_uring`, `epoll`, and `AF_UNIX` sockets. On Linux servers/containers **without** `librdmacm1`/`libibverbs1` installed, `TCP`, `UNIX`, and `AUTO` transports still run on the native C11 `io_uring`/`epoll` engine (`Zettuce.isNativeAvailable() == true`, `Zettuce.isRdmaAvailable() == false`).
 >
@@ -181,8 +182,8 @@ println!("{:?}", conn.get("user:42")?);
 |---|---|---|
 | [`zettuce-c/`](zettuce-c/) | C11 (`libzettuce.so` / `libvalkey_rdma_ffm.so`) | Valkey-over-RDMA RC QP (`IBV_WR_RDMA_WRITE_WITH_IMM`, `IBV_SEND_INLINE`, 64-WR batched RQ), zero-dep Linux `io_uring` + `epoll` TCP engine, `AUTO` fallback, pointer-stable slab RESP2/3 parser, session replay, thread-safe Cluster (`MOVED`/`ASK`/`TRYAGAIN`), Pub/Sub & Sharded Pub/Sub, Sentinel (`AUTO`), observability metrics, 100k-iteration parser fuzzer, ASan/UBSan target |
 | [`zettuce-java/`](zettuce-java/) | Java 22+ FFM (`ai.intellistream.zettuce:zettuce-java`) | Zero-dependency Panama FFM client (`Zettuce`, `ValkeyRdmaConnection`, `ValkeyRdmaBatch`, bounded `ValkeyRdmaPool`, `ValkeyRdmaClusterClient`, `ValkeyRdmaPubSub`, `ValkeyRdmaSentinel`) |
-| [`zettuce-rs/`](zettuce-rs/) | Rust (`zettuce-rs` / `use zettuce::*`) | Zero-dependency safe FFI crate (`Client`, `Connection`, `Batch`, bounded `Send + Sync` `Pool`, `ClusterClient`, `PubSub`, `Sentinel`, `Metrics`) |
-| [`py-zettuce/`](py-zettuce/) | Python 3.10+ (`py-zettuce` / `import zettuce`) | Native CPython `METH_FASTCALL` extension releasing the GIL on every RTT + `asyncio` support (`AsyncValkeyRdmaConnection`, `AsyncValkeyRdmaPool`) |
+| [`zettuce-rs/`](zettuce-rs/) | Rust (`zettuce-rs` / `use zettuce::*`) | Zero runtime dependencies—statically links `zettuce-c` with hidden symbol visibility (no external `.so` required; opt-in `ZETTUCE_LIB_DIR` override) exposing `Client`, `Connection`, `Batch`, bounded `Send + Sync` `Pool`, `ClusterClient`, `PubSub`, `Sentinel`, `Metrics` |
+| [`py-zettuce/`](py-zettuce/) | Python 3.10+ (`py-zettuce` / `import zettuce`) | Native CPython `METH_FASTCALL` extension statically linked against `zettuce-c` (no external `.so` required), releasing the GIL on every RTT + `asyncio` support (`AsyncValkeyRdmaConnection`, `AsyncValkeyRdmaPool`) |
 | [`tests-jepsen/`](tests-jepsen/) | Jepsen Chaos & Linearizability | Exact Wing & Gong linearizability checker (`Register`, `AtomicCounter`, `MutexLock`), Nemesis fault injection (`DROP_ALL`, RX fragmentation, `SIGKILL`/restart, live `MOVED`/`ASK` flips), and cross-language consistency verification |
 
 ---
@@ -191,10 +192,10 @@ println!("{:?}", conn.get("user:42")?);
 
 ### Prerequisites
 
-- **Linux (`x86_64` or `aarch64` / ARM64)** with `gcc`/C11 & `make`. RDMA libraries (`libibverbs.so.1`, `librdmacm.so.1`) are loaded at runtime via `dlopen`—TCP mode works even on machines without RDMA hardware.
+- **Linux (`x86_64` or `aarch64` / ARM64)** with `gcc`/C11, `make`, and RDMA development headers (`libibverbs-dev` on Debian/Ubuntu or `rdma-core-devel` on RHEL/AlmaLinux/Fedora) when building from source. RDMA **runtime** libraries (`libibverbs.so.1`, `librdmacm.so.1`) are loaded via `dlopen`—TCP and Unix modes work even on machines without RDMA hardware or RDMA runtime packages (and prebuilt Maven Central JARs—as well as Linux `x86_64`/`aarch64` wheels built in CI—need neither a compiler nor RDMA headers).
 - **JDK 22+ & Maven** for `zettuce-java`
-- **Rust (`rustc`/`cargo`)** for `zettuce-rs`
-- **Python 3.10+ dev headers** (`python3-devel` / `python3-dev`) for `py-zettuce`
+- **Rust (`rustc`/`cargo`)** for `zettuce-rs` (compiles and statically links `zettuce-c` via the `cc` build dependency with zero runtime dependencies; set `ZETTUCE_LIB_DIR` only if you want to link a custom prebuilt `libvalkey_rdma_ffm.{a,so}`)
+- **Python 3.10+ dev headers** (`python3-devel` / `python3-dev`) for building `py-zettuce` from source (statically links `zettuce-c` into `_zettuce_ext`)
 
 ### Build & Verify
 

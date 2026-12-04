@@ -54,7 +54,7 @@
 <h2 id="rdma-sizing">RDMA host &amp; HCA sizing</h2>
 <ul>
 <li><strong>Locked memory limit:</strong> Each RDMA connection registers pinned Memory Regions (1 MiB RX + TX + command ring ≈ 2.2 MiB per QP). Set <code>LimitMEMLOCK=infinity</code> in systemd units or <code>ulimit -l unlimited</code>.</li>
-<li><strong>Bound your pool:</strong> Always use a bounded pool (<code>ValkeyRdmaPool</code> / <code>Pool</code>) with <code>maxTotal</code> sized to your HCA QP budget and a short <code>borrowTimeout</code> (e.g., 100–500 ms) to apply clean backpressure during spikes.</li>
+<li><strong>Bound your pool:</strong> Always use a bounded pool (<code>ValkeyRdmaPool</code> / <code>Pool</code>) with <code>maxTotal</code> sized to your HCA QP budget and a short <code>borrowTimeout</code> (e.g., 100–500 ms) to apply clean backpressure during spikes. Pools automatically close and evict connections whose session state changed (<code>SELECT</code>, <code>AUTH</code>, <code>HELLO</code>, <code>CLIENT SETNAME</code>) or that were left in <code>MULTI</code>/<code>WATCH</code> on release; in Java, <code>pool.borrow()</code> returns a single-use lease and <code>pool.async()</code> defaults to a bounded platform-thread pool so native FFM I/O never pins virtual-thread carriers.</li>
 <li><strong>Busy-poll vs hybrid spin:</strong> Use <code>lowLatency()</code> (<code>busyPoll=true</code>) only when you have dedicated cores for ultra-low latency (&lt; 10 µs). For dense multi-tenant microservices, keep the default hybrid mode (<code>busyPoll=false, spinMicros=50</code>) so idle connections sleep in <code>epoll_wait</code> at 0% CPU.</li>
 </ul>
 
@@ -69,10 +69,12 @@
 </li>
 </ul>
 
-<h2 id="reliability">Reliability &amp; session replay</h2>
+<h2 id="reliability">Reliability, thread safety &amp; session replay</h2>
 <ul>
-<li><strong>Reconnect replay order:</strong> On reconnect, Zettuce automatically replays <code>AUTH</code> → <code>HELLO 3</code> → <code>SELECT</code> → <code>CLIENT SETNAME</code> with exponential backoff and full jitter to prevent thundering herds.</li>
-<li><strong>Retry policy:</strong> Keep the default <code>SAFE_ONLY</code> policy so only read-only operations retry mid-flight; writes and <code>MULTI</code>/<code>EXEC</code> transactions surface transport errors cleanly to the application.</li>
+<li><strong>Reconnect replay order:</strong> On reconnect, Zettuce automatically replays <code>AUTH</code> → <code>HELLO 3</code> → <code>SELECT</code> → <code>CLIENT SETNAME</code> with exponential backoff and full jitter to prevent thundering herds. Session mutations queued inside <code>MULTI</code> are deferred until <code>EXEC</code> commits.</li>
+<li><strong>Retry policy &amp; transaction guard:</strong> Keep the default <code>SAFE_ONLY</code> policy so only idempotent read operations (<code>PING</code>, <code>GET</code>, <code>HGET</code>) retry mid-flight; writes and generic <code>execute</code> surface transport errors cleanly. Always run <code>MULTI</code>/<code>WATCH</code> on a dedicated connection—if it drops inside <code>MULTI</code> or after <code>WATCH</code>, Zettuce never silently reconnects; every command fails until <code>EXEC</code>/<code>DISCARD</code> (which returns an error and clears transaction state) or explicit <code>reconnect()</code>.</li>
+<li><strong>Batch &amp; <code>EXEC</code> error values:</strong> A failed command inside a pipelined batch or <code>MULTI</code>/<code>EXEC</code> is returned as a per-element error value (Java <code>ValkeyCommandException</code>, Rust <code>Value::Error(String)</code>, Python <code>ValkeyCommandError</code>) rather than hiding sibling results.</li>
+<li><strong>Thread-safety model:</strong> Individual connections are single-owner; use bounded pools for multi-threaded standalone servers and <code>ClusterClient</code> (which uses per-node I/O locks and caller-owned replies) for Valkey/Redis Cluster.</li>
 <li><strong>Observability:</strong> Scrape <code>conn.metrics()</code> and <code>pool.metrics()</code> into Prometheus/OpenTelemetry to watch <code>reconnects</code>, <code>commands_failed</code>, <code>cq_errors</code>, <code>rx_wraps</code>, and pool <code>timeouts_total</code>.</li>
 </ul>
 
@@ -89,7 +91,10 @@ make test
 
 # 2. AddressSanitizer + strict UndefinedBehaviorSanitizer + LeakSanitizer
 #    (runs 100,000 mutated RESP2/3 fuzz frames + TCP io_uring + epoll tests)
-make -C zettuce-c check-asan</code></pre>
+make -C zettuce-c check-asan
+
+# 3. Out-of-repo static-linking package verification (Rust .crate + Python sdist & wheel)
+bash tests/test_packaging.sh</code></pre>
 <p>See <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/PRODUCTION.md">PRODUCTION.md</a> in the repository for the complete operations checklist.</p>
 
 <nav class="pager" aria-label="Previous and next page">

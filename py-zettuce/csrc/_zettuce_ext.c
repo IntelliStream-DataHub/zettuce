@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * _zettuce_ext.c
- *      High-performance CPython C-extension wrapping libvalkey_rdma_ffm.so.
+ *      High-performance CPython C-extension statically linked with zettuce-c.
  *
  * BIG PICTURE
  * -----------
@@ -2250,7 +2250,7 @@ static PyMethodDef ValkeyRdmaMethods[] = {
 static struct PyModuleDef valkey_rdma_module = {
     PyModuleDef_HEAD_INIT,
     "_zettuce_ext",
-    "Native CPython METH_FASTCALL extension for Valkey-over-RDMA (libvalkey_rdma_ffm.so).",
+    "Native CPython METH_FASTCALL extension for Valkey-over-RDMA (statically linked zettuce-c).",
     -1,
     ValkeyRdmaMethods,
     NULL,

@@ -1105,11 +1105,14 @@ static void cluster_set_temp_eng(valkey_rdma_cluster_t *cl, valkey_rdma_engine_t
  *      - Acquires `cl->refresh_lock` (Level 1) and coalesces concurrent callers
  *        via `expected_gen` (if non-zero and `cl->topo_gen` already advanced,
  *        returns immediately without redundant CLUSTER SLOTS RPCs).
- *      - Pass 0 uses non-blocking `trylock` on idle connected nodes so a stalled
- *        shard never blocks topology refresh for healthy shards.
- *      - Pass 1 falls back to blocking `io_lock`, querying every node not yet
- *        tried in Pass 0 whether it was already connected (e.g. reconnected by
- *        a sibling thread) or needed a fresh connect.
+ *      - Pass 0a queries `preferred_node` (blocking) if idle/connected; Pass 0b
+ *        uses non-blocking `trylock` on idle connected nodes so a stalled shard
+ *        never blocks topology refresh for healthy shards.
+ *      - Pass 1a uses non-blocking `trylock` to reconnect idle untried nodes
+ *        (marking each locked node tried whether connect succeeds or fails so
+ *        unreachable nodes are never retried twice).
+ *      - Pass 1b falls back to blocking `io_lock` for any remaining untried
+ *        nodes (e.g. nodes that were busy during Pass 0b/1a).
  *      - Pass 2 falls back to persistent configured seed endpoints.
  */
 static int32_t cluster_refresh_slots(valkey_rdma_cluster_t *cl,
@@ -1203,8 +1206,33 @@ static int32_t cluster_refresh_slots(valkey_rdma_cluster_t *cl,
         }
     }
 
-    /* Pass 1: blocking sweep over every remaining node (reconnecting if needed, OR using an
-     * engine freshly reconnected by another thread between Pass 0 and Pass 1). */
+    /* Pass 1a: non-blocking trylock reconnect sweep over idle untried nodes so a
+     * stalled shard A never delays reconnecting an idle dropped shard B (PF-4). */
+    for (int32_t i = 0; i < snap_count && result != VALKEY_RDMA_FFM_OK; i++) {
+        cluster_node_t *cand = snap[i];
+        if (!cand || tried[i]) continue;
+        if (cluster_is_interrupted(cl)) {
+            cluster_set_error(cl, "cluster interrupted");
+            goto done;
+        }
+        if (pthread_mutex_trylock(&cand->io_lock) != 0) {
+            continue;
+        }
+        tried[i] = 1;
+        int32_t qrc = VALKEY_RDMA_FFM_ERR;
+        valkey_rdma_engine_t *eng = cluster_node_ensure_connected_locked(cl, cand);
+        if (eng && !valkey_rdma_engine_in_transaction(eng)) {
+            qrc = cluster_query_slots_on_engine(cl, eng, cand->host, cand->port, &topo);
+        }
+        pthread_mutex_unlock(&cand->io_lock);
+        if (qrc == VALKEY_RDMA_FFM_OK) {
+            result = cluster_apply_topology(cl, &topo, cand->host, cand->port, NULL, pin_host, pin_port, NULL);
+            parsed_topology_free(&topo);
+            if (result == VALKEY_RDMA_FFM_OK) goto done;
+        }
+    }
+
+    /* Pass 1b: blocking sweep over any remaining nodes (e.g. busy during Pass 0b/1a). */
     for (int32_t i = 0; i < snap_count && result != VALKEY_RDMA_FFM_OK; i++) {
         cluster_node_t *cand = snap[i];
         if (!cand || tried[i]) continue;

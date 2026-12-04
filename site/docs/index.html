@@ -74,12 +74,12 @@
 </dl>
 
 <div class="note">
-<p><strong>Platform support (Linux-only vs. Lettuce):</strong> Zettuce is <strong>Linux-only</strong> because its C11 engine directly targets Linux RDMA verbs, Linux <code>io_uring</code>, <code>epoll</code>, and Linux <code>AF_UNIX</code> sockets. If you need to run on <strong>Windows, macOS, or FreeBSD</strong>, use <strong>Lettuce</strong>. On Linux servers, Zettuce delivers 1.7×–5.4× better performance with zero JVM dependencies.</p>
+<p><strong>Platform support (Linux native engine + pure-Java dev fallback):</strong> Zettuce's native C11 engine targets <strong>Linux <code>x86_64</code> and <code>aarch64</code></strong> (RDMA verbs, Linux <code>io_uring</code>, <code>epoll</code>, and <code>AF_UNIX</code>). On <strong>macOS/Windows</strong> developer workstations or older-glibc Linux hosts, <code>zettuce-java</code> automatically falls back to a zero-dependency pure-Java TCP/Unix RESP2/RESP3 backend for <code>TCP</code>, <code>AUTO</code>, and <code>UNIX</code> transports. For production non-Linux servers (Windows/FreeBSD), use <strong>Lettuce</strong>.</p>
 </div>
 
 <h2 id="architecture">Shared C11 architecture</h2>
 <figure class="fig">
-<svg viewBox="0 0 640 250" role="img" aria-label="Architecture stack: Java 22 FFM, Rust, Python METH_FASTCALL, and C11 applications all call into libvalkey_rdma_ffm.so, which routes over RDMA verbs or Linux io_uring/epoll TCP to Valkey">
+<svg viewBox="0 0 640 250" role="img" aria-label="Architecture stack: Java 22 FFM (via bundled libvalkey_rdma_ffm.so), Rust FFI (statically linked), Python METH_FASTCALL (statically linked), and C11 applications all share the zettuce-c engine over RDMA verbs or Linux io_uring/epoll TCP to Valkey">
 <rect x="16" y="14" width="142" height="48" rx="10" fill="#161e3d" stroke="#36e2ff" stroke-width="1.3"/>
 <text x="87" y="36" text-anchor="middle" fill="#e9ecff" font-size="12.5" font-weight="700" font-family="system-ui,sans-serif">Java 22+ FFM</text>
 <text x="87" y="52" text-anchor="middle" fill="#7fe6ff" font-size="10" font-family="ui-monospace,monospace">zettuce-java</text>
@@ -99,7 +99,7 @@
 <path d="M87 62v22M243 62v22M399 62v22M554 62v22" stroke="rgba(150,165,255,0.45)" stroke-width="1.5"/>
 
 <rect x="16" y="84" width="608" height="62" rx="12" fill="rgba(54,226,255,0.1)" stroke="#36e2ff" stroke-width="1.5"/>
-<text x="320" y="109" text-anchor="middle" fill="#e9ecff" font-size="13.5" font-weight="800" font-family="system-ui,sans-serif">libvalkey_rdma_ffm.so (Shared C11 Engine)</text>
+<text x="320" y="109" text-anchor="middle" fill="#e9ecff" font-size="13" font-weight="800" font-family="system-ui,sans-serif">zettuce-c (Shared C11 Engine — .so for Java, static in Rust &amp; Python)</text>
 <text x="320" y="131" text-anchor="middle" fill="#c5cbe8" font-size="11" font-family="ui-monospace,monospace">RESP2/3 Slab Arena · Batching · Session Replay · Cluster CRC16 · Pub/Sub · Sentinel · Metrics</text>
 
 <path d="M180 146v24M460 146v24" stroke="rgba(150,165,255,0.45)" stroke-width="1.5"/>
@@ -119,8 +119,8 @@
 <ul>
 <li><strong>Commands &amp; RESP3:</strong> Full Valkey/Redis command set (Strings, Hashes, Lists, Sets, Sorted Sets, Streams, Lua/Eval, <code>SCAN</code>, <code>MULTI</code>/<code>EXEC</code>) plus RESP3 negotiation via <code>HELLO 3</code>.</li>
 <li><strong>Single-doorbell batching:</strong> Queue dozens of commands in C and flush them in one RDMA write or one TCP send.</li>
-<li><strong>Bounded pools:</strong> Semaphore/condvar-bounded pools with <code>borrowTimeout</code>, <code>idleTimeout</code>, transaction-leak eviction, and pool metrics.</li>
-<li><strong>Valkey Cluster:</strong> Thread-safe 16,384-slot CRC16 routing, <code>{hash-tag}</code> support, multi-seed discovery, dead-node failover, and automatic <code>MOVED</code> / <code>ASK</code> / <code>TRYAGAIN</code> / <code>CLUSTERDOWN</code> handling.</li>
+<li><strong>Bounded pools:</strong> Semaphore/condvar-bounded pools with <code>borrowTimeout</code>, <code>idleTimeout</code>, session-change &amp; transaction-leak eviction on release, single-use Java leases, and pool metrics.</li>
+<li><strong>Valkey Cluster:</strong> Per-node locked, thread-safe 16,384-slot CRC16 routing with caller-owned replies, <code>{hash-tag}</code> support, multi-seed discovery, dead-node failover, and automatic <code>MOVED</code> / <code>ASK</code> / <code>TRYAGAIN</code> / <code>CLUSTERDOWN</code> handling.</li>
 <li><strong>Pub/Sub &amp; Sentinel:</strong> Classic Pub/Sub, pattern Pub/Sub, Valkey 7+/8+/9+ Sharded Pub/Sub (<code>SSUBSCRIBE</code> / <code>SPUBLISH</code> / <code>smessage</code>), <code>reconnectAndResubscribe</code>, and <code>AUTO</code> TCP/RDMA Sentinel master resolution.</li>
 </ul>
 

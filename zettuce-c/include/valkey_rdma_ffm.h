@@ -17,10 +17,12 @@
  *      connected, and MR generation counters. Java maps it once as a 64-byte
  *      MemorySegment, eliminating FFM calls for cursor reads and non-wrapping
  *      RX consumes.
- *   2. Fused Critical Downcalls: Java FFM binds non-blocking, zero-syscall
- *      verbs operations with Linker.Option.critical(false). In particular,
- *      valkey_rdma_tx_commit_and_poll() fuses ibv_post_send() and bounded
- *      userspace CQ polling into a SINGLE FFM call per Valkey round-trip.
+ *   2. Fused TX + Bounded CQ Spin: valkey_rdma_tx_commit_and_poll() fuses
+ *      ibv_post_send() and bounded userspace CQ polling into a SINGLE C call
+ *      per Valkey round-trip. Only pure userspace field accessors (and
+ *      valkey_rdma_key_slot) may be bound with Java FFM Linker.Option.critical;
+ *      all I/O, locking, and verbs functions use regular downcalls so JVM
+ *      safepoints and GC are never blocked on any transport.
  *   3. Zero-Copy MR Exposure: Java encodes RESP commands straight into the
  *      pinned TX MR (send_buf) and decodes RESP replies straight out of the
  *      pinned RX MR (recv_buf) via MemorySegments with zero extra copies.
@@ -258,13 +260,14 @@ int64_t valkey_rdma_tx_acquire(valkey_rdma_conn_t *conn,
 
 /*
  * valkey_rdma_tx_commit
- *      FFM critical-safe zero-copy transmit doorbell.
+ *      Zero-copy transmit doorbell (bind as regular downcall; may invoke
+ *      syscalls on TCP/Unix or eventfd_kick on RDMA).
  */
 int32_t valkey_rdma_tx_commit(valkey_rdma_conn_t *conn, uint32_t length);
 
 /*
  * valkey_rdma_tx_commit_and_poll
- *      FFM critical-safe fused transmit + bounded userspace CQ spin.
+ *      Fused transmit + bounded userspace CQ spin (regular downcall).
  *
  * Posts IBV_WR_RDMA_WRITE_WITH_IMM for `length` bytes written at send_buf +
  * tx_offset, then immediately polls the CQ in userspace up to `max_spins`
@@ -290,12 +293,12 @@ int64_t valkey_rdma_write(valkey_rdma_conn_t *conn,
  * -------------------------------------------------------------------------
  */
 
-/* FFM critical-safe single userspace CQ drain (zero syscalls). */
+/* Single non-blocking CQ/socket drain (regular downcall; calls recv() on TCP/Unix). */
 int64_t valkey_rdma_rx_poll(valkey_rdma_conn_t *conn);
 
 /*
  * valkey_rdma_rx_poll_spin
- *      FFM critical-safe bounded userspace CQ spin (zero syscalls).
+ *      Bounded userspace CQ spin (regular downcall; calls recv() on TCP/Unix).
  *
  * Polls ibv_poll_cq() up to `max_spins` iterations with CPU_RELAX(), returning
  * immediately as soon as unread RX bytes are available or an error/EOF occurs.

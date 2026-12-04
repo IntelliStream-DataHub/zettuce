@@ -62,6 +62,9 @@ jobs:
             sudo apt-get install -y --no-install-recommends redis-server
           fi
 
+      - name: Verify canonical C source sync state
+        run: python3 scripts/sync_c_sources.py --check
+
       - name: Build all modules (C11, Java FFM, Rust, Python)
         run: make all
 
@@ -106,6 +109,7 @@ jobs:
           export JAVA_HOME
           export PATH="$JAVA_HOME/bin:$PATH"
           java -version
+          python3 scripts/sync_c_sources.py --check
           make all
           make test
           make -C zettuce-c check-asan
@@ -144,6 +148,7 @@ jobs:
       - name: Build all modules (C11, Java FFM, Rust, Python)
         run: |
           java -version
+          python3 scripts/sync_c_sources.py --check
           make all
 
       - name: Run C, Java, Rust, Python & linearizability self-tests
@@ -174,3 +179,129 @@ jobs:
 
       - name: Validate links, anchors, synced language tabs, and chart bars
         run: python3 tests/check_site.py
+
+  packaging:
+    name: Packaging & static linking (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository (SHA-1 / SHA-256 compatible)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          git config --global --add safe.directory '*'
+          FMT=$([ "${#GITHUB_SHA}" -eq 64 ] && echo sha256 || echo sha1)
+          git init -q --object-format="$FMT" .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Install build dependencies (compiler, RDMA headers, Python packaging)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make binutils libibverbs-dev librdmacm-dev \
+            python3-dev python3-venv python3-pip python3-setuptools python3-wheel
+
+      - name: Build & verify Rust crate, Python sdist, and Python wheel outside checkout
+        run: bash tests/test_packaging.sh --export-dir dist/pkg
+
+      - name: Verify clean working tree after packaging check
+        run: |
+          python3 scripts/sync_c_sources.py --check
+          test -z "$(git status --porcelain)"
+
+      - name: Upload built crate, sdist, wheel, and Rust smoke binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: zettuce-packages-${{ matrix.arch }}
+          path: dist/pkg/*
+          retention-days: 7
+
+  no-rdma-runtime:
+    name: No-RDMA runtime verification (${{ matrix.arch }})
+    needs: packaging
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Install Python runtime only (no compiler, no RDMA libraries)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 python3-venv python3-pip
+
+      - name: Confirm RDMA libraries are absent from this machine
+        run: |
+          LIBS="$(ldconfig -p)"
+          if grep -Eq 'libibverbs|librdmacm' <<< "$LIBS"; then
+            echo "ERROR: RDMA libraries unexpectedly present in no-rdma container" >&2
+            grep -E 'libibverbs|librdmacm' <<< "$LIBS" >&2
+            exit 1
+          fi
+
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          name: zettuce-packages-${{ matrix.arch }}
+          path: /tmp/zettuce-pkg
+
+      - name: Verify prebuilt Rust binary and Python wheel over TCP without RDMA libraries
+        run: |
+          set -euo pipefail
+          chmod +x /tmp/zettuce-pkg/zettuce-ext-consumer
+          PORT_FILE=/tmp/fake_port.txt
+          python3 -u /tmp/zettuce-pkg/fake_resp_server.py --host 127.0.0.1 --port 0 >"$PORT_FILE" 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          PORT=""
+          for _ in $(seq 1 50); do
+            if grep -q "FAKE_RESP_SERVER_READY" "$PORT_FILE" 2>/dev/null; then
+              PORT="$(awk '/FAKE_RESP_SERVER_READY/{print $3; exit}' "$PORT_FILE")"
+              break
+            fi
+            sleep 0.05
+          done
+          test -n "$PORT"
+
+          OUT_RS="$(/tmp/zettuce-pkg/zettuce-ext-consumer "$PORT")"
+          test "$OUT_RS" = "RUST_EXT_OK"
+
+          python3 -m venv /tmp/venv-no-rdma
+          WHEEL="$(ls /tmp/zettuce-pkg/py*zettuce-*.whl | head -n 1)"
+          /tmp/venv-no-rdma/bin/python -m pip install --quiet --no-deps "$WHEEL"
+          /tmp/venv-no-rdma/bin/python - "$PORT" <<'PY'
+          import sys, zettuce as zt
+          port = int(sys.argv[1])
+          assert not zt.is_available(), "RDMA should report unavailable without libibverbs/librdmacm"
+          with zt.ValkeyRdmaClient("127.0.0.1", port, zt.RdmaOptions.tcp()).connect() as c:
+              assert c.active_transport == zt.TRANSPORT_TCP
+              assert c.ping() == "PONG"
+              assert c.set("no-rdma:k", "ok")
+              assert c.get("no-rdma:k") == "ok"
+          with zt.ValkeyRdmaClient("127.0.0.1", port, zt.RdmaOptions.auto(port)).connect() as c:
+              assert c.active_transport == zt.TRANSPORT_TCP
+              assert c.ping() == "PONG"
+          print("NO_RDMA_RUNTIME_OK")
+          PY
