@@ -140,6 +140,7 @@ int32_t valkey_rdma_cluster_get(valkey_rdma_cluster_t *cluster,
                                 const void **out_ptr,
                                 uint32_t *out_len);
 
+/* px_ms == 0 means no expiry; px_ms < 0 returns VALKEY_RDMA_FFM_ERR. */
 int32_t valkey_rdma_cluster_set(valkey_rdma_cluster_t *cluster,
                                 const void *key,
                                 uint32_t key_len,

@@ -298,6 +298,37 @@ static void cluster_release(py_cluster_guard_t *g) {
 }
 
 /*
+ * extract_cstr_no_nul
+ *      Extract a UTF-8 C string from a Python str, rejecting embedded NUL
+ *      bytes that would silently truncate credentials or hostnames (SE-6).
+ */
+static const char *extract_cstr_no_nul(PyObject *obj, const char *field_name) {
+    Py_ssize_t len = 0;
+    const char *s = PyUnicode_AsUTF8AndSize(obj, &len);
+    if (!s) {
+        return NULL;
+    }
+    if (memchr(s, '\0', (size_t)len) != NULL) {
+        PyErr_Format(PyExc_ValueError, "%s must not contain NUL bytes", field_name);
+        return NULL;
+    }
+    return s;
+}
+
+/*
+ * check_arg_u32_len
+ *      Ensure a Python buffer length fits in the C engine's uint32_t length
+ *      parameter without silent 32-bit truncation (SE-3).
+ */
+static int check_arg_u32_len(Py_ssize_t len) {
+    if (len < 0 || (uint64_t)len > (uint64_t)UINT32_MAX) {
+        PyErr_Format(PyExc_OverflowError, "argument length %zd exceeds 32-bit maximum", len);
+        return -1;
+    }
+    return 0;
+}
+
+/*
  * extract_arg_bytes
  *      Extract a read-only byte view from Python str or bytes without copying
  *      when possible. Stores owning reference (if any) in *out_owner.
@@ -307,7 +338,7 @@ static int extract_arg_bytes(PyObject *obj, const void **out_ptr, uint32_t *out_
     if (PyUnicode_Check(obj)) {
         Py_ssize_t len = 0;
         const char *s = PyUnicode_AsUTF8AndSize(obj, &len);
-        if (!s) {
+        if (!s || check_arg_u32_len(len) != 0) {
             return -1;
         }
         *out_ptr = s;
@@ -317,7 +348,7 @@ static int extract_arg_bytes(PyObject *obj, const void **out_ptr, uint32_t *out_
     if (PyBytes_Check(obj)) {
         char *buf = NULL;
         Py_ssize_t len = 0;
-        if (PyBytes_AsStringAndSize(obj, &buf, &len) != 0) {
+        if (PyBytes_AsStringAndSize(obj, &buf, &len) != 0 || check_arg_u32_len(len) != 0) {
             return -1;
         }
         *out_ptr = buf;
@@ -325,8 +356,12 @@ static int extract_arg_bytes(PyObject *obj, const void **out_ptr, uint32_t *out_
         return 0;
     }
     if (PyByteArray_Check(obj)) {
+        Py_ssize_t len = PyByteArray_GET_SIZE(obj);
+        if (check_arg_u32_len(len) != 0) {
+            return -1;
+        }
         *out_ptr = PyByteArray_AS_STRING(obj);
-        *out_len = (uint32_t)PyByteArray_GET_SIZE(obj);
+        *out_len = (uint32_t)len;
         return 0;
     }
     /* Fallback: convert int/float/other via str(obj) */
@@ -336,7 +371,7 @@ static int extract_arg_bytes(PyObject *obj, const void **out_ptr, uint32_t *out_
     }
     Py_ssize_t len = 0;
     const char *s = PyUnicode_AsUTF8AndSize(s_obj, &len);
-    if (!s) {
+    if (!s || check_arg_u32_len(len) != 0) {
         Py_DECREF(s_obj);
         return -1;
     }
@@ -443,10 +478,10 @@ static PyObject *py_engine_connect(PyObject *self, PyObject *const *args, Py_ssi
         PyErr_SetString(PyExc_TypeError, "engine_connect expects 8 arguments");
         return NULL;
     }
-    const char *host = PyUnicode_AsUTF8(args[0]);
+    const char *host = extract_cstr_no_nul(args[0], "host");
     if (!host) return NULL;
     int32_t port = (int32_t)PyLong_AsLong(args[1]);
-    const char *src_addr = (args[2] == Py_None) ? NULL : PyUnicode_AsUTF8(args[2]);
+    const char *src_addr = (args[2] == Py_None) ? NULL : extract_cstr_no_nul(args[2], "src_addr");
     if (args[2] != Py_None && !src_addr) return NULL;
     uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[3]);
     int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[4]);
@@ -478,10 +513,10 @@ static PyObject *py_engine_connect_ex(PyObject *self, PyObject *const *args, Py_
         PyErr_SetString(PyExc_TypeError, "engine_connect_ex expects 10 arguments");
         return NULL;
     }
-    const char *host = PyUnicode_AsUTF8(args[0]);
+    const char *host = extract_cstr_no_nul(args[0], "host");
     if (!host) return NULL;
     int32_t port = (int32_t)PyLong_AsLong(args[1]);
-    const char *src_addr = (args[2] == Py_None) ? NULL : PyUnicode_AsUTF8(args[2]);
+    const char *src_addr = (args[2] == Py_None) ? NULL : extract_cstr_no_nul(args[2], "src_addr");
     if (args[2] != Py_None && !src_addr) return NULL;
     uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[3]);
     int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[4]);
@@ -516,11 +551,14 @@ static PyObject *py_engine_set_session(PyObject *self, PyObject *const *args, Py
         PyErr_SetString(PyExc_TypeError, "engine_set_session expects 9 arguments");
         return NULL;
     }
-    const char *username = (args[1] == Py_None) ? NULL : PyUnicode_AsUTF8(args[1]);
-    const char *password = (args[2] == Py_None) ? NULL : PyUnicode_AsUTF8(args[2]);
+    const char *username = (args[1] == Py_None) ? NULL : extract_cstr_no_nul(args[1], "username");
+    if (args[1] != Py_None && !username) return NULL;
+    const char *password = (args[2] == Py_None) ? NULL : extract_cstr_no_nul(args[2], "password");
+    if (args[2] != Py_None && !password) return NULL;
     int32_t db = (int32_t)PyLong_AsLong(args[3]);
     int32_t resp_ver = (int32_t)PyLong_AsLong(args[4]);
-    const char *client_name = (args[5] == Py_None) ? NULL : PyUnicode_AsUTF8(args[5]);
+    const char *client_name = (args[5] == Py_None) ? NULL : extract_cstr_no_nul(args[5], "client_name");
+    if (args[5] != Py_None && !client_name) return NULL;
     int32_t retry_policy = (int32_t)PyLong_AsLong(args[6]);
     int32_t max_retries = (int32_t)PyLong_AsLong(args[7]);
     int32_t base_backoff_ms = (int32_t)PyLong_AsLong(args[8]);
@@ -815,6 +853,12 @@ static PyObject *py_cmd_set(PyObject *self, PyObject *const *args, Py_ssize_t na
         Py_XDECREF(vown);
         return NULL;
     }
+    if (px_ms < 0) {
+        Py_XDECREF(kown);
+        Py_XDECREF(vown);
+        PyErr_Format(PyExc_ValueError, "expiry millis must be >= 0, got %lld", (long long)px_ms);
+        return NULL;
+    }
 
     py_engine_guard_t *g = NULL;
     valkey_rdma_engine_t *eng = engine_acquire(args[0], &g);
@@ -1026,6 +1070,11 @@ static int unpack_argv_seq(PyObject *seq,
     if (n <= 0) {
         Py_DECREF(fast);
         PyErr_SetString(PyExc_ValueError, "command args must not be empty");
+        return -1;
+    }
+    if (n > INT32_MAX) {
+        Py_DECREF(fast);
+        PyErr_Format(PyExc_OverflowError, "argument count %zd exceeds 32-bit maximum", n);
         return -1;
     }
 
@@ -1331,8 +1380,13 @@ static PyObject *py_batch_ping_exec(PyObject *self, PyObject *const *args, Py_ss
         PyErr_SetString(PyExc_TypeError, "batch_ping_exec(eng, count)");
         return NULL;
     }
-    int32_t count = (int32_t)PyLong_AsLong(args[1]);
-    if (PyErr_Occurred()) return NULL;
+    long raw_count = PyLong_AsLong(args[1]);
+    if (raw_count == -1 && PyErr_Occurred()) return NULL;
+    if (raw_count < 0 || raw_count > INT32_MAX) {
+        PyErr_Format(PyExc_OverflowError, "ping_burst count %ld out of 32-bit range", raw_count);
+        return NULL;
+    }
+    int32_t count = (int32_t)raw_count;
 
     py_engine_guard_t *g = NULL;
     valkey_rdma_engine_t *eng = engine_acquire(args[0], &g);
@@ -1374,7 +1428,7 @@ static PyObject *py_cluster_connect(PyObject *self, PyObject *const *args, Py_ss
         PyErr_SetString(PyExc_TypeError, "cluster_connect expects 7 arguments");
         return NULL;
     }
-    const char *host = PyUnicode_AsUTF8(args[0]);
+    const char *host = extract_cstr_no_nul(args[0], "host");
     if (!host) return NULL;
     int32_t port = (int32_t)PyLong_AsLong(args[1]);
     uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[2]);
@@ -1557,6 +1611,12 @@ static PyObject *py_cluster_set(PyObject *self, PyObject *const *args, Py_ssize_
     if (PyErr_Occurred()) {
         Py_XDECREF(kown);
         Py_XDECREF(vown);
+        return NULL;
+    }
+    if (px_ms < 0) {
+        Py_XDECREF(kown);
+        Py_XDECREF(vown);
+        PyErr_Format(PyExc_ValueError, "expiry millis must be >= 0, got %lld", (long long)px_ms);
         return NULL;
     }
 
@@ -1885,11 +1945,13 @@ static PyObject *py_sentinel_get_master(PyObject *self, PyObject *const *args, P
         PyErr_SetString(PyExc_TypeError, "sentinel_get_master(host, port, master_name, timeout_ms)");
         return NULL;
     }
-    const char *host = PyUnicode_AsUTF8(args[0]);
+    const char *host = extract_cstr_no_nul(args[0], "host");
+    if (!host) return NULL;
     int32_t port = (int32_t)PyLong_AsLong(args[1]);
-    const char *master_name = PyUnicode_AsUTF8(args[2]);
+    const char *master_name = extract_cstr_no_nul(args[2], "master_name");
+    if (!master_name) return NULL;
     int32_t timeout_ms = (int32_t)PyLong_AsLong(args[3]);
-    if (!host || !master_name || PyErr_Occurred()) return NULL;
+    if (PyErr_Occurred()) return NULL;
 
     char out_host[128];
     int32_t out_port = 0;
@@ -1911,13 +1973,54 @@ static PyObject *py_sentinel_get_master(PyObject *self, PyObject *const *args, P
     return Py_BuildValue("(si)", out_host, (int)out_port);
 }
 
+static PyObject *py_sentinel_get_master_ex(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 7) {
+        PyErr_SetString(PyExc_TypeError,
+                        "sentinel_get_master_ex(host, port, master_name, timeout_ms, transport, username, password)");
+        return NULL;
+    }
+    const char *host = extract_cstr_no_nul(args[0], "host");
+    if (!host) return NULL;
+    int32_t port = (int32_t)PyLong_AsLong(args[1]);
+    const char *master_name = extract_cstr_no_nul(args[2], "master_name");
+    if (!master_name) return NULL;
+    int32_t timeout_ms = (int32_t)PyLong_AsLong(args[3]);
+    int32_t transport = (int32_t)PyLong_AsLong(args[4]);
+    const char *username = (args[5] == Py_None) ? NULL : extract_cstr_no_nul(args[5], "username");
+    if (args[5] != Py_None && !username) return NULL;
+    const char *password = (args[6] == Py_None) ? NULL : extract_cstr_no_nul(args[6], "password");
+    if (args[6] != Py_None && !password) return NULL;
+    if (PyErr_Occurred()) return NULL;
+
+    char out_host[128];
+    int32_t out_port = 0;
+    char err_buf[256];
+    out_host[0] = '\0';
+    err_buf[0] = '\0';
+
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_sentinel_get_master_ex(host, port, master_name, timeout_ms,
+                                            transport, username, password,
+                                            out_host, (uint32_t)sizeof(out_host),
+                                            &out_port, err_buf, (uint32_t)sizeof(err_buf));
+    Py_END_ALLOW_THREADS
+
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_Format(RdmaError, "Sentinel lookup failed: %s", err_buf);
+        return NULL;
+    }
+    return Py_BuildValue("(si)", out_host, (int)out_port);
+}
+
 static PyObject *py_cluster_connect_ex(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 10) {
         PyErr_SetString(PyExc_TypeError, "cluster_connect_ex expects 10 arguments");
         return NULL;
     }
-    const char *seeds = PyUnicode_AsUTF8(args[0]);
+    const char *seeds = extract_cstr_no_nul(args[0], "seeds");
     if (!seeds) return NULL;
     uint32_t rx_buf_size = (uint32_t)PyLong_AsUnsignedLong(args[1]);
     int32_t connect_timeout_ms = (int32_t)PyLong_AsLong(args[2]);
@@ -1926,8 +2029,10 @@ static PyObject *py_cluster_connect_ex(PyObject *self, PyObject *const *args, Py
     int32_t spin_us = (int32_t)PyLong_AsLong(args[5]);
     int32_t transport = (int32_t)PyLong_AsLong(args[6]);
     int32_t rdma_port_offset = (int32_t)PyLong_AsLong(args[7]);
-    const char *username = (args[8] == Py_None) ? NULL : PyUnicode_AsUTF8(args[8]);
-    const char *password = (args[9] == Py_None) ? NULL : PyUnicode_AsUTF8(args[9]);
+    const char *username = (args[8] == Py_None) ? NULL : extract_cstr_no_nul(args[8], "username");
+    if (args[8] != Py_None && !username) return NULL;
+    const char *password = (args[9] == Py_None) ? NULL : extract_cstr_no_nul(args[9], "password");
+    if (args[9] != Py_None && !password) return NULL;
     if (PyErr_Occurred()) return NULL;
 
     char err_buf[256] = {0};
@@ -2061,6 +2166,7 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"pubsub_spublish", FASTCALL_CAST(py_pubsub_spublish), METH_FASTCALL, "SPUBLISH a message to a shard channel."},
     {"pubsub_poll", FASTCALL_CAST(py_pubsub_poll), METH_FASTCALL, "Poll next Pub/Sub message with timeout."},
     {"sentinel_get_master", FASTCALL_CAST(py_sentinel_get_master), METH_FASTCALL, "Resolve master from Valkey Sentinel."},
+    {"sentinel_get_master_ex", FASTCALL_CAST(py_sentinel_get_master_ex), METH_FASTCALL, "Resolve master from Valkey Sentinel with transport and auth."},
     {NULL, NULL, 0, NULL},
 };
 

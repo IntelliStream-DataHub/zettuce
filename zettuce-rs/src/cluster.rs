@@ -3,14 +3,39 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
-use crate::error::{Error, Result};
+use crate::error::{checked_arg_len, checked_argc, Error, Result};
 use crate::ffi;
 use crate::options::RdmaOptions;
 use crate::value::{decode_reply, Value};
 
 /// Compute the Valkey Cluster CRC-16/XMODEM hash slot (0..16383), honoring `{hash-tag}` semantics.
 pub fn key_slot(key: &[u8]) -> u16 {
-    unsafe { ffi::valkey_rdma_key_slot(key.as_ptr() as *const c_void, key.len() as u32) }
+    if let Ok(len) = u32::try_from(key.len()) {
+        return unsafe { ffi::valkey_rdma_key_slot(key.as_ptr() as *const c_void, len) };
+    }
+    // Fallback for >4 GiB slices so length is never truncated to u32 (SE-3).
+    let mut start = 0usize;
+    let mut end = key.len();
+    if let Some(s) = key.iter().position(|&b| b == b'{') {
+        if let Some(rel_e) = key[s + 1..].iter().position(|&b| b == b'}') {
+            if rel_e > 0 {
+                start = s + 1;
+                end = s + 1 + rel_e;
+            }
+        }
+    }
+    let mut crc: u16 = 0;
+    for &byte in &key[start..end] {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc & 0x3FFF
 }
 
 /// RAII owner of a single-block caller-owned `ValkeyRdmaReply` returned by
@@ -80,14 +105,20 @@ impl ClusterClient {
     pub fn connect_seeds(seed_endpoints: &str, options: RdmaOptions) -> Result<Self> {
         let c_seeds = CString::new(seed_endpoints)
             .map_err(|_| Error::InvalidArg("seeds contain NUL".into()))?;
-        let c_user = options
-            .username
-            .as_ref()
-            .and_then(|u| CString::new(u.as_str()).ok());
-        let c_pass = options
-            .password
-            .as_ref()
-            .and_then(|p| CString::new(p.as_str()).ok());
+        let c_user = match options.username.as_deref() {
+            Some(u) => Some(
+                CString::new(u)
+                    .map_err(|_| Error::InvalidArg("username contains NUL byte".into()))?,
+            ),
+            None => None,
+        };
+        let c_pass = match options.password.as_deref() {
+            Some(p) => Some(
+                CString::new(p)
+                    .map_err(|_| Error::InvalidArg("password contains NUL byte".into()))?,
+            ),
+            None => None,
+        };
         let mut err_buf = [0u8; 256];
         let handle = unsafe {
             ffi::valkey_rdma_cluster_connect_ex(
@@ -155,8 +186,13 @@ impl ClusterClient {
         args: &[&[u8]],
         err_prefix: &str,
     ) -> Result<ReplyGuard> {
+        let rk_len = checked_arg_len(routing_key.len())?;
+        let argc = checked_argc(args.len())?;
         let ptrs: Vec<*const c_void> = args.iter().map(|s| s.as_ptr() as *const c_void).collect();
-        let lens: Vec<u32> = args.iter().map(|s| s.len() as u32).collect();
+        let mut lens: Vec<u32> = Vec::with_capacity(args.len());
+        for s in args {
+            lens.push(checked_arg_len(s.len())?);
+        }
         let mut guard = ReplyGuard::new();
         let rc = unsafe {
             ffi::valkey_rdma_cluster_exec(
@@ -166,8 +202,8 @@ impl ClusterClient {
                 } else {
                     routing_key.as_ptr() as *const c_void
                 },
-                routing_key.len() as u32,
-                args.len() as i32,
+                rk_len,
+                argc,
                 ptrs.as_ptr(),
                 lens.as_ptr(),
                 &mut guard.0,

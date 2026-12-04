@@ -923,6 +923,19 @@ class FakeRespServer:
             self._bump_version(st.db, key)
             return encode_simple("OK")
 
+        if cmd in ("TTL", "PTTL"):
+            if len(argv) != 2:
+                return encode_error(f"ERR wrong number of arguments for '{cmd.lower()}' command")
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            if key not in self.dbs.get(st.db, {}):
+                return encode_int(-2)
+            exp = self.expiries.get((st.db, key))
+            if exp is None:
+                return encode_int(-1)
+            rem_ms = max(0, int((exp - now) * 1000.0))
+            return encode_int(rem_ms if cmd == "PTTL" else rem_ms // 1000)
+
         if cmd == "DEL":
             dbmap = self.dbs.get(st.db, {})
             deleted = 0
@@ -1053,18 +1066,6 @@ class FakeRespServer:
                 return encode_array([])
             sliced = cur[start : min(n, stop + 1)]
             return encode_array([encode_bulk(x) for x in sliced])
-
-        if cmd == "PTTL":
-            if len(argv) != 2:
-                return encode_error("ERR wrong number of arguments for 'pttl' command")
-            key = argv[1]
-            self._expire_if_needed(st.db, key)
-            if key not in self.dbs.get(st.db, {}):
-                return encode_int(-2)
-            exp = self.expiries.get((st.db, key))
-            if exp is None:
-                return encode_int(-1)
-            return encode_int(max(0, int((exp - now) * 1000)))
 
         if cmd == "SUBSCRIBE":
             out = bytearray()

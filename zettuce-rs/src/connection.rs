@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::error::{Error, Result};
+use crate::error::{checked_arg_len, checked_argc, Error, Result};
 use crate::ffi;
 use crate::options::{RdmaOptions, RetryPolicy, Transport};
 use crate::value::{decode_reply, Value};
@@ -286,6 +286,7 @@ impl Connection {
     }
 
     pub fn get_bytes(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let key_len = checked_arg_len(key.len())?;
         self.ensure_connected()?;
         let mut out_ptr: *const c_void = ptr::null();
         let mut out_len: u32 = 0;
@@ -293,7 +294,7 @@ impl Connection {
             ffi::valkey_rdma_cmd_get(
                 self.eng,
                 key.as_ptr() as *const c_void,
-                key.len() as u32,
+                key_len,
                 &mut out_ptr,
                 &mut out_len,
             )
@@ -304,7 +305,7 @@ impl Connection {
                 ffi::valkey_rdma_cmd_get(
                     self.eng,
                     key.as_ptr() as *const c_void,
-                    key.len() as u32,
+                    key_len,
                     &mut out_ptr,
                     &mut out_len,
                 )
@@ -347,7 +348,15 @@ impl Connection {
     }
 
     pub fn set_ex(&mut self, key: &str, seconds: i64, val: &str) -> Result<()> {
-        let ok = self.set_raw(key.as_bytes(), val.as_bytes(), seconds * 1000, ffi::VK_SET_FLAG_NONE)?;
+        if seconds <= 0 {
+            return Err(Error::InvalidArg(format!(
+                "set_ex seconds must be > 0, got {seconds}"
+            )));
+        }
+        let px_ms = seconds.checked_mul(1000).ok_or_else(|| {
+            Error::InvalidArg(format!("set_ex seconds overflows milliseconds: {seconds}"))
+        })?;
+        let ok = self.set_raw(key.as_bytes(), val.as_bytes(), px_ms, ffi::VK_SET_FLAG_NONE)?;
         if ok {
             Ok(())
         } else {
@@ -356,6 +365,11 @@ impl Connection {
     }
 
     pub fn set_px(&mut self, key: &str, millis: i64, val: &str) -> Result<()> {
+        if millis <= 0 {
+            return Err(Error::InvalidArg(format!(
+                "set_px millis must be > 0, got {millis}"
+            )));
+        }
         let ok = self.set_raw(key.as_bytes(), val.as_bytes(), millis, ffi::VK_SET_FLAG_NONE)?;
         if ok {
             Ok(())
@@ -373,14 +387,21 @@ impl Connection {
     }
 
     fn set_raw(&mut self, key: &[u8], val: &[u8], px_ms: i64, flags: i32) -> Result<bool> {
+        if px_ms < 0 {
+            return Err(Error::InvalidArg(format!(
+                "SET expiry millis must be >= 0, got {px_ms}"
+            )));
+        }
+        let key_len = checked_arg_len(key.len())?;
+        let val_len = checked_arg_len(val.len())?;
         self.ensure_connected()?;
         let mut rc = unsafe {
             ffi::valkey_rdma_cmd_set(
                 self.eng,
                 key.as_ptr() as *const c_void,
-                key.len() as u32,
+                key_len,
                 val.as_ptr() as *const c_void,
-                val.len() as u32,
+                val_len,
                 px_ms,
                 flags,
             )
@@ -391,9 +412,9 @@ impl Connection {
                 ffi::valkey_rdma_cmd_set(
                     self.eng,
                     key.as_ptr() as *const c_void,
-                    key.len() as u32,
+                    key_len,
                     val.as_ptr() as *const c_void,
-                    val.len() as u32,
+                    val_len,
                     px_ms,
                     flags,
                 )
@@ -406,14 +427,15 @@ impl Connection {
     }
 
     pub fn del(&mut self, key: &str) -> Result<i64> {
-        self.ensure_connected()?;
         let kb = key.as_bytes();
+        let kb_len = checked_arg_len(kb.len())?;
+        self.ensure_connected()?;
         let mut rc =
-            unsafe { ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb.len() as u32) };
+            unsafe { ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb_len) };
         if rc < 0 && self.can_retry_mid_flight(false) && !self.is_connected() {
             self.reconnect()?;
             rc = unsafe {
-                ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb.len() as u32)
+                ffi::valkey_rdma_cmd_del(self.eng, kb.as_ptr() as *const c_void, kb_len)
             };
         }
         if rc < 0 {
@@ -431,14 +453,15 @@ impl Connection {
     }
 
     pub fn incr_by(&mut self, key: &str, delta: i64) -> Result<i64> {
-        self.ensure_connected()?;
         let kb = key.as_bytes();
+        let kb_len = checked_arg_len(kb.len())?;
+        self.ensure_connected()?;
         let mut out_val: i64 = 0;
         let mut rc = unsafe {
             ffi::valkey_rdma_cmd_incrby(
                 self.eng,
                 kb.as_ptr() as *const c_void,
-                kb.len() as u32,
+                kb_len,
                 delta,
                 &mut out_val,
             )
@@ -449,7 +472,7 @@ impl Connection {
                 ffi::valkey_rdma_cmd_incrby(
                     self.eng,
                     kb.as_ptr() as *const c_void,
-                    kb.len() as u32,
+                    kb_len,
                     delta,
                     &mut out_val,
                 )
@@ -516,17 +539,22 @@ impl Connection {
      * ===================================================================== */
 
     pub fn hset(&mut self, key: &str, field: &str, val: &str) -> Result<i64> {
-        self.ensure_connected()?;
         let (kb, fb, vb) = (key.as_bytes(), field.as_bytes(), val.as_bytes());
+        let (klen, flen, vlen) = (
+            checked_arg_len(kb.len())?,
+            checked_arg_len(fb.len())?,
+            checked_arg_len(vb.len())?,
+        );
+        self.ensure_connected()?;
         let mut rc = unsafe {
             ffi::valkey_rdma_cmd_hset(
                 self.eng,
                 kb.as_ptr() as *const c_void,
-                kb.len() as u32,
+                klen,
                 fb.as_ptr() as *const c_void,
-                fb.len() as u32,
+                flen,
                 vb.as_ptr() as *const c_void,
-                vb.len() as u32,
+                vlen,
             )
         };
         if rc < 0 && self.can_retry_mid_flight(false) && !self.is_connected() {
@@ -535,11 +563,11 @@ impl Connection {
                 ffi::valkey_rdma_cmd_hset(
                     self.eng,
                     kb.as_ptr() as *const c_void,
-                    kb.len() as u32,
+                    klen,
                     fb.as_ptr() as *const c_void,
-                    fb.len() as u32,
+                    flen,
                     vb.as_ptr() as *const c_void,
-                    vb.len() as u32,
+                    vlen,
                 )
             };
         }
@@ -550,17 +578,18 @@ impl Connection {
     }
 
     pub fn hget(&mut self, key: &str, field: &str) -> Result<Option<String>> {
-        self.ensure_connected()?;
         let (kb, fb) = (key.as_bytes(), field.as_bytes());
+        let (klen, flen) = (checked_arg_len(kb.len())?, checked_arg_len(fb.len())?);
+        self.ensure_connected()?;
         let mut out_ptr: *const c_void = ptr::null();
         let mut out_len: u32 = 0;
         let mut rc = unsafe {
             ffi::valkey_rdma_cmd_hget(
                 self.eng,
                 kb.as_ptr() as *const c_void,
-                kb.len() as u32,
+                klen,
                 fb.as_ptr() as *const c_void,
-                fb.len() as u32,
+                flen,
                 &mut out_ptr,
                 &mut out_len,
             )
@@ -571,9 +600,9 @@ impl Connection {
                 ffi::valkey_rdma_cmd_hget(
                     self.eng,
                     kb.as_ptr() as *const c_void,
-                    kb.len() as u32,
+                    klen,
                     fb.as_ptr() as *const c_void,
-                    fb.len() as u32,
+                    flen,
                     &mut out_ptr,
                     &mut out_len,
                 )
@@ -818,18 +847,19 @@ impl Connection {
         let is_tx_end =
             args[0].eq_ignore_ascii_case(b"EXEC") || args[0].eq_ignore_ascii_case(b"DISCARD");
 
+        let argc = checked_argc(args.len())?;
         let mut ptrs: Vec<*const c_void> = Vec::with_capacity(args.len());
         let mut lens: Vec<u32> = Vec::with_capacity(args.len());
         for a in args {
             ptrs.push(a.as_ptr() as *const c_void);
-            lens.push(a.len() as u32);
+            lens.push(checked_arg_len(a.len())?);
         }
 
         let mut reply = ffi::ValkeyRdmaReply::default();
         let mut rc = unsafe {
             ffi::valkey_rdma_cmd_exec(
                 self.eng,
-                args.len() as i32,
+                argc,
                 ptrs.as_ptr(),
                 lens.as_ptr(),
                 &mut reply,
@@ -845,7 +875,7 @@ impl Connection {
             rc = unsafe {
                 ffi::valkey_rdma_cmd_exec(
                     self.eng,
-                    args.len() as i32,
+                    argc,
                     ptrs.as_ptr(),
                     lens.as_ptr(),
                     &mut reply,
@@ -873,11 +903,12 @@ impl Connection {
 
     /// Execute `count` pipelined PINGs inside a single C call (zero allocations).
     pub fn ping_burst(&mut self, count: usize) -> Result<usize> {
+        let count_i32 = checked_argc(count)?;
         self.ensure_connected()?;
-        let mut rc = unsafe { ffi::valkey_rdma_batch_ping_exec(self.eng, count as i32) };
+        let mut rc = unsafe { ffi::valkey_rdma_batch_ping_exec(self.eng, count_i32) };
         if rc < 0 && self.can_retry_mid_flight(true) && !self.is_connected() {
             self.reconnect()?;
-            rc = unsafe { ffi::valkey_rdma_batch_ping_exec(self.eng, count as i32) };
+            rc = unsafe { ffi::valkey_rdma_batch_ping_exec(self.eng, count_i32) };
         }
         if rc < 0 {
             return Err(Error::Rdma(format!("ping_burst failed: {}", self.last_error())));
@@ -904,8 +935,9 @@ impl<'a> Batch<'a> {
 
     pub fn get(&mut self, key: &str) -> Result<&mut Self> {
         let kb = key.as_bytes();
+        let klen = checked_arg_len(kb.len())?;
         let rc = unsafe {
-            ffi::valkey_rdma_batch_add_get(self.conn.eng, kb.as_ptr() as *const c_void, kb.len() as u32)
+            ffi::valkey_rdma_batch_add_get(self.conn.eng, kb.as_ptr() as *const c_void, klen)
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
             return Err(Error::Rdma(format!("batch get failed: {}", self.conn.last_error())));
@@ -916,13 +948,14 @@ impl<'a> Batch<'a> {
 
     pub fn set(&mut self, key: &str, val: &str) -> Result<&mut Self> {
         let (kb, vb) = (key.as_bytes(), val.as_bytes());
+        let (klen, vlen) = (checked_arg_len(kb.len())?, checked_arg_len(vb.len())?);
         let rc = unsafe {
             ffi::valkey_rdma_batch_add_set(
                 self.conn.eng,
                 kb.as_ptr() as *const c_void,
-                kb.len() as u32,
+                klen,
                 vb.as_ptr() as *const c_void,
-                vb.len() as u32,
+                vlen,
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
@@ -933,10 +966,14 @@ impl<'a> Batch<'a> {
     }
 
     pub fn command(&mut self, args: &[&str]) -> Result<&mut Self> {
+        let argc = checked_argc(args.len())?;
         let ptrs: Vec<*const c_void> = args.iter().map(|s| s.as_ptr() as *const c_void).collect();
-        let lens: Vec<u32> = args.iter().map(|s| s.len() as u32).collect();
+        let mut lens: Vec<u32> = Vec::with_capacity(args.len());
+        for s in args {
+            lens.push(checked_arg_len(s.len())?);
+        }
         let rc = unsafe {
-            ffi::valkey_rdma_batch_add(self.conn.eng, args.len() as i32, ptrs.as_ptr(), lens.as_ptr())
+            ffi::valkey_rdma_batch_add(self.conn.eng, argc, ptrs.as_ptr(), lens.as_ptr())
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
             return Err(Error::Rdma(format!("batch add failed: {}", self.conn.last_error())));
@@ -1181,6 +1218,27 @@ pub(crate) fn open_engine(
         ),
         None => None,
     };
+    let c_pass = match options.password.as_deref() {
+        Some(p) => Some(
+            CString::new(p)
+                .map_err(|_| Error::InvalidArg("password contains NUL byte".into()))?,
+        ),
+        None => None,
+    };
+    let c_user = match options.username.as_deref() {
+        Some(u) => Some(
+            CString::new(u)
+                .map_err(|_| Error::InvalidArg("username contains NUL byte".into()))?,
+        ),
+        None => None,
+    };
+    let c_client_name = match options.client_name.as_deref() {
+        Some(cn) => Some(
+            CString::new(cn)
+                .map_err(|_| Error::InvalidArg("client_name contains NUL byte".into()))?,
+        ),
+        None => None,
+    };
     let mut err_buf = [0u8; 256];
     let eng = unsafe {
         ffi::valkey_rdma_engine_connect_ex(
@@ -1215,9 +1273,7 @@ pub(crate) fn open_engine(
         if options.resp_version == 3 {
             ffi::valkey_rdma_engine_set_resp_version(eng, 3);
         }
-        if let Some(ref pass) = options.password {
-            let c_pass = CString::new(pass.as_str()).unwrap();
-            let c_user = options.username.as_ref().and_then(|u| CString::new(u.as_str()).ok());
+        if let Some(ref c_pass) = c_pass {
             ffi::valkey_rdma_engine_set_auth(
                 eng,
                 c_user.as_ref().map_or(ptr::null(), |u| u.as_ptr()),
@@ -1227,10 +1283,8 @@ pub(crate) fn open_engine(
         if options.database > 0 {
             ffi::valkey_rdma_engine_set_db(eng, options.database);
         }
-        if let Some(ref cn) = options.client_name {
-            if let Ok(c_cn) = CString::new(cn.as_str()) {
-                ffi::valkey_rdma_engine_set_client_name(eng, c_cn.as_ptr());
-            }
+        if let Some(ref c_cn) = c_client_name {
+            ffi::valkey_rdma_engine_set_client_name(eng, c_cn.as_ptr());
         }
     }
 
@@ -1266,8 +1320,11 @@ pub(crate) fn open_engine(
             }
             Ok(())
         })();
+        // Disarm tmp_conn's native handle before dropping so host/options/password
+        // are properly freed instead of leaked via mem::forget (SE-6).
         let raw = tmp_conn.eng;
-        std::mem::forget(tmp_conn);
+        tmp_conn.eng = ptr::null_mut();
+        drop(tmp_conn);
         if let Err(e) = init_res {
             unsafe { ffi::valkey_rdma_engine_close(raw) };
             return Err(e);

@@ -2110,10 +2110,14 @@ int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
                             int64_t px_ms,
                             int32_t set_flags) {
     if (UNLIKELY(!eng || (!key && key_len > 0) || (!val && val_len > 0))) return VALKEY_RDMA_FFM_ERR;
+    if (UNLIKELY(px_ms < 0)) {
+        eng_set_error(eng, "SET: invalid negative expiry (px_ms=%lld)", (long long)px_ms);
+        return VALKEY_RDMA_FFM_ERR;
+    }
     valkey_rdma_engine_reset_arena(eng);
     discard_pending_batch(eng);
 
-    if (LIKELY(px_ms <= 0 && set_flags == VK_SET_FLAG_NONE)) {
+    if (LIKELY(px_ms == 0 && set_flags == VK_SET_FLAG_NONE)) {
         static const char set_hdr[] = "*3\r\n$3\r\nSET\r\n";
         uint64_t total = 13ULL + bulk_encoded_len(key_len) + bulk_encoded_len(val_len);
         if (UNLIKELY(total > MAX_CMD_BYTES)) {

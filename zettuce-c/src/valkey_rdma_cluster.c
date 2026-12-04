@@ -1562,6 +1562,10 @@ int32_t valkey_rdma_cluster_set(valkey_rdma_cluster_t *cl,
                                 uint32_t val_len,
                                 int64_t px_ms,
                                 int32_t set_flags) {
+    if (px_ms < 0) {
+        cluster_set_tls_error("cluster SET: invalid negative expiry (px_ms=%lld)", (long long)px_ms);
+        return VALKEY_RDMA_FFM_ERR;
+    }
     const void *argv[6];
     uint32_t lens[6];
     int32_t argc = 3;

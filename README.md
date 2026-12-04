@@ -34,6 +34,8 @@ It works over **RDMA** (RoCE / InfiniBand with Valkey) for single-digit microsec
 >
 > **Prebuilt Maven Central Binaries, Non-Linux Dev Machines & Older Distros (RHEL 9, Debian 12):** Prebuilt native libraries bundled in `ai.intellistream.zettuce:zettuce-java` target **Linux `x86_64` and `aarch64` (ARM64)** on **glibc 2.38+** (such as **Ubuntu 24.04+**, **RHEL 10+**, **Debian 13+**, and **Fedora 44+**). On **macOS/Windows** dev workstations or older-glibc Linux hosts (**RHEL 9** / **Debian 12**) where the bundled `.so` cannot load, `zettuce-java` automatically falls back to a zero-dependency pure-Java TCP/Unix RESP2/RESP3 backend for `TCP`, `AUTO`, and `UNIX` transports so development and tests work out of the box. For full native C11 performance on RHEL 9 or Debian 12, build `zettuce-c` from source on that platform (`make -C zettuce-c`) and either run `make java` locally or pass `-Dlettuce.rdma.library.path=/path/to/libvalkey_rdma_ffm.so` to the JVM.
 
+> **Transport Encryption Notice:** Zettuce does **not** currently implement TLS on either RDMA or TCP — passwords and data travel in cleartext on both transports. Use isolated private networks, link/tunnel encryption (IPsec / WireGuard / service mesh), Unix domain sockets (`AF_UNIX`) for co-located hosts, or a local TLS sidecar proxy on untrusted TCP networks.
+
 See [PRODUCTION.md](PRODUCTION.md) for deployment tuning, security/TLS notes, observability, and operational guidelines.
 
 ---

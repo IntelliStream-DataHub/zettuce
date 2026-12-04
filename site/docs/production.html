@@ -79,7 +79,7 @@
 <h2 id="security">Security &amp; encryption</h2>
 <ul>
 <li><strong>Authentication:</strong> Configure Valkey ACL credentials (<code>auth(username, password)</code>) or legacy <code>requirepass</code> (<code>auth(password)</code>) on every client and Cluster/Sentinel endpoint.</li>
-<li><strong>Network isolation / TLS:</strong> Valkey-over-RDMA (RoCEv2 / InfiniBand) runs plaintext on a private fabric and should be isolated on a dedicated VLAN/fabric or encrypted at the link layer (IPsec / MACsec). For co-located single-host services, Unix domain sockets (<code>AF_UNIX</code>) support filesystem permissions. For untrusted TCP networks requiring TLS, terminate TLS via a local sidecar proxy (<code>stunnel</code> / Envoy) until native OpenSSL TLS is added to the TCP transport.</li>
+<li><strong>Network isolation &amp; no built-in TLS yet:</strong> <strong>Both</strong> Valkey-over-RDMA (RoCEv2 / InfiniBand) and Zettuce's TCP transport send passwords (<code>AUTH</code>) and data in <strong>cleartext</strong> — native TLS over TCP is not yet implemented. Run RDMA and TCP traffic on an isolated private VLAN/VPC or link/tunnel-encrypted network (IPsec, WireGuard, MACsec). For co-located single-host services, Unix domain sockets (<code>AF_UNIX</code>) support filesystem permissions. On untrusted TCP networks, terminate TLS via a local sidecar proxy (<code>stunnel</code> / Envoy / service mesh).</li>
 </ul>
 
 <h2 id="verification">Verification &amp; quality gates</h2>

@@ -455,4 +455,19 @@ extern "C" {
         err_buf: *mut c_char,
         err_buf_len: u32,
     ) -> i32;
+
+    pub fn valkey_rdma_sentinel_get_master_ex(
+        sentinel_host: *const c_char,
+        sentinel_port: i32,
+        master_name: *const c_char,
+        timeout_ms: i32,
+        transport: i32,
+        username: *const c_char,
+        password: *const c_char,
+        out_host: *mut c_char,
+        out_host_len: u32,
+        out_port: *mut i32,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> i32;
 }

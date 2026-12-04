@@ -175,6 +175,9 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     public boolean set(String key, String value, long pxMs, int setFlags) {
         Preconditions.notNull(key, "Key must not be null");
         Preconditions.notNull(value, "Value must not be null");
+        if (pxMs < 0L) {
+            throw new IllegalArgumentException("Expiry millis must be >= 0, got: " + pxMs);
+        }
         List<String> cmd = new ArrayList<>(6);
         cmd.add("SET");
         cmd.add(key);
@@ -271,6 +274,9 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             Preconditions.notNull(args[i], "Command argument must not be null");
             argBytes[i] = args[i].getBytes(StandardCharsets.UTF_8);
             totalBytes += argBytes[i].length;
+            if (totalBytes > 512L * 1024L * 1024L) {
+                throw new IllegalArgumentException("Cluster command arguments exceed maximum allowed size");
+            }
         }
 
         MemorySegment buf = a.allocate(Math.max(1L, totalBytes));

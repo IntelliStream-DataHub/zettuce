@@ -2489,6 +2489,11 @@ int64_t valkey_rdma_tx_acquire(valkey_rdma_conn_t *conn, void **out_ptr, int32_t
 
     int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
     while (conn->state.tx_offset >= conn->state.tx_length) {
+        if (UNLIKELY(conn_is_interrupted(conn))) {
+            conn->state.connected = 0;
+            conn_set_error(conn, "connection interrupted");
+            return VALKEY_RDMA_FFM_EOF;
+        }
         if (conn->busy_poll) {
             rc = poll_cq_drain(conn);
             if (rc != VALKEY_RDMA_FFM_OK) {

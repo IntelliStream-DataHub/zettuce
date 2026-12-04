@@ -26,17 +26,30 @@ public final class ValkeyRdmaSentinel {
     }
 
     public static HostPort resolveMaster(String sentinelHost, int sentinelPort, String masterName, Duration timeout) {
+        return resolveMaster(sentinelHost, sentinelPort, masterName, timeout, RdmaConnectionOptions.Transport.AUTO, null, null);
+    }
+
+    public static HostPort resolveMaster(String sentinelHost, int sentinelPort, String masterName, Duration timeout,
+            String username, String password) {
+        return resolveMaster(sentinelHost, sentinelPort, masterName, timeout, RdmaConnectionOptions.Transport.AUTO, username,
+                password);
+    }
+
+    public static HostPort resolveMaster(String sentinelHost, int sentinelPort, String masterName, Duration timeout,
+            RdmaConnectionOptions.Transport transport, String username, String password) {
         Preconditions.notEmpty(sentinelHost, "Sentinel host must not be empty");
         Preconditions.notEmpty(masterName, "Master name must not be empty");
         int timeoutMs = timeout != null ? Math.toIntExact(timeout.toMillis()) : 5000;
+        RdmaConnectionOptions.Transport effectiveTransport = transport != null ? transport
+                : RdmaConnectionOptions.Transport.AUTO;
 
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment outHost = arena.allocate(128);
             MemorySegment outPort = arena.allocate(ValueLayout.JAVA_INT);
             MemorySegment errBuf = arena.allocate(256);
 
-            int rc = RdmaEngineNative.sentinelGetMaster(sentinelHost, sentinelPort, masterName, timeoutMs, outHost, 128,
-                    outPort, errBuf, 256);
+            int rc = RdmaEngineNative.sentinelGetMasterEx(sentinelHost, sentinelPort, masterName, timeoutMs,
+                    effectiveTransport.code(), username, password, outHost, 128, outPort, errBuf, 256);
             if (rc != RdmaNative.OK) {
                 throw new RdmaException("Sentinel lookup failed (" + sentinelHost + ":" + sentinelPort + ", master="
                         + masterName + "): " + errBuf.getString(0));
@@ -47,12 +60,22 @@ public final class ValkeyRdmaSentinel {
 
     public static ValkeyRdmaConnection connectMaster(List<HostPort> sentinels, String masterName,
             RdmaConnectionOptions options) {
+        return connectMaster(sentinels, masterName, options, null, null);
+    }
+
+    public static ValkeyRdmaConnection connectMaster(List<HostPort> sentinels, String masterName,
+            RdmaConnectionOptions options, String sentinelUsername, String sentinelPassword) {
         Preconditions.isTrue(sentinels != null && !sentinels.isEmpty(), "Sentinels must not be empty");
+        RdmaConnectionOptions opts = options != null ? options : RdmaConnectionOptions.defaults();
+        RdmaConnectionOptions.Transport sentinelTransport = opts.getTransport() == RdmaConnectionOptions.Transport.RDMA
+                ? RdmaConnectionOptions.Transport.AUTO
+                : opts.getTransport();
         Throwable lastErr = null;
         for (HostPort s : sentinels) {
             try {
-                HostPort master = resolveMaster(s.host(), s.port(), masterName, options.getConnectTimeout());
-                return ValkeyRdmaClient.create(master.host(), master.port(), options).connect();
+                HostPort master = resolveMaster(s.host(), s.port(), masterName, opts.getConnectTimeout(), sentinelTransport,
+                        sentinelUsername, sentinelPassword);
+                return ValkeyRdmaClient.create(master.host(), master.port(), opts).connect();
             } catch (Throwable t) {
                 lastErr = t;
             }

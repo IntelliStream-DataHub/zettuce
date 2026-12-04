@@ -372,6 +372,116 @@ class Phase2RetriesAndTransactionsTests(unittest.TestCase):
         finally:
             pool.close()
 
+    def test_phase5_security_se3_se4_se6(self) -> None:
+        # SE-6: RdmaOptions repr redacts password
+        secret = "py-s3cr3t-p@ssword"
+        opts_auth = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, username="alice", password=secret)
+        r = repr(opts_auth)
+        self.assertNotIn(secret, r)
+        self.assertIn("password='[REDACTED]'", r)
+        self.assertIn("password=None", repr(zt.RdmaOptions.tcp()))
+
+        # SE-6: Embedded NUL bytes in credentials/host/seeds are rejected with ValueError
+        with self.assertRaises(ValueError):
+            zt.ValkeyRdmaClient(
+                "127.0.0.1",
+                self.port,
+                zt.RdmaOptions(transport=zt.TRANSPORT_TCP, password="abc\x00def"),
+            ).connect()
+        with self.assertRaises(ValueError):
+            zt.ValkeyRdmaClusterClient(
+                "127.0.0.1",
+                self.port,
+                zt.RdmaOptions(transport=zt.TRANSPORT_TCP, password="abc\x00def"),
+            )
+
+        opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=3000)
+        with zt.ValkeyRdmaClient("127.0.0.1", self.port, opts).connect() as conn:
+            # SE-4: 0, negative, NaN, inf, overflow, and both ex+px rejected without storing key
+            for kwargs in (
+                {"ex": 0},
+                {"ex": -1},
+                {"ex": 0.0},
+                {"ex": -0.5},
+                {"ex": float("nan")},
+                {"ex": float("inf")},
+                {"ex": 10**20},
+                {"px": 0},
+                {"px": -1},
+                {"px": 0.0},
+                {"px": float("nan")},
+                {"px": 10**20},
+                {"ex": 1, "px": 1000},
+            ):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {kwargs}"):
+                    conn.set("se4:py_bad", "nope", **kwargs)
+            self.assertIsNone(conn.get("se4:py_bad"))
+
+            # SE-4: sub-second float ex=0.9 must NOT round down to 0 (key gets finite expiry)
+            self.assertTrue(conn.set("se4:py_subsec", "yes", ex=0.9))
+            pttl = int(conn.execute("PTTL", "se4:py_subsec"))
+            self.assertGreater(pttl, 0)
+            self.assertLessEqual(pttl, 1000)
+
+            # SE-3: ping_burst rejects counts outside 32-bit range
+            with self.assertRaises(OverflowError):
+                conn.ping_burst(1 << 40)
+
+            # Sync interrupt() clears _interrupted on exit so subsequent reconnect+command works
+            import threading
+            self.srv.add_fault(self._FaultRule(kind="delay_reply", cmd="GET", delay_ms=5000))
+            def _wake() -> None:
+                time.sleep(0.06)
+                conn.interrupt()
+            t = threading.Thread(target=_wake)
+            t.start()
+            with self.assertRaises(zt.RdmaError):
+                conn.get("se5:slow_interrupt")
+            t.join()
+            self.assertEqual(conn.ping(), "PONG")
+
+        with zt.ValkeyRdmaClusterClient("127.0.0.1", self.port, opts) as cl:
+            for kwargs in ({"ex": 0}, {"ex": -2}, {"px": 0}, {"px": -5}, {"ex": 10**20}):
+                with self.assertRaises(ValueError):
+                    cl.set("se4:py_cbad", "nope", **kwargs)
+            self.assertIsNone(cl.get("se4:py_cbad"))
+            self.assertTrue(cl.set("se4:py_csubsec", "yes", ex=0.9))
+            cpttl = int(cl.execute("se4:py_csubsec", "PTTL", "se4:py_csubsec"))
+            self.assertGreater(cpttl, 0)
+
+        # SE-6: Authenticated Sentinel lookup & connect_master
+        from fake_resp_server import FakeRespServer
+        sent_srv = FakeRespServer()
+        _, sent_port = sent_srv.start()
+        try:
+            with zt.ValkeyRdmaClient("127.0.0.1", sent_port, opts).connect() as sctl:
+                sctl.execute("FAKE", "SET_SENTINEL_MASTER", "mymaster", "127.0.0.1", str(self.port))
+                sctl.execute("FAKE", "REQUIRE_AUTH", "suser", "spass")
+            with self.assertRaises(zt.RdmaError):
+                zt.ValkeyRdmaSentinel.resolve_master(
+                    "127.0.0.1", sent_port, "mymaster", 2000, transport=zt.TRANSPORT_TCP
+                )
+            host, mport = zt.ValkeyRdmaSentinel.resolve_master(
+                "127.0.0.1",
+                sent_port,
+                "mymaster",
+                2000,
+                transport=zt.TRANSPORT_TCP,
+                username="suser",
+                password="spass",
+            )
+            self.assertEqual((host, mport), ("127.0.0.1", self.port))
+            with zt.ValkeyRdmaSentinel.connect_master(
+                [("127.0.0.1", sent_port)],
+                "mymaster",
+                opts,
+                sentinel_username="suser",
+                sentinel_password="spass",
+            ) as mc:
+                self.assertEqual(mc.ping(), "PONG")
+        finally:
+            sent_srv.stop()
+
 
 class LiveRdmaIntegrationTests(unittest.TestCase):
     host: str | None = None

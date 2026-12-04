@@ -220,6 +220,7 @@ int32_t valkey_rdma_cmd_get(valkey_rdma_engine_t *eng,
 /*
  * valkey_rdma_cmd_set
  *      Execute SET <key> <val> [PX <px_ms>] [NX|XX].
+ *      px_ms == 0 means no expiry; px_ms < 0 returns VALKEY_RDMA_FFM_ERR.
  *      Returns 1 on OK, 0 on nil (NX/XX condition not met), or < 0 on error.
  */
 int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,

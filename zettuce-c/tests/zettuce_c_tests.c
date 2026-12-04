@@ -1802,6 +1802,65 @@ static void test_lc1_interrupt_wakes_blocking_calls(int port) {
     printf("  [PASS] test_lc1_interrupt_wakes_blocking_calls (io_uring + epoll + cluster)\n");
 }
 
+static void test_se4_se6_expiry_and_sentinel_auth(int port) {
+    char err[256] = {0};
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+
+    /* SE-4: valkey_rdma_cmd_set must reject negative px_ms and never store the key. */
+    CHECK(valkey_rdma_cmd_set(eng, "se4:neg", 7, "v", 1, -1, VK_SET_FLAG_NONE) < 0,
+          "SE-4: cmd_set rejects negative px_ms");
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "se4:neg", 7, &gp, &gl) == 0,
+          "SE-4: key with negative px_ms was not stored");
+
+    /* SE-4: valkey_rdma_cluster_set must reject negative px_ms. */
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_set(cl, "se4:cneg", 8, "v", 1, -5, VK_SET_FLAG_NONE) < 0,
+          "SE-4: cluster_set rejects negative px_ms");
+    CHECK(valkey_rdma_cluster_get(cl, "se4:cneg", 8, &gp, &gl) == 0,
+          "SE-4: cluster key with negative px_ms was not stored");
+    valkey_rdma_cluster_close(cl);
+
+    /* SE-6: Sentinel auth with valkey_rdma_sentinel_get_master_ex on dedicated authenticated server. */
+    int sent_port = 0;
+    pid_t sent_srv = spawn_fake_resp_server(&sent_port);
+    valkey_rdma_engine_t *sctl = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", sent_port, NULL, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(sctl != NULL, err);
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%d", port);
+    const char *set_master[] = {"FAKE", "SET_SENTINEL_MASTER", "mymaster", "127.0.0.1", pstr};
+    fake_cmd(sctl, 5, set_master);
+    const char *req_auth[] = {"FAKE", "REQUIRE_AUTH", "sentuser", "sentsecret"};
+    fake_cmd(sctl, 4, req_auth);
+    valkey_rdma_engine_close(sctl);
+
+    char out_host[128] = {0};
+    int32_t out_port = 0;
+    CHECK(valkey_rdma_sentinel_get_master_ex(
+              "127.0.0.1", sent_port, "mymaster", 2000, VALKEY_TRANSPORT_TCP,
+              NULL, NULL, out_host, sizeof(out_host), &out_port, err, sizeof(err)) != VALKEY_RDMA_FFM_OK,
+          "SE-6: unauthenticated sentinel lookup rejected");
+    CHECK(valkey_rdma_sentinel_get_master_ex(
+              "127.0.0.1", sent_port, "mymaster", 2000, VALKEY_TRANSPORT_TCP,
+              "sentuser", "sentsecret", out_host, sizeof(out_host), &out_port, err, sizeof(err)) == VALKEY_RDMA_FFM_OK,
+          "SE-6: authenticated sentinel lookup succeeded");
+    CHECK(strcmp(out_host, "127.0.0.1") == 0 && out_port == port,
+          "SE-6: sentinel resolved expected master host/port");
+
+    kill(sent_srv, SIGTERM);
+    waitpid(sent_srv, NULL, 0);
+    valkey_rdma_engine_close(eng);
+    printf("  [PASS] test_se4_se6_expiry_and_sentinel_auth\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -1823,6 +1882,7 @@ int main(void) {
     test_rt2_cluster_retry_policy(fake_port);
     test_cl1_cluster_thread_safety_stress(fake_port);
     test_lc1_interrupt_wakes_blocking_calls(fake_port);
+    test_se4_se6_expiry_and_sentinel_auth(fake_port);
     kill(fake_srv, SIGTERM);
     waitpid(fake_srv, NULL, 0);
 

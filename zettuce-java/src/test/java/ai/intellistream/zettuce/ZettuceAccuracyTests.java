@@ -32,6 +32,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ZettuceAccuracyTests {
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 1 && "--se2-probe".equals(args[0])) {
+            System.out.println("SE2_NATIVE_OK=" + RdmaNative.isNativeAvailable());
+            return;
+        }
         System.out.println("=== Zettuce-Java Accuracy & Chaos Test Suite ===");
         testCrc16Exhaustive();
 
@@ -43,6 +47,7 @@ public class ZettuceAccuracyTests {
         testPhase2RetriesAndTransactions();
         testPhase3ClusterThreadSafety();
         testPhase4LifecycleAndBatches();
+        testPhase5Security();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -679,6 +684,275 @@ public class ZettuceAccuracyTests {
             stopServer(fakeSrv);
         }
         System.out.println("  [PASS] testPhase4LifecycleAndBatches (LC-1, LC-4)");
+    }
+
+    private static void testPhase5Security() throws Exception {
+        // SE-1 (codec): utf8Length and writeBulkString with unpaired surrogates never send leftover off-heap bytes.
+        {
+            String unpairedHigh = "\ud83d";
+            String unpairedLow = "\udc00";
+            String mixed = "a\ud83db";
+            String validPair = "\ud83d\ude80"; // 🚀 (4 UTF-8 bytes)
+            check("SE-1 utf8Length(unpairedHigh)==1", RdmaRespCodec.utf8Length(unpairedHigh) == 1);
+            check("SE-1 utf8Length(unpairedLow)==1", RdmaRespCodec.utf8Length(unpairedLow) == 1);
+            check("SE-1 utf8Length(mixed)==3", RdmaRespCodec.utf8Length(mixed) == 3);
+            check("SE-1 utf8Length(validPair)==4", RdmaRespCodec.utf8Length(validPair) == 4);
+            try (java.lang.foreign.Arena a = java.lang.foreign.Arena.ofConfined()) {
+                java.lang.foreign.MemorySegment buf = a.allocate(128);
+                // Poison buffer with a fake secret password first.
+                byte[] secret = "SECRET_PASSWORD_9999999999999999".getBytes(StandardCharsets.US_ASCII);
+                java.lang.foreign.MemorySegment.copy(secret, 0, buf, java.lang.foreign.ValueLayout.JAVA_BYTE, 0,
+                        secret.length);
+                long end = RdmaRespCodec.encodeStringCommand(buf, 0L, "SET", "k", unpairedHigh);
+                int expectedLen = RdmaRespCodec.encodedStringCommandLength("SET", "k", unpairedHigh);
+                check("SE-1 codec encoded length matches written bytes", end == expectedLen);
+                byte[] wire = new byte[(int) end];
+                java.lang.foreign.MemorySegment.copy(buf, java.lang.foreign.ValueLayout.JAVA_BYTE, 0, wire, 0, (int) end);
+                String wireStr = new String(wire, StandardCharsets.UTF_8);
+                check("SE-1 codec wire is exact '$1\\r\\n?\\r\\n'",
+                        "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\n?\r\n".equals(wireStr));
+            }
+        }
+
+        // SE-3: Reject integer overflow in encodedLength (cheap: 2048 refs to one 1 MiB array).
+        {
+            byte[] oneMb = new byte[1024 * 1024];
+            byte[][] huge = new byte[2048][];
+            java.util.Arrays.fill(huge, oneMb);
+            boolean overflowThrew = false;
+            try {
+                RdmaRespCodec.encodedLength(huge);
+            } catch (IllegalArgumentException expected) {
+                overflowThrew = true;
+            }
+            check("SE-3 RdmaRespCodec.encodedLength rejects >2 GiB int overflow", overflowThrew);
+        }
+
+        // SE-2: Planted bogus libvalkey_rdma_ffm.so in CWD must be ignored by RdmaNative.
+        if (RdmaNative.isNativeAvailable()) {
+            Path tmpDir = Files.createTempDirectory("zettuce-se2-");
+            try {
+                Path planted = tmpDir.resolve("zettuce-c").resolve("build").resolve("libvalkey_rdma_ffm.so");
+                Files.createDirectories(planted.getParent());
+                Files.writeString(planted, "NOT_A_VALID_ELF_PLANTED_LIBRARY");
+                String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+                String rawCp = System.getProperty("java.class.path");
+                StringBuilder absCp = new StringBuilder();
+                for (String entry : rawCp.split(java.io.File.pathSeparator)) {
+                    if (!entry.isEmpty()) {
+                        if (absCp.length() > 0) {
+                            absCp.append(java.io.File.pathSeparatorChar);
+                        }
+                        absCp.append(Path.of(entry).toAbsolutePath());
+                    }
+                }
+                ProcessBuilder pb = new ProcessBuilder(
+                        javaBin,
+                        "--enable-native-access=ALL-UNNAMED",
+                        "-cp", absCp.toString(),
+                        "ai.intellistream.zettuce.ZettuceAccuracyTests",
+                        "--se2-probe");
+                pb.directory(tmpDir.toFile());
+                pb.redirectErrorStream(true);
+                Process child = pb.start();
+                String out = new String(child.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                int exit = child.waitFor();
+                check("SE-2 subprocess ignored planted CWD library (exit=" + exit + ", out=" + out + ")",
+                        exit == 0 && out.contains("SE2_NATIVE_OK=true"));
+            } finally {
+                // Clean up temp tree
+                try (var walk = Files.walk(tmpDir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (Exception ignored) {
+                        }
+                    });
+                }
+            }
+        }
+
+        // SE-1 (live connection + cluster), SE-4 (expiry validation), SE-6 (Sentinel auth)
+        int[] portHolder = new int[1];
+        Process fakeSrv = startFakeRespServer(portHolder);
+        try {
+            int port = portHolder[0];
+            RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(3))
+                    .build();
+
+            try (ValkeyRdmaConnection c = ValkeyRdmaClient.create("127.0.0.1", port, opts).connect()) {
+                // Poison argBuf with sensitive data before every unpaired-surrogate call.
+                String poison = "TOP_SECRET_PASSWORD_1234567890_ABCDEF";
+                c.set("se1:poison_key", poison);
+
+                String s1 = "\ud83d";
+                String s2 = "a\ud83db";
+                String s3 = "\udc00";
+
+                // set / get
+                c.set("se1:k1", s1);
+                check("SE-1 set/get unpaired high == '?'", "?".equals(c.get("se1:k1")));
+                c.set("se1:poison_key", poison);
+                c.set("se1:k2", s2);
+                check("SE-1 set/get mixed == 'a?b'", "a?b".equals(c.get("se1:k2")));
+                c.set("se1:poison_key", poison);
+                c.set("se1:k3", s3);
+                check("SE-1 set/get unpaired low == '?'", "?".equals(c.get("se1:k3")));
+
+                // key containing unpaired surrogate (get + del)
+                c.set("se1:poison_key", poison);
+                c.set(s1, "v");
+                check("SE-1 key unpaired surrogate maps to '?'", "v".equals(c.get("?")));
+                check("SE-1 get with unpaired surrogate", "v".equals(c.get(s1)));
+                c.set("se1:poison_key", poison);
+                check("SE-1 del with unpaired surrogate", c.del(s1) == 1L);
+
+                // hset / hget
+                c.set("se1:poison_key", poison);
+                c.hset("se1:h", s1, s2);
+                check("SE-1 hset/hget unpaired surrogate", "a?b".equals(c.hget("se1:h", "?")));
+                check("SE-1 hget with unpaired surrogate field", "a?b".equals(c.hget("se1:h", s1)));
+
+                // execute
+                c.set("se1:poison_key", poison);
+                c.execute("SET", "se1:exec", s1);
+                check("SE-1 execute unpaired surrogate == '?'", "?".equals(c.get("se1:exec")));
+
+                // batch set/get/command
+                c.set("se1:poison_key", poison);
+                List<Object> brep = c.batch()
+                        .set("se1:b1", s1)
+                        .get("se1:b1")
+                        .command("SET", "se1:b2", s2)
+                        .get("se1:b2")
+                        .execute();
+                check("SE-1 batch set/get unpaired surrogate == '?'", "?".equals(brep.get(1)));
+                check("SE-1 batch command unpaired surrogate == 'a?b'", "a?b".equals(brep.get(3)));
+
+                // SE-4: Reject 0, negative, and overflowing expiries without storing the key.
+                for (long badSec : new long[] { 0L, -1L, Long.MIN_VALUE, Long.MAX_VALUE / 2L }) {
+                    boolean threw = false;
+                    try {
+                        c.setEx("se4:bad_ex", badSec, "nope");
+                    } catch (IllegalArgumentException expected) {
+                        threw = true;
+                    }
+                    check("SE-4 setEx(" + badSec + ") threw IllegalArgumentException", threw);
+                }
+                for (long badMs : new long[] { 0L, -1L, Long.MIN_VALUE }) {
+                    boolean threw = false;
+                    try {
+                        c.setPx("se4:bad_px", badMs, "nope");
+                    } catch (IllegalArgumentException expected) {
+                        threw = true;
+                    }
+                    check("SE-4 setPx(" + badMs + ") threw IllegalArgumentException", threw);
+                }
+                check("SE-4 bad setEx did not store key", c.get("se4:bad_ex") == null);
+                check("SE-4 bad setPx did not store key", c.get("se4:bad_px") == null);
+                // SE-4 positive expiry still works
+                check("SE-4 positive setPx succeeds", "OK".equals(c.setPx("se4:good", 60_000L, "ok")));
+                check("SE-4 positive setPx has TTL > 0", c.ttl("se4:good") > 0L);
+
+                // SE-3: Oversized multi-arg command (> 512 MiB) rejected before off-heap overflow.
+                if (RdmaNative.isNativeAvailable()) {
+                    byte[] oneMb = new byte[1024 * 1024];
+                    byte[][] over512 = new byte[514][];
+                    over512[0] = "MSET".getBytes(StandardCharsets.US_ASCII);
+                    for (int i = 1; i < over512.length; i++) {
+                        over512[i] = oneMb;
+                    }
+                    boolean capThrew = false;
+                    try {
+                        c.executeRaw(over512);
+                    } catch (IllegalArgumentException expected) {
+                        capThrew = true;
+                    }
+                    check("SE-3 connection executeRaw rejects >512 MiB", capThrew);
+                    check("SE-3 connection remains usable after rejected oversized command", "PONG".equals(c.ping()));
+                }
+            }
+
+            if (RdmaNative.isNativeAvailable()) {
+                // SE-6: Embedded NUL bytes in Java credentials/seeds/sentinel throw IllegalArgumentException (never silent drop).
+                RdmaConnectionOptions nulPassOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .auth("alice", "\0secret")
+                        .build();
+                boolean connNulThrew = false;
+                try (ValkeyRdmaConnection ignored = ValkeyRdmaClient.create("127.0.0.1", port, nulPassOpts).connect()) {
+                } catch (IllegalArgumentException expected) {
+                    connNulThrew = true;
+                }
+                check("SE-6 connection rejects NUL in password", connNulThrew);
+
+                boolean clusterNulThrew = false;
+                try (ValkeyRdmaClusterClient ignored = ValkeyRdmaClusterClient.connect("127.0.0.1", port, nulPassOpts)) {
+                } catch (IllegalArgumentException expected) {
+                    clusterNulThrew = true;
+                }
+                check("SE-6 cluster rejects NUL in password", clusterNulThrew);
+
+                boolean sentNulThrew = false;
+                try {
+                    ValkeyRdmaSentinel.resolveMaster("127.0.0.1", port, "mymaster", Duration.ofSeconds(1),
+                            RdmaConnectionOptions.Transport.TCP, "alice", "\0secret");
+                } catch (IllegalArgumentException expected) {
+                    sentNulThrew = true;
+                }
+                check("SE-6 sentinel rejects NUL in password", sentNulThrew);
+
+                // SE-1 & SE-4 on ClusterClient
+                try (ValkeyRdmaClusterClient cl = ValkeyRdmaClusterClient.connect("127.0.0.1", port, opts)) {
+                    cl.set("se1:c", "\ud83d");
+                    check("SE-1 cluster set/get unpaired surrogate == '?'", "?".equals(cl.get("se1:c")));
+                    boolean negThrew = false;
+                    try {
+                        cl.set("se4:cbad", "nope", -10L, RdmaEngineNative.SET_FLAG_NONE);
+                    } catch (IllegalArgumentException expected) {
+                        negThrew = true;
+                    }
+                    check("SE-4 cluster set(pxMs=-10) threw IllegalArgumentException", negThrew);
+                    check("SE-4 cluster bad set did not store key", cl.get("se4:cbad") == null);
+                }
+
+                // SE-6: Authenticated Sentinel lookup & connectMaster
+                int[] sentPortHolder = new int[1];
+                Process sentSrv = startFakeRespServer(sentPortHolder);
+                try {
+                    int sentPort = sentPortHolder[0];
+                    try (ValkeyRdmaConnection sctl = ValkeyRdmaClient.create("127.0.0.1", sentPort, opts).connect()) {
+                        sctl.execute("FAKE", "SET_SENTINEL_MASTER", "mymaster", "127.0.0.1", String.valueOf(port));
+                        sctl.execute("FAKE", "REQUIRE_AUTH", "suser", "spass");
+                    }
+                    boolean unauthFailed = false;
+                    try {
+                        ValkeyRdmaSentinel.resolveMaster("127.0.0.1", sentPort, "mymaster", Duration.ofSeconds(2),
+                                RdmaConnectionOptions.Transport.TCP, null, null);
+                    } catch (RdmaException expected) {
+                        unauthFailed = true;
+                    }
+                    check("SE-6 unauthenticated sentinel resolveMaster failed", unauthFailed);
+
+                    ValkeyRdmaSentinel.HostPort hp = ValkeyRdmaSentinel.resolveMaster("127.0.0.1", sentPort, "mymaster",
+                            Duration.ofSeconds(2), RdmaConnectionOptions.Transport.TCP, "suser", "spass");
+                    check("SE-6 authenticated sentinel resolved master", "127.0.0.1".equals(hp.host()) && hp.port() == port);
+
+                    try (ValkeyRdmaConnection mc = ValkeyRdmaSentinel.connectMaster(
+                            List.of(new ValkeyRdmaSentinel.HostPort("127.0.0.1", sentPort)),
+                            "mymaster", opts, "suser", "spass")) {
+                        check("SE-6 connectMaster with sentinel auth PING==PONG", "PONG".equals(mc.ping()));
+                    }
+                } finally {
+                    stopServer(sentSrv);
+                }
+            }
+        } finally {
+            stopServer(fakeSrv);
+        }
+        System.out.println("  [PASS] testPhase5Security (SE-1, SE-2, SE-3, SE-4, SE-6)");
     }
 
     private static void testBinaryEmptyVsNullAndUtf8(String host, int port) {

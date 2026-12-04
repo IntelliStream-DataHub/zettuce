@@ -407,10 +407,22 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     public String setEx(String key, long seconds, String value) {
-        return setInternal(key, value, seconds * 1000L, RdmaEngineNative.SET_FLAG_NONE) ? "OK" : null;
+        if (seconds <= 0L) {
+            throw new IllegalArgumentException("Expiry seconds must be > 0, got: " + seconds);
+        }
+        long pxMs;
+        try {
+            pxMs = Math.multiplyExact(seconds, 1000L);
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("Expiry seconds overflows milliseconds: " + seconds, e);
+        }
+        return setInternal(key, value, pxMs, RdmaEngineNative.SET_FLAG_NONE) ? "OK" : null;
     }
 
     public String setPx(String key, long millis, String value) {
+        if (millis <= 0L) {
+            throw new IllegalArgumentException("Expiry millis must be > 0, got: " + millis);
+        }
         return setInternal(key, value, millis, RdmaEngineNative.SET_FLAG_NONE) ? "OK" : null;
     }
 
@@ -431,8 +443,8 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                         value);
                 return res == null ? null : res.toString();
             }
-            int kLen = writeArgBytes(0, key);
-            int vLen = writeArgBytes(kLen, value);
+            int kLen = writeArgBytes(0L, key);
+            int vLen = writeArgBytes((long) kLen, value);
             MemorySegment valSlice = argBuf.asSlice(kLen, vLen);
             int rc = RdmaEngineNative.cmdSet(engHandle, argBuf, kLen, valSlice, vLen, 0L, RdmaEngineNative.SET_FLAG_NONE);
             if (rc < 0 && canRetryMidFlight(false) && !RdmaEngineNative.engineIsConnected(engHandle)) {
@@ -449,6 +461,9 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
     }
 
     private boolean setInternal(String key, String value, long pxMs, int flags) {
+        if (pxMs < 0L) {
+            throw new IllegalArgumentException("Expiry millis must be >= 0, got: " + pxMs);
+        }
         beginCall();
         try {
             ensureConnected();
@@ -469,8 +484,8 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 Object res = javaBackend.executeStrings(autoReconnect, false, cmd.toArray(String[]::new));
                 return res != null;
             }
-            int kLen = writeArgString(0, key);
-            int vLen = writeArgString(kLen, value);
+            int kLen = writeArgString(0L, key);
+            int vLen = writeArgString((long) kLen, value);
             MemorySegment valSlice = argBuf.asSlice(kLen, vLen);
             int rc = RdmaEngineNative.cmdSet(engHandle, argBuf, kLen, valSlice, vLen, pxMs, flags);
             if (rc < 0 && canRetryMidFlight(false) && !RdmaEngineNative.engineIsConnected(engHandle)) {
@@ -594,11 +609,12 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             if (javaBackend != null) {
                 return ((Number) javaBackend.executeStrings(autoReconnect, false, "HSET", key, field, value)).longValue();
             }
-            int kLen = writeArgString(0, key);
-            int fLen = writeArgString(kLen, field);
-            int vLen = writeArgString(kLen + fLen, value);
+            int kLen = writeArgString(0L, key);
+            int fLen = writeArgString((long) kLen, field);
+            long valOff = (long) kLen + (long) fLen;
+            int vLen = writeArgString(valOff, value);
             MemorySegment fieldSlice = argBuf.asSlice(kLen, fLen);
-            MemorySegment valSlice = argBuf.asSlice(kLen + fLen, vLen);
+            MemorySegment valSlice = argBuf.asSlice(valOff, vLen);
             int rc = RdmaEngineNative.cmdHset(engHandle, argBuf, kLen, fieldSlice, fLen, valSlice, vLen);
             if (rc < 0 && canRetryMidFlight(false) && !RdmaEngineNative.engineIsConnected(engHandle)) {
                 reconnect();
@@ -621,8 +637,8 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 Object res = javaBackend.executeStrings(autoReconnect, true, "HGET", key, field);
                 return res == null ? null : res.toString();
             }
-            int kLen = writeArgString(0, key);
-            int fLen = writeArgString(kLen, field);
+            int kLen = writeArgString(0L, key);
+            int fLen = writeArgString((long) kLen, field);
             MemorySegment fieldSlice = argBuf.asSlice(kLen, fLen);
             int rc = RdmaEngineNative.cmdHget(engHandle, argBuf, kLen, fieldSlice, fLen, outPtr, outLen);
             if (rc < 0 && canRetryMidFlight(true) && !RdmaEngineNative.engineIsConnected(engHandle)) {
@@ -911,7 +927,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             boolean isTxEnd = "EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper);
             ensureArgvCapacity(args.length);
 
-            int offset = 0;
+            long offset = 0L;
             for (int i = 0; i < args.length; i++) {
                 int len = writeArgString(offset, args[i]);
                 argvPtrs.setAtIndex(ValueLayout.ADDRESS, i, argBuf.asSlice(offset, len));
@@ -947,7 +963,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             boolean isTxEnd = "EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper);
             ensureArgvCapacity(args.length);
 
-            int offset = 0;
+            long offset = 0L;
             for (int i = 0; i < args.length; i++) {
                 int len = writeArgBytes(offset, args[i]);
                 argvPtrs.setAtIndex(ValueLayout.ADDRESS, i, argBuf.asSlice(offset, len));
@@ -1068,7 +1084,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 return;
             }
             ensureArgvCapacity(args.length);
-            int offset = 0;
+            long offset = 0L;
             for (int i = 0; i < args.length; i++) {
                 int len = writeArgString(offset, args[i]);
                 argvPtrs.setAtIndex(ValueLayout.ADDRESS, i, argBuf.asSlice(offset, len));
@@ -1108,8 +1124,8 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
                 javaBackend.batchAdd("SET", key, value);
                 return;
             }
-            int kLen = writeArgString(0, key);
-            int vLen = writeArgString(kLen, value);
+            int kLen = writeArgString(0L, key);
+            int vLen = writeArgString((long) kLen, value);
             int rc = RdmaEngineNative.batchAddSet(engHandle, argBuf, kLen, argBuf.asSlice(kLen, vLen), vLen);
             if (rc != RdmaNative.OK) {
                 throw new RdmaException("batchAddSet failed: " + RdmaEngineNative.engineLastError(engHandle));
@@ -1156,17 +1172,28 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         }
     }
 
-    int batchExecAndDiscard(long gen) {
+    int batchExecAndDiscard(int expectedCount, long gen) {
         beginCall();
         try {
             assertBatchGeneration(gen);
             batchGeneration++;
+            if (expectedCount == 0) {
+                return 0;
+            }
             if (javaBackend != null) {
-                return javaBackend.batchExecAndDiscard();
+                int count = javaBackend.batchExecAndDiscard();
+                if (count != expectedCount) {
+                    throw new RdmaException(
+                            "batchExec reply count mismatch: expected " + expectedCount + ", got " + count);
+                }
+                return count;
             }
             int count = RdmaEngineNative.batchExec(engHandle, MemorySegment.NULL, 0);
             if (count < 0) {
                 throw new RdmaException("batchExec failed: " + RdmaEngineNative.engineLastError(engHandle));
+            }
+            if (count != expectedCount) {
+                throw new RdmaException("batchExec reply count mismatch: expected " + expectedCount + ", got " + count);
             }
             return count;
         } finally {
@@ -1179,22 +1206,20 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
      * =====================================================================
      */
 
-    private int writeArgString(int offset, String s) {
-        int len = s.length();
-        int utf8Len = RdmaRespCodec.utf8Length(s);
-        ensureArgBufCapacity(offset + utf8Len);
-        if (utf8Len == len) {
+    private static final long MAX_ARG_BUF_BYTES = 512L * 1024L * 1024L;
+
+    private int writeArgString(long offset, String s) {
+        if (RdmaRespCodec.isAscii(s)) {
+            int len = s.length();
+            ensureArgBufCapacity(offset + len);
             for (int i = 0; i < len; i++) {
                 argBuf.set(ValueLayout.JAVA_BYTE, offset + i, (byte) s.charAt(i));
             }
-        } else {
-            byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
-            MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
+            return len;
         }
-        return utf8Len;
-    }
-
-    private int writeArgBytes(int offset, byte[] bytes) {
+        // SE-1: always copy and return the exact UTF-8 byte length produced by getBytes()
+        // so unpaired surrogates ('?') never cause stale off-heap bytes to be sent.
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         ensureArgBufCapacity(offset + bytes.length);
         if (bytes.length > 0) {
             MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
@@ -1202,9 +1227,22 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         return bytes.length;
     }
 
-    private void ensureArgBufCapacity(int needed) {
+    private int writeArgBytes(long offset, byte[] bytes) {
+        ensureArgBufCapacity(offset + bytes.length);
+        if (bytes.length > 0) {
+            MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
+        }
+        return bytes.length;
+    }
+
+    private void ensureArgBufCapacity(long needed) {
+        if (needed < 0L || needed > MAX_ARG_BUF_BYTES) {
+            throw new IllegalArgumentException(
+                    "Command arguments exceed maximum allowed buffer size (" + MAX_ARG_BUF_BYTES + " bytes)");
+        }
         if (argBuf.byteSize() < needed) {
-            long ncap = Math.max((long) needed, argBuf.byteSize() * 2);
+            long doubled = argBuf.byteSize() > (MAX_ARG_BUF_BYTES / 2L) ? MAX_ARG_BUF_BYTES : argBuf.byteSize() * 2L;
+            long ncap = Math.max(needed, doubled);
             MemorySegment grown = scratchArena.allocate(ncap);
             MemorySegment.copy(argBuf, 0, grown, 0, argBuf.byteSize());
             argBuf = grown;

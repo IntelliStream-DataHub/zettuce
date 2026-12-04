@@ -3,9 +3,9 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 
 use crate::connection::Connection;
-use crate::error::{Error, Result};
+use crate::error::{checked_arg_len, Error, Result};
 use crate::ffi;
-use crate::options::RdmaOptions;
+use crate::options::{RdmaOptions, Transport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PubSubKind {
@@ -54,11 +54,12 @@ impl PubSub {
 
     pub fn subscribe(&mut self, channel: &str) -> Result<()> {
         let cb = channel.as_bytes();
+        let clen = checked_arg_len(cb.len())?;
         let rc = unsafe {
             ffi::valkey_rdma_pubsub_subscribe(
                 self.conn.raw_engine(),
                 cb.as_ptr() as *const c_void,
-                cb.len() as u32,
+                clen,
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
@@ -69,11 +70,12 @@ impl PubSub {
 
     pub fn psubscribe(&mut self, pattern: &str) -> Result<()> {
         let pb = pattern.as_bytes();
+        let plen = checked_arg_len(pb.len())?;
         let rc = unsafe {
             ffi::valkey_rdma_pubsub_psubscribe(
                 self.conn.raw_engine(),
                 pb.as_ptr() as *const c_void,
-                pb.len() as u32,
+                plen,
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
@@ -84,11 +86,12 @@ impl PubSub {
 
     pub fn unsubscribe(&mut self, channel: &str) -> Result<()> {
         let cb = channel.as_bytes();
+        let clen = checked_arg_len(cb.len())?;
         let rc = unsafe {
             ffi::valkey_rdma_pubsub_unsubscribe(
                 self.conn.raw_engine(),
                 cb.as_ptr() as *const c_void,
-                cb.len() as u32,
+                clen,
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
@@ -99,11 +102,12 @@ impl PubSub {
 
     pub fn ssubscribe(&mut self, shard_channel: &str) -> Result<()> {
         let cb = shard_channel.as_bytes();
+        let clen = checked_arg_len(cb.len())?;
         let rc = unsafe {
             ffi::valkey_rdma_pubsub_ssubscribe(
                 self.conn.raw_engine(),
                 cb.as_ptr() as *const c_void,
-                cb.len() as u32,
+                clen,
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
@@ -114,11 +118,12 @@ impl PubSub {
 
     pub fn sunsubscribe(&mut self, shard_channel: &str) -> Result<()> {
         let cb = shard_channel.as_bytes();
+        let clen = checked_arg_len(cb.len())?;
         let rc = unsafe {
             ffi::valkey_rdma_pubsub_sunsubscribe(
                 self.conn.raw_engine(),
                 cb.as_ptr() as *const c_void,
-                cb.len() as u32,
+                clen,
             )
         };
         if rc != ffi::VALKEY_RDMA_FFM_OK {
@@ -129,14 +134,16 @@ impl PubSub {
 
     pub fn publish(&mut self, channel: &str, payload: &[u8]) -> Result<i64> {
         let cb = channel.as_bytes();
+        let clen = checked_arg_len(cb.len())?;
+        let plen = checked_arg_len(payload.len())?;
         let mut receivers: i64 = 0;
         let rc = unsafe {
             ffi::valkey_rdma_pubsub_publish(
                 self.conn.raw_engine(),
                 cb.as_ptr() as *const c_void,
-                cb.len() as u32,
+                clen,
                 payload.as_ptr() as *const c_void,
-                payload.len() as u32,
+                plen,
                 &mut receivers,
             )
         };
@@ -148,14 +155,16 @@ impl PubSub {
 
     pub fn spublish(&mut self, shard_channel: &str, payload: &[u8]) -> Result<i64> {
         let cb = shard_channel.as_bytes();
+        let clen = checked_arg_len(cb.len())?;
+        let plen = checked_arg_len(payload.len())?;
         let mut receivers: i64 = 0;
         let rc = unsafe {
             ffi::valkey_rdma_pubsub_spublish(
                 self.conn.raw_engine(),
                 cb.as_ptr() as *const c_void,
-                cb.len() as u32,
+                clen,
                 payload.as_ptr() as *const c_void,
-                payload.len() as u32,
+                plen,
                 &mut receivers,
             )
         };
@@ -243,20 +252,57 @@ impl Sentinel {
         master_name: &str,
         timeout_ms: i32,
     ) -> Result<HostPort> {
+        Self::resolve_master_with_auth(
+            sentinel_host,
+            sentinel_port,
+            master_name,
+            timeout_ms,
+            Transport::Auto,
+            None,
+            None,
+        )
+    }
+
+    pub fn resolve_master_with_auth(
+        sentinel_host: &str,
+        sentinel_port: u16,
+        master_name: &str,
+        timeout_ms: i32,
+        transport: Transport,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<HostPort> {
         let c_host =
             CString::new(sentinel_host).map_err(|_| Error::InvalidArg("invalid host".into()))?;
         let c_name = CString::new(master_name)
             .map_err(|_| Error::InvalidArg("invalid master_name".into()))?;
+        let c_user = match username {
+            Some(u) if !u.is_empty() => Some(
+                CString::new(u)
+                    .map_err(|_| Error::InvalidArg("sentinel username contains NUL".into()))?,
+            ),
+            _ => None,
+        };
+        let c_pass = match password {
+            Some(p) if !p.is_empty() => Some(
+                CString::new(p)
+                    .map_err(|_| Error::InvalidArg("sentinel password contains NUL".into()))?,
+            ),
+            _ => None,
+        };
         let mut out_host = [0u8; 128];
         let mut out_port: i32 = 0;
         let mut err_buf = [0u8; 256];
 
         let rc = unsafe {
-            ffi::valkey_rdma_sentinel_get_master(
+            ffi::valkey_rdma_sentinel_get_master_ex(
                 c_host.as_ptr(),
                 sentinel_port as i32,
                 c_name.as_ptr(),
                 timeout_ms,
+                transport.as_c_int(),
+                c_user.as_ref().map_or(std::ptr::null(), |u| u.as_ptr()),
+                c_pass.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
                 out_host.as_mut_ptr() as *mut c_char,
                 out_host.len() as u32,
                 &mut out_port,
@@ -284,12 +330,34 @@ impl Sentinel {
         master_name: &str,
         options: RdmaOptions,
     ) -> Result<Connection> {
+        Self::connect_master_with_auth(sentinels, master_name, options, None, None)
+    }
+
+    pub fn connect_master_with_auth(
+        sentinels: &[(&str, u16)],
+        master_name: &str,
+        options: RdmaOptions,
+        sentinel_username: Option<&str>,
+        sentinel_password: Option<&str>,
+    ) -> Result<Connection> {
         if sentinels.is_empty() {
             return Err(Error::InvalidArg("sentinels list must not be empty".into()));
         }
+        let sentinel_transport = match options.transport {
+            Transport::Rdma => Transport::Auto,
+            other => other,
+        };
         let mut last_err = Error::Rdma("no sentinels available".into());
         for &(host, port) in sentinels {
-            match Self::resolve_master(host, port, master_name, options.connect_timeout_ms) {
+            match Self::resolve_master_with_auth(
+                host,
+                port,
+                master_name,
+                options.connect_timeout_ms,
+                sentinel_transport,
+                sentinel_username,
+                sentinel_password,
+            ) {
                 Ok(master) => return Connection::connect(&master.host, master.port, options),
                 Err(e) => last_err = e,
             }

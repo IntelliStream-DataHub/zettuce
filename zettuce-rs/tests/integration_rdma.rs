@@ -9,7 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use zettuce::{
-    key_slot, Client, ClusterClient, PubSub, PubSubKind, RdmaOptions, Sentinel, Value,
+    key_slot, Client, ClusterClient, Error, PubSub, PubSubKind, RdmaOptions, Sentinel, Transport,
+    Value,
 };
 
 struct MockServer {
@@ -326,6 +327,117 @@ fn phase4_abandoned_batch_drop_lc4() {
     b2.ping().unwrap();
     let replies = b2.execute().unwrap();
     assert_eq!(replies, vec![Value::Bytes(b"PONG".to_vec())]);
+}
+
+#[test]
+fn phase5_security_se4_se6() {
+    let (_srv, port) = start_fake_resp_server();
+
+    // SE-6: Password must be redacted in Debug output for RdmaOptions and Client.
+    let secret = "s3cr3t-p@ssword-do-not-log";
+    let opts = RdmaOptions::tcp().auth(Some("alice".into()), secret);
+    let opts_dbg = format!("{opts:?}");
+    assert!(
+        !opts_dbg.contains(secret),
+        "RdmaOptions Debug leaked password: {opts_dbg}"
+    );
+    assert!(
+        opts_dbg.contains("[REDACTED]"),
+        "RdmaOptions Debug missing [REDACTED]: {opts_dbg}"
+    );
+    let client = Client::with_options("127.0.0.1", port, opts.clone());
+    let client_dbg = format!("{client:?}");
+    assert!(
+        !client_dbg.contains(secret),
+        "Client Debug leaked password: {client_dbg}"
+    );
+    assert!(client_dbg.contains("[REDACTED]"));
+
+    // SE-6: NUL byte in credentials must return Error::InvalidArg (no panic, no silent unauth).
+    let nul_pass = RdmaOptions::tcp().auth(Some("alice".into()), "abc\0def");
+    assert!(matches!(
+        Client::with_options("127.0.0.1", port, nul_pass.clone()).connect(),
+        Err(Error::InvalidArg(_))
+    ));
+    assert!(matches!(
+        ClusterClient::connect_with_options("127.0.0.1", port, nul_pass),
+        Err(Error::InvalidArg(_))
+    ));
+    let nul_user = RdmaOptions::tcp().auth(Some("al\0ice".into()), "secret");
+    assert!(matches!(
+        Client::with_options("127.0.0.1", port, nul_user.clone()).connect(),
+        Err(Error::InvalidArg(_))
+    ));
+    assert!(matches!(
+        ClusterClient::connect_with_options("127.0.0.1", port, nul_user),
+        Err(Error::InvalidArg(_))
+    ));
+
+    // SE-4: Reject 0, negative, and overflowing expiries without storing the key.
+    let mut conn = Client::with_options("127.0.0.1", port, RdmaOptions::tcp())
+        .connect()
+        .unwrap();
+    for bad_sec in [0i64, -1, i64::MIN, i64::MAX / 2] {
+        assert!(
+            matches!(conn.set_ex("se4:rs_ex", bad_sec, "nope"), Err(Error::InvalidArg(_))),
+            "set_ex({bad_sec}) should fail with InvalidArg"
+        );
+    }
+    for bad_ms in [0i64, -1, i64::MIN] {
+        assert!(
+            matches!(conn.set_px("se4:rs_px", bad_ms, "nope"), Err(Error::InvalidArg(_))),
+            "set_px({bad_ms}) should fail with InvalidArg"
+        );
+    }
+    assert_eq!(conn.get("se4:rs_ex").unwrap(), None);
+    assert_eq!(conn.get("se4:rs_px").unwrap(), None);
+    conn.set_px("se4:rs_good", 60_000, "ok").unwrap();
+    assert!(conn.ttl("se4:rs_good").unwrap() > 0);
+
+    // SE-6: Sentinel authentication via resolve_master_with_auth and connect_master_with_auth.
+    let (_sent_srv, sent_port) = start_fake_resp_server();
+    {
+        let mut sctl = Client::with_options("127.0.0.1", sent_port, RdmaOptions::tcp())
+            .connect()
+            .unwrap();
+        let port_s = port.to_string();
+        sctl.execute(&["FAKE", "SET_SENTINEL_MASTER", "mymaster", "127.0.0.1", &port_s])
+            .unwrap();
+        sctl.execute(&["FAKE", "REQUIRE_AUTH", "suser", "spass"])
+            .unwrap();
+    }
+    assert!(Sentinel::resolve_master_with_auth(
+        "127.0.0.1",
+        sent_port,
+        "mymaster",
+        2000,
+        Transport::Tcp,
+        None,
+        None,
+    )
+    .is_err());
+    let hp = Sentinel::resolve_master_with_auth(
+        "127.0.0.1",
+        sent_port,
+        "mymaster",
+        2000,
+        Transport::Tcp,
+        Some("suser"),
+        Some("spass"),
+    )
+    .unwrap();
+    assert_eq!(hp.host, "127.0.0.1");
+    assert_eq!(hp.port, port);
+
+    let mut mc = Sentinel::connect_master_with_auth(
+        &[("127.0.0.1", sent_port)],
+        "mymaster",
+        RdmaOptions::tcp(),
+        Some("suser"),
+        Some("spass"),
+    )
+    .unwrap();
+    mc.ping().unwrap();
 }
 
 #[test]

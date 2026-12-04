@@ -358,17 +358,7 @@ public final class RdmaNative {
             }
         }
 
-        // 2. Local build tree (dev/test convenience)
-        Path localBuild = Path.of("zettuce-c", "build", LIB_NAME).toAbsolutePath();
-        if (Files.isRegularFile(localBuild)) {
-            return SymbolLookup.libraryLookup(localBuild, Arena.global());
-        }
-        Path siblingBuild = Path.of("..", "zettuce-c", "build", LIB_NAME).toAbsolutePath();
-        if (Files.isRegularFile(siblingBuild)) {
-            return SymbolLookup.libraryLookup(siblingBuild, Arena.global());
-        }
-
-        // 3. Bundled classpath resource
+        // 2. Bundled classpath resource (SE-2: never load from CWD-relative paths)
         String arch = normalizeArch(System.getProperty("os.arch", "x86_64"));
         String resourcePath = "/META-INF/native/linux-" + arch + "/" + LIB_NAME;
         try (InputStream is = RdmaNative.class.getResourceAsStream(resourcePath)) {
@@ -380,7 +370,7 @@ public final class RdmaNative {
             }
         }
 
-        // 4. Standard system library path
+        // 3. Standard system library path
         return SymbolLookup.libraryLookup(LIB_NAME, Arena.global());
     }
 

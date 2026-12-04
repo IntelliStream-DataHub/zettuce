@@ -53,7 +53,7 @@ impl RetryPolicy {
 }
 
 /// Connection, session-replay, transport, and retry tuning parameters.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RdmaOptions {
     pub src_addr: Option<String>,
     pub rx_buffer_size: u32,
@@ -73,6 +73,31 @@ pub struct RdmaOptions {
     pub max_retries: i32,
     pub base_backoff_ms: i32,
     pub rdma_port_offset: i32,
+}
+
+impl std::fmt::Debug for RdmaOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RdmaOptions")
+            .field("src_addr", &self.src_addr)
+            .field("rx_buffer_size", &self.rx_buffer_size)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .field("busy_poll", &self.busy_poll)
+            .field("spin_micros", &self.spin_micros)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("transport", &self.transport)
+            .field("tcp_fallback_port", &self.tcp_fallback_port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("database", &self.database)
+            .field("resp_version", &self.resp_version)
+            .field("client_name", &self.client_name)
+            .field("retry_policy", &self.retry_policy)
+            .field("max_retries", &self.max_retries)
+            .field("base_backoff_ms", &self.base_backoff_ms)
+            .field("rdma_port_offset", &self.rdma_port_offset)
+            .finish()
+    }
 }
 
 impl Default for RdmaOptions {

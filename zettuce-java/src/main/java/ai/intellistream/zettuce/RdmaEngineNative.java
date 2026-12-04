@@ -251,6 +251,8 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_SENTINEL_GET_MASTER;
 
+    private static final MethodHandle MH_SENTINEL_GET_MASTER_EX;
+
     static {
         SymbolLookup lookup = RdmaNative.symbolLookup();
         Linker linker = Linker.nativeLinker();
@@ -392,6 +394,11 @@ public final class RdmaEngineNative {
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_SENTINEL_GET_MASTER_EX = bind(linker, lookup, "valkey_rdma_sentinel_get_master_ex",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     }
 
     private RdmaEngineNative() {
@@ -401,6 +408,13 @@ public final class RdmaEngineNative {
             Linker.Option... opts) {
         MemorySegment sym = lookup.find(name).orElseThrow(() -> new UnsatisfiedLinkError("Missing C engine symbol: " + name));
         return linker.downcallHandle(sym, desc, opts);
+    }
+
+    private static MemorySegment allocateCStringNoNul(Arena arena, String value, String fieldName) {
+        if (value.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException(fieldName + " must not contain NUL bytes");
+        }
+        return arena.allocateFrom(value);
     }
 
     public static MemorySegment engineConnect(String host, int port, RdmaConnectionOptions opts) {
@@ -417,8 +431,19 @@ public final class RdmaEngineNative {
             }
         }
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment h = arena.allocateFrom(host);
-            MemorySegment src = opts.getSourceAddress() != null ? arena.allocateFrom(opts.getSourceAddress())
+            MemorySegment h = allocateCStringNoNul(arena, host, "host");
+            MemorySegment src = opts.getSourceAddress() != null
+                    ? allocateCStringNoNul(arena, opts.getSourceAddress(), "sourceAddress")
+                    : MemorySegment.NULL;
+            // Validate session C strings before opening a socket (SE-6).
+            MemorySegment u = (opts.getUsername() != null && opts.getPassword() != null && !opts.getPassword().isEmpty())
+                    ? allocateCStringNoNul(arena, opts.getUsername(), "username")
+                    : MemorySegment.NULL;
+            MemorySegment p = (opts.getPassword() != null && !opts.getPassword().isEmpty())
+                    ? allocateCStringNoNul(arena, opts.getPassword(), "password")
+                    : MemorySegment.NULL;
+            MemorySegment cn = (opts.getClientName() != null && !opts.getClientName().isEmpty())
+                    ? allocateCStringNoNul(arena, opts.getClientName(), "clientName")
                     : MemorySegment.NULL;
             MemorySegment err = arena.allocate(256);
             MemorySegment eng = (MemorySegment) MH_ENG_CONNECT_EX.invokeExact(h, effectivePort, src, opts.getRxBufferSize(),
@@ -434,16 +459,13 @@ public final class RdmaEngineNative {
                 if (opts.getRespVersion() == 3) {
                     ignored = (int) MH_ENG_SET_RESP.invokeExact(eng, 3);
                 }
-                if (opts.getPassword() != null && !opts.getPassword().isEmpty()) {
-                    MemorySegment u = opts.getUsername() != null ? arena.allocateFrom(opts.getUsername()) : MemorySegment.NULL;
-                    MemorySegment p = arena.allocateFrom(opts.getPassword());
+                if (!p.equals(MemorySegment.NULL)) {
                     ignored = (int) MH_ENG_SET_AUTH.invokeExact(eng, u, p);
                 }
                 if (opts.getDatabase() > 0) {
                     ignored = (int) MH_ENG_SET_DB.invokeExact(eng, opts.getDatabase());
                 }
-                if (opts.getClientName() != null && !opts.getClientName().isEmpty()) {
-                    MemorySegment cn = arena.allocateFrom(opts.getClientName());
+                if (!cn.equals(MemorySegment.NULL)) {
                     ignored = (int) MH_ENG_SET_NAME.invokeExact(eng, cn);
                 }
                 if (ignored < 0) {
@@ -454,7 +476,7 @@ public final class RdmaEngineNative {
                 throw cfgErr;
             }
             return eng;
-        } catch (RdmaException e) {
+        } catch (IllegalArgumentException | RdmaException e) {
             throw e;
         } catch (Throwable t) {
             throw new RdmaException("Zettuce engine connect error", t);
@@ -744,9 +766,13 @@ public final class RdmaEngineNative {
 
     public static MemorySegment clusterConnectSeeds(String seedEndpoints, RdmaConnectionOptions opts) {
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment seeds = arena.allocateFrom(seedEndpoints);
-            MemorySegment user = opts.getUsername() != null ? arena.allocateFrom(opts.getUsername()) : MemorySegment.NULL;
-            MemorySegment pass = opts.getPassword() != null ? arena.allocateFrom(opts.getPassword()) : MemorySegment.NULL;
+            MemorySegment seeds = allocateCStringNoNul(arena, seedEndpoints, "seedEndpoints");
+            MemorySegment user = opts.getUsername() != null
+                    ? allocateCStringNoNul(arena, opts.getUsername(), "username")
+                    : MemorySegment.NULL;
+            MemorySegment pass = opts.getPassword() != null
+                    ? allocateCStringNoNul(arena, opts.getPassword(), "password")
+                    : MemorySegment.NULL;
             MemorySegment err = arena.allocate(256);
             MemorySegment cl = (MemorySegment) MH_CLUSTER_CONNECT_EX.invokeExact(seeds, opts.getRxBufferSize(),
                     Math.toIntExact(opts.getConnectTimeout().toMillis()), Math.toIntExact(opts.getIoTimeout().toMillis()),
@@ -761,7 +787,7 @@ public final class RdmaEngineNative {
                 throw new RdmaException("Zettuce cluster setRetryPolicy failed");
             }
             return cl;
-        } catch (RdmaException e) {
+        } catch (IllegalArgumentException | RdmaException e) {
             throw e;
         } catch (Throwable t) {
             throw new RdmaException("Zettuce cluster connect error", t);
@@ -977,12 +1003,35 @@ public final class RdmaEngineNative {
     public static int sentinelGetMaster(String host, int port, String masterName, int timeoutMs, MemorySegment outHost,
             int outHostLen, MemorySegment outPort, MemorySegment errBuf, int errBufLen) {
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment h = arena.allocateFrom(host);
-            MemorySegment m = arena.allocateFrom(masterName);
+            MemorySegment h = allocateCStringNoNul(arena, host, "host");
+            MemorySegment m = allocateCStringNoNul(arena, masterName, "masterName");
             return (int) MH_SENTINEL_GET_MASTER.invokeExact(h, port, m, timeoutMs, outHost, outHostLen, outPort, errBuf,
                     errBufLen);
+        } catch (IllegalArgumentException e) {
+            throw e;
         } catch (Throwable t) {
             throw new RdmaException("sentinelGetMaster error", t);
+        }
+    }
+
+    public static int sentinelGetMasterEx(String host, int port, String masterName, int timeoutMs, int transport,
+            String username, String password, MemorySegment outHost, int outHostLen, MemorySegment outPort,
+            MemorySegment errBuf, int errBufLen) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment h = allocateCStringNoNul(arena, host, "host");
+            MemorySegment m = allocateCStringNoNul(arena, masterName, "masterName");
+            MemorySegment u = (username != null && !username.isEmpty())
+                    ? allocateCStringNoNul(arena, username, "username")
+                    : MemorySegment.NULL;
+            MemorySegment p = (password != null && !password.isEmpty())
+                    ? allocateCStringNoNul(arena, password, "password")
+                    : MemorySegment.NULL;
+            return (int) MH_SENTINEL_GET_MASTER_EX.invokeExact(h, port, m, timeoutMs, transport, u, p, outHost, outHostLen,
+                    outPort, errBuf, errBufLen);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RdmaException("sentinelGetMasterEx error", t);
         }
     }
 

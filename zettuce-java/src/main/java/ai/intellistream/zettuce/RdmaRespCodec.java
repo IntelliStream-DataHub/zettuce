@@ -50,11 +50,14 @@ public final class RdmaRespCodec {
      * Compute exact encoded byte length of a RESP array command with UTF-8 string arguments.
      */
     public static int encodedLength(byte[]... args) {
-        int total = 1 + intStringLen(args.length) + 2; // *<argc>\r\n
+        long total = 1L + intStringLen(args.length) + 2L; // *<argc>\r\n
         for (byte[] arg : args) {
-            total += 1 + intStringLen(arg.length) + 2 + arg.length + 2; // $<len>\r\n<bytes>\r\n
+            total += 1L + intStringLen(arg.length) + 2L + arg.length + 2L; // $<len>\r\n<bytes>\r\n
+            if (total > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Encoded RESP command exceeds maximum integer length");
+            }
         }
-        return total;
+        return (int) total;
     }
 
     /**
@@ -88,12 +91,15 @@ public final class RdmaRespCodec {
      * Compute exact encoded byte length of a 1-arg, 2-arg, or 3-arg ASCII/UTF-8 String command.
      */
     public static int encodedStringCommandLength(String... args) {
-        int total = 1 + intStringLen(args.length) + 2;
+        long total = 1L + intStringLen(args.length) + 2L;
         for (String arg : args) {
             int utf8Len = utf8Length(arg);
-            total += 1 + intStringLen(utf8Len) + 2 + utf8Len + 2;
+            total += 1L + intStringLen(utf8Len) + 2L + utf8Len + 2L;
+            if (total > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Encoded RESP command exceeds maximum integer length");
+            }
         }
-        return total;
+        return (int) total;
     }
 
     /**
@@ -137,20 +143,27 @@ public final class RdmaRespCodec {
 
     private static long writeBulkString(MemorySegment dst, long pos, String s) {
         int len = s.length();
-        int utf8Len = utf8Length(s);
-        dst.set(ValueLayout.JAVA_BYTE, pos++, (byte) '$');
-        pos = writePositiveInt(dst, pos, utf8Len);
-        dst.set(ValueLayout.JAVA_BYTE, pos++, CR);
-        dst.set(ValueLayout.JAVA_BYTE, pos++, LF);
-        if (utf8Len == len) {
+        if (isAscii(s)) {
             // Fast path: pure ASCII — zero heap allocation
+            dst.set(ValueLayout.JAVA_BYTE, pos++, (byte) '$');
+            pos = writePositiveInt(dst, pos, len);
+            dst.set(ValueLayout.JAVA_BYTE, pos++, CR);
+            dst.set(ValueLayout.JAVA_BYTE, pos++, LF);
             for (int i = 0; i < len; i++) {
                 dst.set(ValueLayout.JAVA_BYTE, pos++, (byte) s.charAt(i));
             }
         } else {
+            // SE-1: always write the exact byte count produced by UTF-8 encoding
+            // (including unpaired surrogates, which UTF-8 encodes as 1-byte '?').
             byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
-            MemorySegment.copy(bytes, 0, dst, ValueLayout.JAVA_BYTE, pos, bytes.length);
-            pos += bytes.length;
+            dst.set(ValueLayout.JAVA_BYTE, pos++, (byte) '$');
+            pos = writePositiveInt(dst, pos, bytes.length);
+            dst.set(ValueLayout.JAVA_BYTE, pos++, CR);
+            dst.set(ValueLayout.JAVA_BYTE, pos++, LF);
+            if (bytes.length > 0) {
+                MemorySegment.copy(bytes, 0, dst, ValueLayout.JAVA_BYTE, pos, bytes.length);
+                pos += bytes.length;
+            }
         }
         dst.set(ValueLayout.JAVA_BYTE, pos++, CR);
         dst.set(ValueLayout.JAVA_BYTE, pos++, LF);
@@ -482,9 +495,19 @@ public final class RdmaRespCodec {
         return new String(bytes, StandardCharsets.UTF_8);
     }
 
+    static boolean isAscii(String s) {
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            if (s.charAt(i) >= 0x80) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static int utf8Length(String s) {
         int len = s.length();
-        int utf8Len = len;
+        long utf8Len = len;
         for (int i = 0; i < len; i++) {
             char c = s.charAt(i);
             if (c >= 0x80) {
@@ -492,23 +515,29 @@ public final class RdmaRespCodec {
                 break;
             }
         }
-        return utf8Len;
+        if (utf8Len > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("UTF-8 encoded string exceeds maximum integer length");
+        }
+        return (int) utf8Len;
     }
 
-    private static int utf8ExtraBytes(String s, int start) {
-        int extra = 0;
+    private static long utf8ExtraBytes(String s, int start) {
+        long extra = 0L;
         int len = s.length();
         for (int i = start; i < len; i++) {
             char c = s.charAt(i);
             if (c < 0x80) {
                 continue;
             } else if (c < 0x800) {
-                extra += 1;
+                extra += 1L;
             } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
-                extra += 2; // 2 chars -> 4 UTF-8 bytes (+2)
+                extra += 2L; // 2 chars -> 4 UTF-8 bytes (+2)
                 i++;
+            } else if (Character.isSurrogate(c)) {
+                // SE-1: StandardCharsets.UTF_8 replaces unpaired surrogates with '?' (1 byte -> +0 extra).
+                continue;
             } else {
-                extra += 2;
+                extra += 2L;
             }
         }
         return extra;

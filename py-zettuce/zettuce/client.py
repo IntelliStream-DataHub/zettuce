@@ -5,7 +5,8 @@ Synchronous Valkey-over-RDMA client, C-side batching, thread-safe pool, Cluster,
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+import math
 from queue import Empty, LifoQueue
 from threading import Lock
 import time
@@ -37,6 +38,50 @@ def key_slot(key: BytesOrStr) -> int:
     return int(_ext.key_slot(key))
 
 
+_MAX_INT64 = (1 << 63) - 1
+
+
+def _resolve_expiry_px_ms(
+    ex: Optional[Union[int, float]],
+    px: Optional[Union[int, float]],
+) -> int:
+    """Validate optional ex/px expiry arguments and convert to positive int64 milliseconds (SE-4)."""
+    if ex is not None and px is not None:
+        raise ValueError("Cannot specify both ex and px")
+    if px is not None:
+        if isinstance(px, bool) or not isinstance(px, (int, float)):
+            raise TypeError("px must be an int or float")
+        if isinstance(px, float):
+            if math.isnan(px) or math.isinf(px) or px <= 0:
+                raise ValueError(f"px must be a finite positive number, got {px!r}")
+            px_ms = max(1, round(px))
+        else:
+            if px <= 0:
+                raise ValueError(f"px must be > 0, got {px!r}")
+            px_ms = px
+        if px_ms > _MAX_INT64:
+            raise ValueError(f"px overflows 64-bit milliseconds: {px!r}")
+        return px_ms
+    if ex is not None:
+        if isinstance(ex, bool) or not isinstance(ex, (int, float)):
+            raise TypeError("ex must be an int or float")
+        if isinstance(ex, float):
+            if math.isnan(ex) or math.isinf(ex) or ex <= 0:
+                raise ValueError(f"ex must be a finite positive number, got {ex!r}")
+            ms_float = ex * 1000.0
+            if math.isinf(ms_float) or ms_float > float(_MAX_INT64):
+                raise ValueError(f"ex overflows 64-bit milliseconds: {ex!r}")
+            px_ms = max(1, round(ms_float))
+        else:
+            if ex <= 0:
+                raise ValueError(f"ex must be > 0, got {ex!r}")
+            px_ms = ex * 1000
+        if px_ms > _MAX_INT64:
+            raise ValueError(f"ex overflows 64-bit milliseconds: {ex!r}")
+        return px_ms
+    return 0
+
+
 @dataclass(frozen=True)
 class RdmaOptions:
     src_addr: Optional[str] = None
@@ -58,6 +103,16 @@ class RdmaOptions:
     max_retries: int = 2
     base_backoff_ms: int = 5
     rdma_port_offset: int = 0
+
+    def __repr__(self) -> str:
+        parts = []
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if f.name == "password" and val is not None:
+                parts.append("password='[REDACTED]'")
+            else:
+                parts.append(f"{f.name}={val!r}")
+        return f"{type(self).__name__}({', '.join(parts)})"
 
     @classmethod
     def defaults(cls) -> "RdmaOptions":
@@ -271,6 +326,8 @@ class ValkeyRdmaConnection:
                 self.reconnect()
                 return fn(self._eng)
             raise
+        finally:
+            self._interrupted = False
 
     # ------------------------------------------------------------------
     # Fast Single-Call Commands (zero tuple alloc, GIL released in C)
@@ -287,6 +344,8 @@ class ValkeyRdmaConnection:
                 self.reconnect()
                 return _ext.cmd_ping(self._eng)
             raise
+        finally:
+            self._interrupted = False
 
     def echo(self, message: BytesOrStr) -> Any:
         return self.execute("ECHO", message)
@@ -303,6 +362,8 @@ class ValkeyRdmaConnection:
                 self.reconnect()
                 return _ext.cmd_get(self._eng, key, dec)
             raise
+        finally:
+            self._interrupted = False
 
     def get_bytes(self, key: BytesOrStr) -> Optional[bytes]:
         return self.get(key, decode=False)
@@ -312,14 +373,14 @@ class ValkeyRdmaConnection:
         key: BytesOrStr,
         value: BytesOrStr,
         *,
-        ex: Optional[int] = None,
-        px: Optional[int] = None,
+        ex: Optional[Union[int, float]] = None,
+        px: Optional[Union[int, float]] = None,
         nx: bool = False,
         xx: bool = False,
     ) -> bool:
         if self._closed:
             raise RdmaError("Connection is closed")
-        px_ms = int(px) if px is not None else (int(ex) * 1000 if ex is not None else 0)
+        px_ms = _resolve_expiry_px_ms(ex, px)
         flags = _ext.SET_FLAG_NX if nx else (_ext.SET_FLAG_XX if xx else _ext.SET_FLAG_NONE)
         eng = self._ensure_connected()
         try:
@@ -329,6 +390,8 @@ class ValkeyRdmaConnection:
                 self.reconnect()
                 return bool(_ext.cmd_set(self._eng, key, value, px_ms, flags))
             raise
+        finally:
+            self._interrupted = False
 
     def delete(self, *keys: BytesOrStr) -> int:
         if len(keys) == 1:
@@ -508,6 +571,8 @@ class ValkeyRdmaConnection:
                 self.reconnect()
                 return int(_ext.batch_ping_exec(self._eng, int(count)))
             raise
+        finally:
+            self._interrupted = False
 
     def close(self) -> None:
         if not self._closed:
@@ -596,6 +661,8 @@ class ValkeyRdmaBatch:
         except Exception:
             self._conn._reset_batch_quietly()
             raise
+        finally:
+            self._conn._interrupted = False
 
     def __enter__(self) -> "ValkeyRdmaBatch":
         return self
@@ -777,12 +844,12 @@ class ValkeyRdmaClusterClient:
         key: BytesOrStr,
         value: BytesOrStr,
         *,
-        ex: Optional[int] = None,
-        px: Optional[int] = None,
+        ex: Optional[Union[int, float]] = None,
+        px: Optional[Union[int, float]] = None,
         nx: bool = False,
         xx: bool = False,
     ) -> bool:
-        px_ms = int(px) if px is not None else (int(ex) * 1000 if ex is not None else 0)
+        px_ms = _resolve_expiry_px_ms(ex, px)
         flags = _ext.SET_FLAG_NX if nx else (_ext.SET_FLAG_XX if xx else _ext.SET_FLAG_NONE)
         return bool(_ext.cluster_set(self._handle, key, value, px_ms, flags))
 
@@ -884,7 +951,7 @@ class ValkeyRdmaPubSub:
 
 
 class ValkeyRdmaSentinel:
-    """C-backed Sentinel master discovery over RDMA."""
+    """C-backed Sentinel master discovery over RDMA/TCP."""
 
     @staticmethod
     def resolve_master(
@@ -892,23 +959,45 @@ class ValkeyRdmaSentinel:
         sentinel_port: int,
         master_name: str,
         timeout_ms: int = 5000,
+        *,
+        transport: int = TRANSPORT_AUTO,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
     ) -> Tuple[str, int]:
-        return _ext.sentinel_get_master(sentinel_host, int(sentinel_port), master_name, int(timeout_ms))
+        return _ext.sentinel_get_master_ex(
+            sentinel_host,
+            int(sentinel_port),
+            master_name,
+            int(timeout_ms),
+            int(transport),
+            username,
+            password,
+        )
 
     @staticmethod
     def connect_master(
         sentinels: Sequence[Tuple[str, int]],
         master_name: str,
         options: Optional[RdmaOptions] = None,
+        *,
+        sentinel_username: Optional[str] = None,
+        sentinel_password: Optional[str] = None,
     ) -> ValkeyRdmaConnection:
         if not sentinels:
             raise ValueError("sentinels must not be empty")
         opts = options or RdmaOptions.defaults()
+        sentinel_transport = TRANSPORT_AUTO if opts.transport == TRANSPORT_RDMA else opts.transport
         last_err: Optional[Exception] = None
         for host, port in sentinels:
             try:
                 m_host, m_port = ValkeyRdmaSentinel.resolve_master(
-                    host, port, master_name, opts.connect_timeout_ms
+                    host,
+                    port,
+                    master_name,
+                    opts.connect_timeout_ms,
+                    transport=sentinel_transport,
+                    username=sentinel_username,
+                    password=sentinel_password,
                 )
                 return ValkeyRdmaConnection(m_host, m_port, opts)
             except Exception as exc:

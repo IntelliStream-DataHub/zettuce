@@ -7,7 +7,7 @@ All four bindings (`zettuce-c`, `zettuce-java`, `zettuce-rs`, `py-zettuce`) shar
 - **`AUTO`** (`VALKEY_TRANSPORT_AUTO = 2`): Attempts RDMA on the primary port first and transparently falls back to TCP on `tcp_fallback_port` (or the same port) if no RDMA HCA/runtime is available.
 
 ## Security & Network Isolation
-- **Wire Encryption**: Valkey-over-RDMA is unencrypted at the verbs layer. Always run RDMA traffic on an isolated RoCE VLAN/fabric, InfiniBand partition, or hardware-offloaded IPsec/PSP fabric.
+- **Wire Encryption (No Built-In TLS Yet)**: **Both** Valkey-over-RDMA and Zettuce's TCP transport send credentials (`AUTH`/`HELLO`) and data in **cleartext** — native TLS over TCP is not yet implemented. Always run RDMA and TCP traffic on an isolated private VLAN/VPC, InfiniBand partition, or encrypted link/tunnel (IPsec, WireGuard, MACsec, or a local TLS sidecar proxy such as `stunnel`/Envoy for untrusted TCP networks). For single-host deployments, prefer Unix domain sockets (`AF_UNIX`) protected by filesystem permissions.
 - **ACL & Session Replay**: Configure `username` + `password`, `database`, `respVersion`, and `clientName` in connection options (or via `AUTH`/`SELECT`/`HELLO 3`/`CLIENT SETNAME`). Zettuce stores session state in C and replays `HELLO` → `AUTH` → `SELECT` → `CLIENT SETNAME` automatically on every `reconnect()` (and zeros password buffers on `close()`).
 
 ## Retry Safety & Transactions

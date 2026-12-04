@@ -64,8 +64,9 @@ public final class ValkeyRdmaBatch {
 
     public int executeAndDiscard() {
         connection.assertBatchGeneration(generation);
+        int n = count;
         count = 0;
-        return connection.batchExecAndDiscard(generation);
+        return connection.batchExecAndDiscard(n, generation);
     }
 
 }
