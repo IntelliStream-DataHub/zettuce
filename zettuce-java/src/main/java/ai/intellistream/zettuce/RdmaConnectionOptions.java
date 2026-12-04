@@ -100,6 +100,10 @@ public final class RdmaConnectionOptions {
 
     private final ReadFrom readFrom;
 
+    private final int connectionsPerNode;
+
+    private final Duration topologyRefreshInterval;
+
     private RdmaConnectionOptions(Builder builder) {
         this.rxBufferSize = builder.rxBufferSize;
         this.connectTimeout = builder.connectTimeout;
@@ -121,6 +125,8 @@ public final class RdmaConnectionOptions {
         this.tlsOptions = builder.tlsOptions;
         this.credentialsProvider = builder.credentialsProvider;
         this.readFrom = builder.readFrom;
+        this.connectionsPerNode = builder.connectionsPerNode;
+        this.topologyRefreshInterval = builder.topologyRefreshInterval;
     }
 
     public static RdmaConnectionOptions defaults() {
@@ -227,6 +233,14 @@ public final class RdmaConnectionOptions {
         return readFrom;
     }
 
+    public int getConnectionsPerNode() {
+        return connectionsPerNode;
+    }
+
+    public Duration getTopologyRefreshInterval() {
+        return topologyRefreshInterval;
+    }
+
     public static final class Builder {
 
         private int rxBufferSize = DEFAULT_RX_BUFFER_SIZE;
@@ -268,6 +282,10 @@ public final class RdmaConnectionOptions {
         private CredentialsProvider credentialsProvider = null;
 
         private ReadFrom readFrom = ReadFrom.MASTER;
+
+        private int connectionsPerNode = 1;
+
+        private Duration topologyRefreshInterval = Duration.ZERO;
 
         private Builder() {
         }
@@ -391,6 +409,23 @@ public final class RdmaConnectionOptions {
         public Builder readFrom(ReadFrom readFrom) {
             Preconditions.notNull(readFrom, "readFrom must not be null");
             this.readFrom = readFrom;
+            return this;
+        }
+
+        /** Configure per-node connection pool size (1..16, default 1) for Valkey Cluster clients. */
+        public Builder connectionsPerNode(int connectionsPerNode) {
+            Preconditions.isTrue(connectionsPerNode >= 1 && connectionsPerNode <= 16,
+                    "connectionsPerNode must be between 1 and 16");
+            this.connectionsPerNode = connectionsPerNode;
+            return this;
+        }
+
+        /** Configure periodic background CLUSTER SLOTS refresh interval (Duration.ZERO disables). */
+        public Builder topologyRefreshInterval(Duration topologyRefreshInterval) {
+            Preconditions.notNull(topologyRefreshInterval, "topologyRefreshInterval must not be null");
+            Preconditions.isTrue(!topologyRefreshInterval.isNegative(),
+                    "topologyRefreshInterval must not be negative");
+            this.topologyRefreshInterval = topologyRefreshInterval;
             return this;
         }
 

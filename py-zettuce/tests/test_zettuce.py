@@ -1214,5 +1214,127 @@ class TestReadFromAndLiveSentinelFailover(unittest.TestCase):
                 self.assertEqual(sp.get("rf:k"), "from-m1")
 
 
+class TestPhase3ClusterScaling(unittest.TestCase):
+    def test_cluster_pool_batch_scatter_gather_and_bg_refresh(self) -> None:
+        import concurrent.futures
+        from fake_resp_server import FakeRespServer, FaultRule
+
+        with FakeRespServer() as srv_a, FakeRespServer() as srv_b, FakeRespServer() as srv_c:
+            ka_list_keys: list[str] = []
+            kb_keys: list[str] = []
+            for i in range(1000):
+                cand = f"pyp3:k:{i}"
+                s = zt.key_slot(cand)
+                if s <= 8191 and len(ka_list_keys) < 3:
+                    ka_list_keys.append(cand)
+                elif s >= 8192 and len(kb_keys) < 2:
+                    kb_keys.append(cand)
+                if len(ka_list_keys) == 3 and len(kb_keys) == 2:
+                    break
+            ka1, ka2, ka_list = ka_list_keys
+            kb1, kb2 = kb_keys
+
+            slots_ab = [(0, 8191, b"127.0.0.1", srv_a.port), (8192, 16383, b"127.0.0.1", srv_b.port)]
+            srv_a.set_cluster_slots(slots_ab)
+            srv_b.set_cluster_slots(slots_ab)
+            srv_c.set_cluster_slots(slots_ab)
+
+            opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, connections_per_node=4)
+            with zt.ValkeyRdmaClusterClient("127.0.0.1", srv_a.port, opts) as cl:
+                self.assertEqual(cl.connections_per_node, 4)
+
+                # CLU-1: Same-shard 2-thread parallelism (GIL released)
+                self.assertTrue(cl.set(ka1, "hotval"))
+                srv_a.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=200, remaining=2))
+                t0 = time.monotonic()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(cl.get, ka1)
+                    f2 = pool.submit(cl.get, ka1)
+                    self.assertEqual(f1.result(), "hotval")
+                    self.assertEqual(f2.result(), "hotval")
+                dt = time.monotonic() - t0
+                self.assertLess(dt, 0.36, f"CLU-1 same-shard GETs serialized: {dt:.3f}s")
+
+                # CLU-3: Cross-slot scatter-gather MSET / MGET
+                cl.mset({ka1: "va1", kb1: "vb1", ka2: "va2", kb2: "vb2"})
+                self.assertEqual(cl.mget([kb2, ka1, "pyp3:missing", kb1, ka2]), ["vb2", "va1", None, "vb1", "va2"])
+
+                # CLU-2: Cluster pipelined batch with WRONGTYPE + mid-batch ASK redirect
+                cl.execute(ka_list, "LPUSH", ka_list, "elem")
+                srv_c.set_db_value(kb1.encode(), b"ask-py-c")
+                srv_b.add_fault(
+                    FaultRule(
+                        kind="redirect",
+                        cmd="GET",
+                        remaining=1,
+                        extra={"err": f"ASK {zt.key_slot(kb1)} 127.0.0.1:{srv_c.port}"},
+                    )
+                )
+                breps = cl.batch().get(ka1).get(kb1).get(ka_list).get(kb2).execute()
+                self.assertEqual(len(breps), 4)
+                self.assertEqual(breps[0], "va1")
+                self.assertEqual(breps[1], "ask-py-c")
+                self.assertIsInstance(breps[2], zt.ValkeyCommandError)
+                self.assertIn("WRONGTYPE", str(breps[2]))
+                self.assertEqual(breps[3], "vb2")
+
+                # CLU-3: Cross-slot delete_multi
+                self.assertEqual(cl.delete_multi([ka1, kb1, ka2, kb2]), 4)
+
+                # Regression: mid-batch MOVED + MULTI rejected + APPLY_AND_DROP INCRBY not replayed
+                srv_c.set_db_value(kb2.encode(), b"moved-py-c")
+                srv_b.add_fault(
+                    FaultRule(
+                        kind="redirect",
+                        cmd="GET",
+                        remaining=1,
+                        extra={"err": f"MOVED {zt.key_slot(kb2)} 127.0.0.1:{srv_c.port}"},
+                    )
+                )
+                self.assertEqual(cl.batch().get(kb2).execute(), ["moved-py-c"])
+
+                with self.assertRaises(zt.RdmaError):
+                    cl.batch().command(ka1, "MULTI").execute()
+
+                srv_a.add_fault(FaultRule(kind="apply_and_drop", cmd="INCRBY", remaining=1))
+                drop_res = cl.batch().incrby(ka2, 1).execute()
+                self.assertEqual(len(drop_res), 1)
+                self.assertIsInstance(drop_res[0], zt.RdmaError)
+                self.assertNotIsInstance(drop_res[0], zt.ValkeyCommandError)
+                self.assertEqual(srv_a.get_db_value(ka2.encode()), b"1")
+
+                # CLU-4: Background topology refresh discovers 3rd shard automatically
+                cl.refresh_slots()
+                self.assertEqual(cl.node_count, 2)
+                slots_abc = [
+                    (0, 5460, b"127.0.0.1", srv_a.port),
+                    (5461, 10922, b"127.0.0.1", srv_b.port),
+                    (10923, 16383, b"127.0.0.1", srv_c.port),
+                ]
+                srv_a.set_cluster_slots(slots_abc)
+                srv_b.set_cluster_slots(slots_abc)
+                cl.set_topology_refresh_ms(80)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and cl.node_count != 3:
+                    time.sleep(0.02)
+                self.assertEqual(cl.node_count, 3)
+                cl.set_topology_refresh_ms(0)
+
+            # Regression: GC of unclosed ClusterClient with bg refresh + credentials_provider must NOT deadlock GIL!
+            import gc
+
+            srv_a.set_require_auth(b"gcpass", b"gcuser")
+            srv_b.set_require_auth(b"gcpass", b"gcuser")
+            gc_opts = zt.RdmaOptions(
+                transport=zt.TRANSPORT_TCP,
+                topology_refresh_ms=50,
+                credentials_provider=lambda: zt.Credentials(username="gcuser", password="gcpass"),
+            )
+            gc_cl = zt.ValkeyRdmaClusterClient("127.0.0.1", srv_a.port, gc_opts)
+            time.sleep(0.12)
+            del gc_cl
+            gc.collect()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -143,6 +143,23 @@ int32_t valkey_rdma_cluster_get_read_from(valkey_rdma_cluster_t *cluster);
  */
 int32_t valkey_rdma_cluster_set_retry_policy(valkey_rdma_cluster_t *cluster, int32_t policy);
 
+/*
+ * valkey_rdma_cluster_set_connections_per_node / get_connections_per_node
+ *      Configure bounded per-node connection pool size (1..16, default 1) so
+ *      concurrent callers hitting the same shard execute in parallel without
+ *      serializing on a single socket/QP. MULTI/WATCH always pin to slot 0.
+ */
+int32_t valkey_rdma_cluster_set_connections_per_node(valkey_rdma_cluster_t *cluster, int32_t count);
+int32_t valkey_rdma_cluster_get_connections_per_node(valkey_rdma_cluster_t *cluster);
+
+/*
+ * valkey_rdma_cluster_set_topology_refresh_ms
+ *      Enable (interval_ms > 0) or disable (interval_ms == 0) periodic
+ *      background CLUSTER SLOTS topology refresh. Coalesces with reactive
+ *      MOVED refreshes via `topo_gen` and stops cleanly on cluster close.
+ */
+int32_t valkey_rdma_cluster_set_topology_refresh_ms(valkey_rdma_cluster_t *cluster, int32_t interval_ms);
+
 /* Return total active cluster node count (masters and replicas). */
 int32_t valkey_rdma_cluster_node_count(valkey_rdma_cluster_t *cluster);
 
@@ -201,6 +218,74 @@ int32_t valkey_rdma_cluster_incrby(valkey_rdma_cluster_t *cluster,
                                    uint32_t key_len,
                                    int64_t delta,
                                    int64_t *out_val);
+
+/*-------------------------------------------------------------------------
+ * Cluster Pipelining (CLU-2) & Multi-Key Scatter-Gather (CLU-3)
+ *-------------------------------------------------------------------------
+ */
+
+typedef struct valkey_rdma_cluster_batch valkey_rdma_cluster_batch_t;
+
+/*
+ * valkey_rdma_cluster_batch_create / free / reset / count / add / exec
+ *      Shard-aware pipelined batch builder for Valkey Cluster. Queued commands
+ *      are grouped by target shard, flushed in one pipelined batch per shard,
+ *      retried individually on MOVED/ASK/TRYAGAIN/CLUSTERDOWN/LOADING, and
+ *      returned as caller-owned deep-copied replies in exact submission order.
+ *
+ *      `batch` borrows `cluster`; the caller MUST free `batch` before closing
+ *      `cluster`. Every reply written to `out_replies[0..rc)` MUST be released
+ *      via valkey_rdma_cluster_batch_free_replies() (or valkey_rdma_reply_free()).
+ */
+valkey_rdma_cluster_batch_t *valkey_rdma_cluster_batch_create(valkey_rdma_cluster_t *cluster);
+void valkey_rdma_cluster_batch_free(valkey_rdma_cluster_batch_t *batch);
+void valkey_rdma_cluster_batch_reset(valkey_rdma_cluster_batch_t *batch);
+int32_t valkey_rdma_cluster_batch_count(const valkey_rdma_cluster_batch_t *batch);
+int32_t valkey_rdma_cluster_batch_add(valkey_rdma_cluster_batch_t *batch,
+                                      const void *routing_key,
+                                      uint32_t routing_key_len,
+                                      int32_t argc,
+                                      const void *const *argv,
+                                      const uint32_t *argv_lens);
+int32_t valkey_rdma_cluster_batch_exec(valkey_rdma_cluster_batch_t *batch,
+                                       valkey_rdma_reply_t *out_replies,
+                                       int32_t max_replies);
+void valkey_rdma_cluster_batch_free_replies(valkey_rdma_reply_t *replies, int32_t count);
+
+/*
+ * valkey_rdma_cluster_mget
+ *      Scatter-gather MGET across arbitrary keys (any slots/shards) using
+ *      per-shard pipelining. Writes `key_count` caller-owned replies into
+ *      `out_replies` in exact input key order. Caller MUST free via
+ *      valkey_rdma_cluster_batch_free_replies(out_replies, key_count).
+ */
+int32_t valkey_rdma_cluster_mget(valkey_rdma_cluster_t *cluster,
+                                 int32_t key_count,
+                                 const void *const *keys,
+                                 const uint32_t *key_lens,
+                                 valkey_rdma_reply_t *out_replies);
+
+/*
+ * valkey_rdma_cluster_mset
+ *      Scatter-gather MSET across arbitrary key/value pairs (any slots/shards).
+ *      Returns VALKEY_RDMA_FFM_OK if every SET succeeded, else < 0.
+ */
+int32_t valkey_rdma_cluster_mset(valkey_rdma_cluster_t *cluster,
+                                 int32_t pair_count,
+                                 const void *const *keys,
+                                 const uint32_t *key_lens,
+                                 const void *const *vals,
+                                 const uint32_t *val_lens);
+
+/*
+ * valkey_rdma_cluster_del_multi
+ *      Scatter-gather DEL across arbitrary keys (any slots/shards).
+ *      Returns total deleted key count (>= 0) or < 0 on error.
+ */
+int64_t valkey_rdma_cluster_del_multi(valkey_rdma_cluster_t *cluster,
+                                      int32_t key_count,
+                                      const void *const *keys,
+                                      const uint32_t *key_lens);
 
 #ifdef __cplusplus
 }

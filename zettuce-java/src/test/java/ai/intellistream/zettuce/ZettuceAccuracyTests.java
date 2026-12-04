@@ -53,6 +53,7 @@ public class ZettuceAccuracyTests {
         testPhase8Performance();
         testPhase1TlsAndCredentialRotation();
         testPhase2ReadFromAndLiveSentinelFailover();
+        testPhase3ClusterScaling();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -2041,6 +2042,193 @@ public class ZettuceAccuracyTests {
             stopServer(srvS);
         }
         System.out.println("  [PASS] testPhase2ReadFromAndLiveSentinelFailover (Cluster ReadFrom, MasterReplica INFO, SentinelPool +switch-master)");
+    }
+
+    private static void testPhase3ClusterScaling() throws Exception {
+        int[] paBox = new int[1], pbBox = new int[1], pcBox = new int[1];
+        Process srvA = startFakeRespServer(paBox);
+        Process srvB = startFakeRespServer(pbBox);
+        Process srvC = startFakeRespServer(pcBox);
+        int pa = paBox[0], pb = pbBox[0], pc = pcBox[0];
+        String prevFallback = System.getProperty("zettuce.force.java.fallback");
+        try {
+            RdmaConnectionOptions tcpOpts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(3))
+                    .build();
+            // Pick deterministic cross-shard keys
+            String ka1 = null, ka2 = null, kaList = null, kb1 = null, kb2 = null;
+            for (int i = 0; i < 1000 && (kaList == null || kb2 == null); i++) {
+                String cand = "jp3:k:" + i;
+                int s = Zettuce.keySlot(cand);
+                if (s <= 8191) {
+                    if (ka1 == null) ka1 = cand;
+                    else if (ka2 == null) ka2 = cand;
+                    else if (kaList == null) kaList = cand;
+                } else {
+                    if (kb1 == null) kb1 = cand;
+                    else if (kb2 == null) kb2 = cand;
+                }
+            }
+            String paS = Integer.toString(pa), pbS = Integer.toString(pb), pcS = Integer.toString(pc);
+
+            boolean[] modes = Zettuce.isNativeAvailable() ? new boolean[] { false, true } : new boolean[] { true };
+            for (boolean forceJava : modes) {
+                String tag = forceJava ? "java-cluster-fallback" : "native-c-cluster";
+                if (forceJava) {
+                    System.setProperty("zettuce.force.java.fallback", "true");
+                } else {
+                    System.clearProperty("zettuce.force.java.fallback");
+                }
+                try (ValkeyRdmaConnection ctlA = Zettuce.connect("127.0.0.1", pa, tcpOpts);
+                     ValkeyRdmaConnection ctlB = Zettuce.connect("127.0.0.1", pb, tcpOpts);
+                     ValkeyRdmaConnection ctlC = Zettuce.connect("127.0.0.1", pc, tcpOpts)) {
+                    ctlA.execute("FAKE", "RESET");
+                    ctlB.execute("FAKE", "RESET");
+                    ctlC.execute("FAKE", "RESET");
+                    ctlA.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "127.0.0.1", paS, "8192", "16383", "127.0.0.1", pbS);
+                    ctlB.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "127.0.0.1", paS, "8192", "16383", "127.0.0.1", pbS);
+                    ctlC.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "127.0.0.1", paS, "8192", "16383", "127.0.0.1", pbS);
+
+                    RdmaConnectionOptions clOpts = RdmaConnectionOptions.builder()
+                            .transport(RdmaConnectionOptions.Transport.TCP)
+                            .ioTimeout(Duration.ofSeconds(3))
+                            .connectionsPerNode(4)
+                            .build();
+                    try (ValkeyRdmaClusterClient cl = ValkeyRdmaClusterClient.connect("127.0.0.1", pa, clOpts)) {
+                        check("[" + tag + "] connectionsPerNode == 4", cl.getConnectionsPerNode() == 4);
+
+                        // CLU-1: Same-shard 2-thread parallelism
+                        cl.set(ka1, "hotval");
+                        ctlA.execute("FAKE", "DELAY_REPLY", "200", "GET", "2");
+                        final String kHot = ka1;
+                        long t0 = System.nanoTime();
+                        try (ExecutorService ex = Executors.newFixedThreadPool(2)) {
+                            Future<String> f1 = ex.submit(() -> cl.get(kHot));
+                            Future<String> f2 = ex.submit(() -> cl.get(kHot));
+                            check("[" + tag + "] CLU-1 f1", "hotval".equals(f1.get()));
+                            check("[" + tag + "] CLU-1 f2", "hotval".equals(f2.get()));
+                        }
+                        long ms = (System.nanoTime() - t0) / 1_000_000L;
+                        check("[" + tag + "] CLU-1 same-shard overlap (" + ms + "ms < 360ms)", ms < 360);
+
+                        // CLU-3: Cross-slot scatter-gather MSET/MGET/DEL
+                        Map<String, String> kv = new java.util.LinkedHashMap<>();
+                        kv.put(ka1, "va1");
+                        kv.put(kb1, "vb1");
+                        kv.put(ka2, "va2");
+                        kv.put(kb2, "vb2");
+                        cl.mset(kv);
+                        List<String> got = cl.mget(List.of(kb2, ka1, "jp3:missing", kb1, ka2));
+                        check("[" + tag + "] CLU-3 MGET order",
+                                List.of("vb2", "va1").equals(got.subList(0, 2))
+                                        && got.get(2) == null
+                                        && "vb1".equals(got.get(3))
+                                        && "va2".equals(got.get(4)));
+
+                        // CLU-2: Cluster pipelined batch with WRONGTYPE + mid-batch ASK redirect
+                        cl.execute(kaList, "LPUSH", kaList, "item");
+                        ctlC.set(kb1, "ask-c-val");
+                        ctlB.execute("FAKE", "REDIRECT", "ASK " + Zettuce.keySlot(kb1) + " 127.0.0.1:" + pc, "GET", "1");
+                        List<Object> breps = cl.batch()
+                                .get(ka1)
+                                .get(kb1)
+                                .get(kaList)
+                                .get(kb2)
+                                .execute();
+                        check("[" + tag + "] CLU-2 batch size == 4", breps.size() == 4);
+                        check("[" + tag + "] CLU-2 batch[0] == va1", "va1".equals(breps.get(0)));
+                        check("[" + tag + "] CLU-2 batch[1] followed ASK to C", "ask-c-val".equals(breps.get(1)));
+                        check("[" + tag + "] CLU-2 batch[2] preserved WRONGTYPE",
+                                breps.get(2) instanceof ValkeyCommandException vce && vce.getMessage().contains("WRONGTYPE"));
+                        check("[" + tag + "] CLU-2 batch[3] == vb2", "vb2".equals(breps.get(3)));
+
+                        check("[" + tag + "] CLU-3 del(List) == 4",
+                                cl.del(List.of(ka1, kb1, ka2, kb2)) == 4L);
+
+                        // Regression: cluster batch rejects MULTI/WATCH
+                        boolean txRejected = false;
+                        try {
+                            cl.batch().command(ka1, "MULTI");
+                        } catch (IllegalArgumentException expected) {
+                            txRejected = true;
+                        }
+                        check("[" + tag + "] cluster batch rejects MULTI", txRejected);
+
+                        // Regression: mid-batch MOVED redirect follows hint
+                        ctlC.set(kb2, "moved-java-c");
+                        ctlB.execute("FAKE", "REDIRECT", "MOVED " + Zettuce.keySlot(kb2) + " 127.0.0.1:" + pc, "GET", "1");
+                        List<Object> mReps = cl.batch().get(kb2).execute();
+                        check("[" + tag + "] CLU-2 mid-batch MOVED routed to C",
+                                mReps.size() == 1 && "moved-java-c".equals(mReps.get(0)));
+
+                        // Regression: RetryPolicy.SAFE_ONLY never replays non-idempotent INCRBY after mid-flight drop
+                        ctlA.execute("FAKE", "APPLY_AND_DROP", "INCRBY", "1");
+                        boolean dropped = false;
+                        try {
+                            cl.incrBy(ka2, 1);
+                        } catch (ValkeyCommandException wrong) {
+                            throw new AssertionError("Expected transport RdmaException, not ValkeyCommandException", wrong);
+                        } catch (RdmaException expected) {
+                            dropped = true;
+                        }
+                        check("[" + tag + "] APPLY_AND_DROP INCRBY threw RdmaException", dropped);
+                        check("[" + tag + "] INCRBY applied exactly once (no replay)", "1".equals(ctlA.get(ka2)));
+
+                        ctlA.execute("FAKE", "APPLY_AND_DROP", "INCRBY", "1");
+                        List<Object> dropBatch = cl.batch().incrBy(ka2, 1).execute();
+                        check("[" + tag + "] batch APPLY_AND_DROP INCRBY returned transport RdmaException (not ValkeyCommandException)",
+                                dropBatch.size() == 1
+                                        && dropBatch.get(0) instanceof RdmaException
+                                        && !(dropBatch.get(0) instanceof ValkeyCommandException));
+                        check("[" + tag + "] batch INCRBY applied exactly once (total == 2)", "2".equals(ctlA.get(ka2)));
+
+                        // CLU-4: Periodic background topology refresh discovers 3rd shard automatically
+                        cl.refreshSlots();
+                        check("[" + tag + "] nodeCount == 2 before bg refresh", cl.nodeCount() == 2);
+                        ctlA.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "5460", "127.0.0.1", paS,
+                                "5461", "10922", "127.0.0.1", pbS, "10923", "16383", "127.0.0.1", pcS);
+                        ctlB.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "5460", "127.0.0.1", paS,
+                                "5461", "10922", "127.0.0.1", pbS, "10923", "16383", "127.0.0.1", pcS);
+                        ctlC.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "5460", "127.0.0.1", paS,
+                                "5461", "10922", "127.0.0.1", pbS, "10923", "16383", "127.0.0.1", pcS);
+                        cl.setTopologyRefreshInterval(Duration.ofMillis(80));
+                        long deadline = System.currentTimeMillis() + 2500;
+                        while (System.currentTimeMillis() < deadline && cl.nodeCount() != 3) {
+                            Thread.sleep(20);
+                        }
+                        check("[" + tag + "] CLU-4 bg refresh discovered 3rd shard", cl.nodeCount() == 3);
+                        cl.setTopologyRefreshInterval(Duration.ZERO);
+
+                        // Regression (MUST-FIX #2): demote former master A to replica of B -> reused node MUST send READONLY!
+                        ctlA.set(ka1, "from-demoted-a");
+                        ctlB.set(ka1, "from-master-b");
+                        ctlA.execute("FAKE", "SET_REPLICA", "127.0.0.1", pbS);
+                        ctlB.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pbS);
+                        ctlB.execute("FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383", "127.0.0.1", paS);
+                        ctlA.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pbS);
+                        ctlA.execute("FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383", "127.0.0.1", paS);
+                        ctlC.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pbS);
+                        ctlC.execute("FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383", "127.0.0.1", paS);
+                        cl.refreshSlots();
+                        cl.setReadFrom(ReadFrom.REPLICA);
+                        check("[" + tag + "] demoted former master A serves ReadFrom.REPLICA with READONLY",
+                                "from-demoted-a".equals(cl.get(ka1)));
+                        ctlA.execute("FAKE", "SET_REPLICA", "OFF");
+                    }
+                }
+            }
+        } finally {
+            if (prevFallback == null) {
+                System.clearProperty("zettuce.force.java.fallback");
+            } else {
+                System.setProperty("zettuce.force.java.fallback", prevFallback);
+            }
+            stopServer(srvA);
+            stopServer(srvB);
+            stopServer(srvC);
+        }
+        System.out.println("  [PASS] testPhase3ClusterScaling (Native C + Java fallback: CLU-1 pool, CLU-2 batch+ASK, CLU-3 mget/mset/del, CLU-4 bg refresh)");
     }
 
     private static void check(String name, boolean cond) {

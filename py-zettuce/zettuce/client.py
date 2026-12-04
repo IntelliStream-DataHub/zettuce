@@ -156,6 +156,8 @@ class RdmaOptions:
     tls: Optional[TlsOptions] = None
     credentials_provider: Optional[Callable[[], Any]] = None
     read_from: int = _ext.READ_FROM_MASTER
+    connections_per_node: int = 1
+    topology_refresh_ms: int = 0
 
     def __repr__(self) -> str:
         parts = []
@@ -978,6 +980,10 @@ class ValkeyRdmaClusterClient:
         _ext.cluster_set_retry_policy(self._handle, int(opts.retry_policy))
         if opts.read_from != READ_FROM_MASTER:
             _ext.cluster_set_read_from(self._handle, int(opts.read_from))
+        if opts.connections_per_node != 1:
+            _ext.cluster_set_connections_per_node(self._handle, int(opts.connections_per_node))
+        if opts.topology_refresh_ms != 0:
+            _ext.cluster_set_topology_refresh_ms(self._handle, int(opts.topology_refresh_ms))
 
     @classmethod
     def from_seeds(cls, seed_endpoints: str, options: Optional[RdmaOptions] = None) -> "ValkeyRdmaClusterClient":
@@ -991,6 +997,57 @@ class ValkeyRdmaClusterClient:
 
     def set_read_from(self, read_from: int) -> None:
         _ext.cluster_set_read_from(self._handle, int(read_from))
+
+    @property
+    def connections_per_node(self) -> int:
+        return int(_ext.cluster_get_connections_per_node(self._handle))
+
+    def set_connections_per_node(self, count: int) -> None:
+        _ext.cluster_set_connections_per_node(self._handle, int(count))
+
+    def set_topology_refresh_ms(self, interval_ms: int) -> None:
+        _ext.cluster_set_topology_refresh_ms(self._handle, int(interval_ms))
+
+    def batch(self) -> "ValkeyRdmaClusterBatch":
+        return ValkeyRdmaClusterBatch(self)
+
+    def mget(self, keys: Sequence[BytesOrStr], *, decode: Optional[bool] = None) -> List[Any]:
+        if not keys:
+            return []
+        b = self.batch()
+        for k in keys:
+            b.get(k)
+        reps = b.execute(decode=decode)
+        for r in reps:
+            if isinstance(r, RdmaError):
+                raise r
+        return reps
+
+    def mset(self, mapping: Dict[BytesOrStr, BytesOrStr]) -> None:
+        if not mapping:
+            return
+        b = self.batch()
+        for k, v in mapping.items():
+            b.set(k, v)
+        reps = b.execute()
+        for r in reps:
+            if isinstance(r, RdmaError):
+                raise r
+
+    def delete_multi(self, keys: Sequence[BytesOrStr]) -> int:
+        if not keys:
+            return 0
+        b = self.batch()
+        for k in keys:
+            b.delete(k)
+        reps = b.execute()
+        total = 0
+        for r in reps:
+            if isinstance(r, RdmaError):
+                raise r
+            if isinstance(r, int):
+                total += r
+        return total
 
     @property
     def node_count(self) -> int:
@@ -1040,6 +1097,51 @@ class ValkeyRdmaClusterClient:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+class ValkeyRdmaClusterBatch:
+    """Shard-aware pipelined batch builder for ValkeyRdmaClusterClient."""
+
+    def __init__(self, cluster: ValkeyRdmaClusterClient) -> None:
+        self._cluster = cluster
+        self._items: List[Tuple[Optional[BytesOrStr], Tuple[Any, ...]]] = []
+
+    def get(self, key: BytesOrStr) -> "ValkeyRdmaClusterBatch":
+        self._items.append((key, ("GET", key)))
+        return self
+
+    def set(self, key: BytesOrStr, value: BytesOrStr) -> "ValkeyRdmaClusterBatch":
+        self._items.append((key, ("SET", key, value)))
+        return self
+
+    def delete(self, key: BytesOrStr) -> "ValkeyRdmaClusterBatch":
+        self._items.append((key, ("DEL", key)))
+        return self
+
+    def incrby(self, key: BytesOrStr, delta: int) -> "ValkeyRdmaClusterBatch":
+        self._items.append((key, ("INCRBY", key, str(int(delta)))))
+        return self
+
+    def command(self, routing_key: Optional[BytesOrStr], *args: Any) -> "ValkeyRdmaClusterBatch":
+        if not args:
+            raise ValueError("args must not be empty")
+        self._items.append((routing_key, args))
+        return self
+
+    def reset(self) -> "ValkeyRdmaClusterBatch":
+        self._items.clear()
+        return self
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def execute(self, *, decode: Optional[bool] = None) -> List[Any]:
+        if not self._items:
+            return []
+        dec = self._cluster.decode_responses if decode is None else decode
+        items = list(self._items)
+        self._items.clear()
+        return _ext.cluster_batch_exec(self._cluster._handle, items, dec)
 
 
 class ValkeyRdmaPubSub:

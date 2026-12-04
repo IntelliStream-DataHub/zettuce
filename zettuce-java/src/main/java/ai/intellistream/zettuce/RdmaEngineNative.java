@@ -268,6 +268,26 @@ public final class RdmaEngineNative {
 
     private static final MethodHandle MH_CLUSTER_GET_READ_FROM;
 
+    private static final MethodHandle MH_CLUSTER_SET_CONNS_PER_NODE;
+
+    private static final MethodHandle MH_CLUSTER_GET_CONNS_PER_NODE;
+
+    private static final MethodHandle MH_CLUSTER_SET_TOPO_REFRESH_MS;
+
+    private static final MethodHandle MH_CLUSTER_BATCH_CREATE;
+
+    private static final MethodHandle MH_CLUSTER_BATCH_FREE;
+
+    private static final MethodHandle MH_CLUSTER_BATCH_RESET;
+
+    private static final MethodHandle MH_CLUSTER_BATCH_COUNT;
+
+    private static final MethodHandle MH_CLUSTER_BATCH_ADD;
+
+    private static final MethodHandle MH_CLUSTER_BATCH_EXEC;
+
+    private static final MethodHandle MH_CLUSTER_BATCH_FREE_REPLIES;
+
     private static final MethodHandle MH_CLUSTER_NODE_COUNT;
 
     private static final MethodHandle MH_CLUSTER_LAST_ERROR;
@@ -450,6 +470,27 @@ public final class RdmaEngineNative {
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CLUSTER_GET_READ_FROM = bind(linker, lookup, "valkey_rdma_cluster_get_read_from",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_CLUSTER_SET_CONNS_PER_NODE = bind(linker, lookup, "valkey_rdma_cluster_set_connections_per_node",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CLUSTER_GET_CONNS_PER_NODE = bind(linker, lookup, "valkey_rdma_cluster_get_connections_per_node",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_CLUSTER_SET_TOPO_REFRESH_MS = bind(linker, lookup, "valkey_rdma_cluster_set_topology_refresh_ms",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CLUSTER_BATCH_CREATE = bind(linker, lookup, "valkey_rdma_cluster_batch_create",
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_CLUSTER_BATCH_FREE = bind(linker, lookup, "valkey_rdma_cluster_batch_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_CLUSTER_BATCH_RESET = bind(linker, lookup, "valkey_rdma_cluster_batch_reset",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        MH_CLUSTER_BATCH_COUNT = bind(linker, lookup, "valkey_rdma_cluster_batch_count",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        MH_CLUSTER_BATCH_ADD = bind(linker, lookup, "valkey_rdma_cluster_batch_add",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        MH_CLUSTER_BATCH_EXEC = bind(linker, lookup, "valkey_rdma_cluster_batch_exec",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        MH_CLUSTER_BATCH_FREE_REPLIES = bind(linker, lookup, "valkey_rdma_cluster_batch_free_replies",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CLUSTER_NODE_COUNT = bind(linker, lookup, "valkey_rdma_cluster_node_count",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         MH_CLUSTER_LAST_ERROR = bind(linker, lookup, "valkey_rdma_cluster_last_error",
@@ -1045,6 +1086,11 @@ public final class RdmaEngineNative {
                 }
                 credStub = createCredUpcall(upcallArena, opts.getCredentialsProvider());
             }
+            int topoRefreshMs = 0;
+            if (opts.getTopologyRefreshInterval() != null && !opts.getTopologyRefreshInterval().isZero()) {
+                long msLong = opts.getTopologyRefreshInterval().toMillis();
+                topoRefreshMs = Math.toIntExact(Math.max(1L, msLong));
+            }
             MemorySegment err = arena.allocate(256);
             MemorySegment cl;
             if (!tlsSeg.equals(MemorySegment.NULL) || !credStub.equals(MemorySegment.NULL)) {
@@ -1071,6 +1117,20 @@ public final class RdmaEngineNative {
                 if (rfc != RdmaNative.OK) {
                     clusterClose(cl);
                     throw new RdmaException("Zettuce cluster setReadFrom failed");
+                }
+            }
+            if (opts.getConnectionsPerNode() > 1) {
+                int cpc = (int) MH_CLUSTER_SET_CONNS_PER_NODE.invokeExact(cl, opts.getConnectionsPerNode());
+                if (cpc != RdmaNative.OK) {
+                    clusterClose(cl);
+                    throw new RdmaException("Zettuce cluster setConnectionsPerNode failed");
+                }
+            }
+            if (topoRefreshMs > 0) {
+                int trc = (int) MH_CLUSTER_SET_TOPO_REFRESH_MS.invokeExact(cl, topoRefreshMs);
+                if (trc != RdmaNative.OK) {
+                    clusterClose(cl);
+                    throw new RdmaException("Zettuce cluster setTopologyRefreshMs failed");
                 }
             }
             return cl;
@@ -1132,6 +1192,96 @@ public final class RdmaEngineNative {
             return (int) MH_CLUSTER_GET_READ_FROM.invokeExact(cl);
         } catch (Throwable t) {
             throw new RdmaException("clusterGetReadFrom error", t);
+        }
+    }
+
+    public static int clusterSetConnectionsPerNode(MemorySegment cl, int count) {
+        try {
+            return (int) MH_CLUSTER_SET_CONNS_PER_NODE.invokeExact(cl, count);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterSetConnectionsPerNode error", t);
+        }
+    }
+
+    public static int clusterGetConnectionsPerNode(MemorySegment cl) {
+        try {
+            return (int) MH_CLUSTER_GET_CONNS_PER_NODE.invokeExact(cl);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterGetConnectionsPerNode error", t);
+        }
+    }
+
+    public static int clusterSetTopologyRefreshMs(MemorySegment cl, int intervalMs) {
+        try {
+            return (int) MH_CLUSTER_SET_TOPO_REFRESH_MS.invokeExact(cl, intervalMs);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterSetTopologyRefreshMs error", t);
+        }
+    }
+
+    public static MemorySegment clusterBatchCreate(MemorySegment cl) {
+        try {
+            return (MemorySegment) MH_CLUSTER_BATCH_CREATE.invokeExact(cl);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterBatchCreate error", t);
+        }
+    }
+
+    public static void clusterBatchFree(MemorySegment batch) {
+        if (batch == null || batch.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_CLUSTER_BATCH_FREE.invokeExact(batch);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterBatchFree error", t);
+        }
+    }
+
+    public static void clusterBatchReset(MemorySegment batch) {
+        if (batch == null || batch.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            MH_CLUSTER_BATCH_RESET.invokeExact(batch);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterBatchReset error", t);
+        }
+    }
+
+    public static int clusterBatchCount(MemorySegment batch) {
+        try {
+            return (int) MH_CLUSTER_BATCH_COUNT.invokeExact(batch);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterBatchCount error", t);
+        }
+    }
+
+    public static int clusterBatchAdd(MemorySegment batch, MemorySegment rk, int rkLen, int argc,
+            MemorySegment argvPtrs, MemorySegment argvLens) {
+        try {
+            return (int) MH_CLUSTER_BATCH_ADD.invokeExact(batch, rk, rkLen, argc, argvPtrs, argvLens);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterBatchAdd error", t);
+        }
+    }
+
+    public static int clusterBatchExec(MemorySegment batch, MemorySegment outReplies, int maxReplies) {
+        try {
+            return (int) MH_CLUSTER_BATCH_EXEC.invokeExact(batch, outReplies, maxReplies);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterBatchExec error", t);
+        }
+    }
+
+    public static void clusterBatchFreeReplies(MemorySegment replies, int count) {
+        if (replies == null || replies.equals(MemorySegment.NULL) || count <= 0) {
+            return;
+        }
+        try {
+            MH_CLUSTER_BATCH_FREE_REPLIES.invokeExact(replies, count);
+        } catch (Throwable t) {
+            throw new RdmaException("clusterBatchFreeReplies error", t);
         }
     }
 

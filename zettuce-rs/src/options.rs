@@ -365,6 +365,8 @@ pub struct RdmaOptions {
     pub tls: Option<TlsOptions>,
     pub credentials_provider: Option<CredentialsProvider>,
     pub read_from: ReadFrom,
+    pub connections_per_node: i32,
+    pub topology_refresh_ms: i32,
 }
 
 impl std::fmt::Debug for RdmaOptions {
@@ -394,6 +396,8 @@ impl std::fmt::Debug for RdmaOptions {
                 &self.credentials_provider.as_ref().map(|_| "<fn>"),
             )
             .field("read_from", &self.read_from)
+            .field("connections_per_node", &self.connections_per_node)
+            .field("topology_refresh_ms", &self.topology_refresh_ms)
             .finish()
     }
 }
@@ -429,6 +433,8 @@ impl RdmaOptions {
             tls: None,
             credentials_provider: None,
             read_from: ReadFrom::Master,
+            connections_per_node: 1,
+            topology_refresh_ms: 0,
         }
     }
 
@@ -557,6 +563,16 @@ impl RdmaOptions {
 
     pub fn read_from(mut self, read_from: ReadFrom) -> Self {
         self.read_from = read_from;
+        self
+    }
+
+    pub fn connections_per_node(mut self, count: i32) -> Self {
+        self.connections_per_node = count;
+        self
+    }
+
+    pub fn topology_refresh_ms(mut self, interval_ms: i32) -> Self {
+        self.topology_refresh_ms = interval_ms;
         self
     }
 }

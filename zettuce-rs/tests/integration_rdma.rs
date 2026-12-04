@@ -1277,3 +1277,143 @@ fn phase2_read_from_and_live_sentinel_failover() {
         .unwrap();
     assert_eq!(sp.get("rf:k").unwrap().as_deref(), Some("from-m1"));
 }
+
+#[test]
+fn phase3_cluster_scaling() {
+    let (_sa, pa) = start_fake_resp_server_tls(None, None, None, None);
+    let (_sb, pb) = start_fake_resp_server_tls(None, None, None, None);
+    let (_sc, pc) = start_fake_resp_server_tls(None, None, None, None);
+
+    let mut ctl_a = Client::with_options("127.0.0.1", pa, RdmaOptions::tcp()).connect().unwrap();
+    let mut ctl_b = Client::with_options("127.0.0.1", pb, RdmaOptions::tcp()).connect().unwrap();
+    let mut ctl_c = Client::with_options("127.0.0.1", pc, RdmaOptions::tcp()).connect().unwrap();
+
+    let (mut ka1, mut ka2, mut ka_list, mut kb1, mut kb2) =
+        (String::new(), String::new(), String::new(), String::new(), String::new());
+    for i in 0..1000 {
+        let cand = format!("rsp3:k:{i}");
+        let s = zettuce::key_slot(cand.as_bytes());
+        if s <= 8191 {
+            if ka1.is_empty() {
+                ka1 = cand;
+            } else if ka2.is_empty() {
+                ka2 = cand;
+            } else if ka_list.is_empty() {
+                ka_list = cand;
+            }
+        } else if kb1.is_empty() {
+            kb1 = cand;
+        } else if kb2.is_empty() {
+            kb2 = cand;
+        }
+        if !ka_list.is_empty() && !kb2.is_empty() {
+            break;
+        }
+    }
+
+    let (pa_s, pb_s, pc_s) = (pa.to_string(), pb.to_string(), pc.to_string());
+    let slots_ab = [
+        "FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "127.0.0.1", &pa_s, "8192", "16383", "127.0.0.1", &pb_s,
+    ];
+    ctl_a.execute(&slots_ab).unwrap();
+    ctl_b.execute(&slots_ab).unwrap();
+    ctl_c.execute(&slots_ab).unwrap();
+
+    let cl = Arc::new(
+        ClusterClient::connect_with_options(
+            "127.0.0.1",
+            pa,
+            RdmaOptions::tcp().connections_per_node(4),
+        )
+        .unwrap(),
+    );
+    assert_eq!(cl.connections_per_node(), 4);
+
+    // CLU-1: Same-shard 2-thread parallelism
+    cl.set(&ka1, "hotval").unwrap();
+    ctl_a.execute(&["FAKE", "DELAY_REPLY", "200", "GET", "2"]).unwrap();
+    let t0 = std::time::Instant::now();
+    let (cl1, k1) = (Arc::clone(&cl), ka1.clone());
+    let (cl2, k2) = (Arc::clone(&cl), ka1.clone());
+    let h1 = thread::spawn(move || cl1.get(&k1).unwrap());
+    let h2 = thread::spawn(move || cl2.get(&k2).unwrap());
+    assert_eq!(h1.join().unwrap().as_deref(), Some("hotval"));
+    assert_eq!(h2.join().unwrap().as_deref(), Some("hotval"));
+    assert!(
+        t0.elapsed() < Duration::from_millis(360),
+        "CLU-1 same-shard GETs serialized: {:?}",
+        t0.elapsed()
+    );
+
+    // CLU-3: Cross-slot MSET / MGET
+    cl.mset(&[(&ka1, "va1"), (&kb1, "vb1"), (&ka2, "va2"), (&kb2, "vb2")]).unwrap();
+    let got = cl.mget(&[&kb2, &ka1, "rsp3:missing", &kb1, &ka2]).unwrap();
+    assert_eq!(
+        got,
+        vec![
+            Some("vb2".into()),
+            Some("va1".into()),
+            None,
+            Some("vb1".into()),
+            Some("va2".into()),
+        ]
+    );
+
+    // CLU-2: Cluster batch with WRONGTYPE + mid-batch ASK redirect
+    cl.execute(&ka_list, &["LPUSH", &ka_list, "elem"]).unwrap();
+    ctl_c.set(&kb1, "ask-rs-c").unwrap();
+    let ask_err = format!("ASK {} 127.0.0.1:{pc}", zettuce::key_slot(kb1.as_bytes()));
+    ctl_b.execute(&["FAKE", "REDIRECT", &ask_err, "GET", "1"]).unwrap();
+
+    let mut b = cl.batch().unwrap();
+    b.get(&ka1).unwrap().get(&kb1).unwrap().get(&ka_list).unwrap().get(&kb2).unwrap();
+    let breps = b.execute().unwrap();
+    assert_eq!(breps.len(), 4);
+    assert_eq!(breps[0].as_str(), Some("va1"));
+    assert_eq!(breps[1].as_str(), Some("ask-rs-c"));
+    assert!(matches!(&breps[2], Value::Error(m) if m.contains("WRONGTYPE")));
+    assert_eq!(breps[3].as_str(), Some("vb2"));
+
+    // CLU-3: Cross-slot del_multi
+    assert_eq!(cl.del_multi(&[&ka1, &kb1, &ka2, &kb2]).unwrap(), 4);
+
+    // Regression: mid-batch MOVED + MULTI rejected + APPLY_AND_DROP INCRBY surfaces Error::Rdma without replay
+    ctl_c.set(&kb2, "moved-rs-c").unwrap();
+    let moved_err = format!("MOVED {} 127.0.0.1:{pc}", zettuce::key_slot(kb2.as_bytes()));
+    ctl_b.execute(&["FAKE", "REDIRECT", &moved_err, "GET", "1"]).unwrap();
+    let mut mb = cl.batch().unwrap();
+    mb.get(&kb2).unwrap();
+    let mreps = mb.execute().unwrap();
+    assert_eq!(mreps.len(), 1);
+    assert_eq!(mreps[0].as_str(), Some("moved-rs-c"));
+
+    let mut txb = cl.batch().unwrap();
+    assert!(txb.command(ka1.as_bytes(), &[b"MULTI"]).is_err());
+
+    ctl_a.execute(&["FAKE", "APPLY_AND_DROP", "INCRBY", "1"]).unwrap();
+    let mut ib = cl.batch().unwrap();
+    ib.incr_by(&ka2, 1).unwrap();
+    let ires = ib.execute_results().unwrap();
+    assert_eq!(ires.len(), 1);
+    assert!(matches!(&ires[0], Err(zettuce::Error::Rdma(_))));
+    assert_eq!(ctl_a.get(&ka2).unwrap().as_deref(), Some("1"));
+
+    // CLU-4: Background topology refresh discovers 3rd shard automatically
+    cl.refresh_slots().unwrap();
+    assert_eq!(cl.node_count(), 2);
+    let slots_abc = [
+        "FAKE", "SET_CLUSTER_SLOTS",
+        "0", "5460", "127.0.0.1", &pa_s,
+        "5461", "10922", "127.0.0.1", &pb_s,
+        "10923", "16383", "127.0.0.1", &pc_s,
+    ];
+    ctl_a.execute(&slots_abc).unwrap();
+    ctl_b.execute(&slots_abc).unwrap();
+    cl.set_topology_refresh_ms(80).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && cl.node_count() != 3 {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(cl.node_count(), 3);
+    cl.set_topology_refresh_ms(0).unwrap();
+}

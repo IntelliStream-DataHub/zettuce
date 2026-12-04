@@ -19,7 +19,7 @@ pub mod options;
 pub mod pubsub;
 pub mod value;
 
-pub use cluster::{key_slot, ClusterClient};
+pub use cluster::{key_slot, ClusterBatch, ClusterClient};
 pub use connection::{Batch, Client, Connection, Metrics, Pool, PooledConnection, ScanResult};
 pub use error::{Error, Result};
 pub use options::{

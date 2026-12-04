@@ -146,6 +146,11 @@ pub struct valkey_rdma_cluster_t {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+pub struct valkey_rdma_cluster_batch_t {
+    _private: [u8; 0],
+}
+
 /// Exact 32-byte layout matching `valkey_rdma_reply_t` in `valkey_rdma_resp.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -450,6 +455,17 @@ extern "C" {
         read_from: i32,
     ) -> i32;
     pub fn valkey_rdma_cluster_get_read_from(cluster: *mut valkey_rdma_cluster_t) -> i32;
+    pub fn valkey_rdma_cluster_set_connections_per_node(
+        cluster: *mut valkey_rdma_cluster_t,
+        count: i32,
+    ) -> i32;
+    pub fn valkey_rdma_cluster_get_connections_per_node(
+        cluster: *mut valkey_rdma_cluster_t,
+    ) -> i32;
+    pub fn valkey_rdma_cluster_set_topology_refresh_ms(
+        cluster: *mut valkey_rdma_cluster_t,
+        interval_ms: i32,
+    ) -> i32;
     pub fn valkey_rdma_cluster_node_count(cluster: *mut valkey_rdma_cluster_t) -> i32;
     pub fn valkey_rdma_cluster_last_error(cluster: *mut valkey_rdma_cluster_t) -> *const c_char;
 
@@ -497,6 +513,27 @@ extern "C" {
         delta: i64,
         out_val: *mut i64,
     ) -> i32;
+
+    pub fn valkey_rdma_cluster_batch_create(
+        cluster: *mut valkey_rdma_cluster_t,
+    ) -> *mut valkey_rdma_cluster_batch_t;
+    pub fn valkey_rdma_cluster_batch_free(batch: *mut valkey_rdma_cluster_batch_t);
+    pub fn valkey_rdma_cluster_batch_reset(batch: *mut valkey_rdma_cluster_batch_t);
+    pub fn valkey_rdma_cluster_batch_count(batch: *const valkey_rdma_cluster_batch_t) -> i32;
+    pub fn valkey_rdma_cluster_batch_add(
+        batch: *mut valkey_rdma_cluster_batch_t,
+        routing_key: *const c_void,
+        routing_key_len: u32,
+        argc: i32,
+        argv: *const *const c_void,
+        argv_lens: *const u32,
+    ) -> i32;
+    pub fn valkey_rdma_cluster_batch_exec(
+        batch: *mut valkey_rdma_cluster_batch_t,
+        out_replies: *mut ValkeyRdmaReply,
+        max_replies: i32,
+    ) -> i32;
+    pub fn valkey_rdma_cluster_batch_free_replies(replies: *mut ValkeyRdmaReply, count: i32);
 
     /* Pub/Sub & Sentinel */
     pub fn valkey_rdma_pubsub_subscribe(

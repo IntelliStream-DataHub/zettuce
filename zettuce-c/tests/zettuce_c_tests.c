@@ -3011,6 +3011,369 @@ static void test_sentinel_live_watcher_and_replicas(void) {
     printf("  [PASS] test_sentinel_live_watcher_and_replicas (+switch-master, 2nd sentinel failover, polling when SUBSCRIBE denied)\n");
 }
 
+typedef struct clu1_thread_arg {
+    valkey_rdma_cluster_t *cl;
+    const char *key;
+    int ok;
+} clu1_thread_arg_t;
+
+static void *clu1_same_shard_get_thread(void *arg) {
+    clu1_thread_arg_t *a = (clu1_thread_arg_t *)arg;
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    int32_t rc = valkey_rdma_cluster_get(a->cl, a->key, (uint32_t)strlen(a->key), &gp, &gl);
+    a->ok = (rc == 1 && gl == 6 && gp && memcmp(gp, "hotval", 6) == 0);
+    valkey_rdma_buffer_free((void *)gp);
+    return NULL;
+}
+
+static void test_phase3_cluster_scaling(void) {
+    int pa = 0, pb = 0, pc = 0;
+    pid_t srv_a = spawn_fake_resp_server(&pa);
+    pid_t srv_b = spawn_fake_resp_server(&pb);
+    pid_t srv_c = spawn_fake_resp_server(&pc);
+
+    char err[256] = {0};
+    valkey_rdma_engine_t *ctl_a = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", pa, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *ctl_b = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", pb, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    valkey_rdma_engine_t *ctl_c = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", pc, NULL, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(ctl_a && ctl_b && ctl_c, "phase3 ctl connects");
+
+    /* Pick keys deterministically on shard A (0..8191) and shard B (8192..16383) */
+    char ka1[32], ka2[32], kb1[32], kb2[32], ka_list[32];
+    int fa = 0, fb = 0;
+    for (int i = 0; i < 1000 && (fa < 3 || fb < 2); i++) {
+        char cand[32];
+        snprintf(cand, sizeof(cand), "p3:k:%d", i);
+        uint16_t s = valkey_rdma_key_slot(cand, (uint32_t)strlen(cand));
+        if (s <= 8191 && fa < 3) {
+            if (fa == 0) snprintf(ka1, sizeof(ka1), "%s", cand);
+            else if (fa == 1) snprintf(ka2, sizeof(ka2), "%s", cand);
+            else snprintf(ka_list, sizeof(ka_list), "%s", cand);
+            fa++;
+        } else if (s >= 8192 && fb < 2) {
+            if (fb == 0) snprintf(kb1, sizeof(kb1), "%s", cand);
+            else snprintf(kb2, sizeof(kb2), "%s", cand);
+            fb++;
+        }
+    }
+    CHECK(fa == 3 && fb == 2, "found cross-shard test keys");
+
+    char pa_s[16], pb_s[16], pc_s[16];
+    snprintf(pa_s, sizeof(pa_s), "%d", pa);
+    snprintf(pb_s, sizeof(pb_s), "%d", pb);
+    snprintf(pc_s, sizeof(pc_s), "%d", pc);
+
+    const char *slots_ab[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "8191", "127.0.0.1", pa_s, "8192", "16383", "127.0.0.1", pb_s};
+    fake_cmd(ctl_a, 10, slots_ab);
+    fake_cmd(ctl_b, 10, slots_ab);
+    fake_cmd(ctl_c, 10, slots_ab);
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", pa);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 3000, 3000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    CHECK(valkey_rdma_cluster_get_connections_per_node(cl) == 1, "default connections_per_node == 1");
+    CHECK(valkey_rdma_cluster_set_connections_per_node(cl, 4) == VALKEY_RDMA_FFM_OK, "set connections_per_node=4");
+    CHECK(valkey_rdma_cluster_get_connections_per_node(cl) == 4, "get connections_per_node == 4");
+    CHECK(valkey_rdma_cluster_set_connections_per_node(cl, 0) != VALKEY_RDMA_FFM_OK, "reject connections_per_node=0");
+
+    /* CLU-1: Same-shard 2-thread parallelism (2 x 220ms delayed GETs must overlap in < 380ms) */
+    CHECK(valkey_rdma_cluster_set(cl, ka1, (uint32_t)strlen(ka1), "hotval", 6, 0, VK_SET_FLAG_NONE) == 1, "seed hotval");
+    const char *delay_a[] = {"FAKE", "DELAY_REPLY", "220", "GET", "2"};
+    fake_cmd(ctl_a, 5, delay_a);
+    clu1_thread_arg_t t1 = {cl, ka1, 0}, t2 = {cl, ka1, 0};
+    pthread_t pth1, pth2;
+    int64_t t0 = test_now_ms();
+    CHECK(pthread_create(&pth1, NULL, clu1_same_shard_get_thread, &t1) == 0, "pth1");
+    CHECK(pthread_create(&pth2, NULL, clu1_same_shard_get_thread, &t2) == 0, "pth2");
+    pthread_join(pth1, NULL);
+    pthread_join(pth2, NULL);
+    int64_t elapsed = test_now_ms() - t0;
+    CHECK(t1.ok && t2.ok, "CLU-1: both same-shard concurrent GETs succeeded");
+    CHECK(elapsed < 380, "CLU-1: same-shard GETs overlapped in parallel (<380ms vs 440ms serial)");
+
+    /* CLU-3: Cross-slot scatter-gather MSET, MGET, DEL */
+    const void *mkeys[4] = {ka1, kb1, ka2, kb2};
+    uint32_t mklens[4] = {(uint32_t)strlen(ka1), (uint32_t)strlen(kb1), (uint32_t)strlen(ka2), (uint32_t)strlen(kb2)};
+    const void *mvals[4] = {"va1", "vb1", "va2", "vb2"};
+    uint32_t mvlens[4] = {3, 3, 3, 3};
+    CHECK(valkey_rdma_cluster_mset(cl, 4, mkeys, mklens, mvals, mvlens) == VALKEY_RDMA_FFM_OK, "CLU-3: cross-slot MSET");
+
+    const void *gkeys[5] = {kb2, ka1, "p3:missing", kb1, ka2};
+    uint32_t gklens[5] = {(uint32_t)strlen(kb2), (uint32_t)strlen(ka1), 10, (uint32_t)strlen(kb1), (uint32_t)strlen(ka2)};
+    valkey_rdma_reply_t mget_reps[5];
+    CHECK(valkey_rdma_cluster_mget(cl, 5, gkeys, gklens, mget_reps) == 5, "CLU-3: cross-slot MGET");
+    CHECK(mget_reps[0].type == VK_REPLY_STRING && mget_reps[0].str_len == 3 && memcmp(mget_reps[0].ptr, "vb2", 3) == 0, "MGET[0]==vb2");
+    CHECK(mget_reps[1].type == VK_REPLY_STRING && mget_reps[1].str_len == 3 && memcmp(mget_reps[1].ptr, "va1", 3) == 0, "MGET[1]==va1");
+    CHECK(mget_reps[2].type == VK_REPLY_NIL, "MGET[2]==NIL");
+    CHECK(mget_reps[3].type == VK_REPLY_STRING && mget_reps[3].str_len == 3 && memcmp(mget_reps[3].ptr, "vb1", 3) == 0, "MGET[3]==vb1");
+    CHECK(mget_reps[4].type == VK_REPLY_STRING && mget_reps[4].str_len == 3 && memcmp(mget_reps[4].ptr, "va2", 3) == 0, "MGET[4]==va2");
+    valkey_rdma_cluster_batch_free_replies(mget_reps, 5);
+
+    /* CLU-2: Cluster pipelined batch with cross-shard ops, embedded WRONGTYPE, and mid-batch ASK redirect */
+    const void *lp_argv[3] = {"LPUSH", ka_list, "item"};
+    uint32_t lp_lens[3] = {5, (uint32_t)strlen(ka_list), 4};
+    valkey_rdma_reply_t lprep;
+    CHECK(valkey_rdma_cluster_exec(cl, ka_list, (uint32_t)strlen(ka_list), 3, lp_argv, lp_lens, &lprep) == VALKEY_RDMA_FFM_OK, "seed list");
+    valkey_rdma_reply_free(&lprep);
+
+    /* Seed kb1 on node C and inject one-shot ASK redirect on B for GET so mid-batch ASK is exercised! */
+    CHECK(valkey_rdma_cmd_set(ctl_c, kb1, (uint32_t)strlen(kb1), "from-ask-c", 10, 0, VK_SET_FLAG_NONE) == 1, "seed kb1 on C");
+    uint16_t sb1 = valkey_rdma_key_slot(kb1, (uint32_t)strlen(kb1));
+    char ask_err[64];
+    snprintf(ask_err, sizeof(ask_err), "ASK %u 127.0.0.1:%d", (unsigned)sb1, pc);
+    const char *redir_ask[] = {"FAKE", "REDIRECT", ask_err, "GET", "1"};
+    fake_cmd(ctl_b, 5, redir_ask);
+
+    valkey_rdma_cluster_batch_t *cb = valkey_rdma_cluster_batch_create(cl);
+    CHECK(cb != NULL, "cluster_batch_create");
+    const void *b0[2] = {"GET", ka1}; uint32_t b0l[2] = {3, (uint32_t)strlen(ka1)};
+    const void *b1[2] = {"GET", kb1}; uint32_t b1l[2] = {3, (uint32_t)strlen(kb1)};
+    const void *b2[2] = {"GET", ka_list}; uint32_t b2l[2] = {3, (uint32_t)strlen(ka_list)};
+    const void *b3[2] = {"GET", kb2}; uint32_t b3l[2] = {3, (uint32_t)strlen(kb2)};
+    CHECK(valkey_rdma_cluster_batch_add(cb, ka1, (uint32_t)strlen(ka1), 2, b0, b0l) == VALKEY_RDMA_FFM_OK, "batch add 0");
+    CHECK(valkey_rdma_cluster_batch_add(cb, kb1, (uint32_t)strlen(kb1), 2, b1, b1l) == VALKEY_RDMA_FFM_OK, "batch add 1");
+    CHECK(valkey_rdma_cluster_batch_add(cb, ka_list, (uint32_t)strlen(ka_list), 2, b2, b2l) == VALKEY_RDMA_FFM_OK, "batch add 2");
+    CHECK(valkey_rdma_cluster_batch_add(cb, kb2, (uint32_t)strlen(kb2), 2, b3, b3l) == VALKEY_RDMA_FFM_OK, "batch add 3");
+    CHECK(valkey_rdma_cluster_batch_count(cb) == 4, "batch count == 4");
+
+    valkey_rdma_reply_t breps[4];
+    CHECK(valkey_rdma_cluster_batch_exec(cb, breps, 4) == 4, "CLU-2: batch_exec returned 4 replies");
+    CHECK(breps[0].type == VK_REPLY_STRING && breps[0].str_len == 3 && memcmp(breps[0].ptr, "va1", 3) == 0, "CLU-2: batch[0]==va1");
+    CHECK(breps[1].type == VK_REPLY_STRING && breps[1].str_len == 10 && memcmp(breps[1].ptr, "from-ask-c", 10) == 0, "CLU-2: batch[1] followed mid-batch ASK to C");
+    CHECK(breps[2].type == VK_REPLY_ERROR && breps[2].ptr && strstr((const char *)breps[2].ptr, "WRONGTYPE") != NULL, "CLU-2: batch[2] preserved WRONGTYPE");
+    CHECK(breps[3].type == VK_REPLY_STRING && breps[3].str_len == 3 && memcmp(breps[3].ptr, "vb2", 3) == 0, "CLU-2: batch[3]==vb2");
+    valkey_rdma_cluster_batch_free_replies(breps, 4);
+    valkey_rdma_cluster_batch_free(cb);
+
+    /* CLU-3: Cross-slot DEL multi */
+    int64_t deleted = valkey_rdma_cluster_del_multi(cl, 4, mkeys, mklens);
+    CHECK(deleted == 4, "CLU-3: del_multi deleted all 4 cross-shard keys");
+
+    /* Regression: MULTI/WATCH rejected in cluster batch, while slot-0 MULTI+SET+EXEC works with connections_per_node=4 */
+    {
+        valkey_rdma_cluster_batch_t *txb = valkey_rdma_cluster_batch_create(cl);
+        const void *ma[1] = {"MULTI"}; uint32_t ml[1] = {5};
+        const void *wa[2] = {"WATCH", ka1}; uint32_t wl[2] = {5, (uint32_t)strlen(ka1)};
+        CHECK(valkey_rdma_cluster_batch_add(txb, ka1, (uint32_t)strlen(ka1), 1, ma, ml) != VALKEY_RDMA_FFM_OK,
+              "cluster_batch_add rejects MULTI");
+        CHECK(valkey_rdma_cluster_batch_add(txb, ka1, (uint32_t)strlen(ka1), 2, wa, wl) != VALKEY_RDMA_FFM_OK,
+              "cluster_batch_add rejects WATCH");
+        valkey_rdma_cluster_batch_free(txb);
+
+        valkey_rdma_reply_t txr;
+        CHECK(valkey_rdma_cluster_exec(cl, ka1, (uint32_t)strlen(ka1), 1, ma, ml, &txr) == VALKEY_RDMA_FFM_OK, "slot-0 MULTI");
+        valkey_rdma_reply_free(&txr);
+        const void *sa[3] = {"SET", ka1, "tx4"}; uint32_t sl[3] = {3, (uint32_t)strlen(ka1), 3};
+        CHECK(valkey_rdma_cluster_exec(cl, ka1, (uint32_t)strlen(ka1), 3, sa, sl, &txr) == VALKEY_RDMA_FFM_OK, "slot-0 queued SET");
+        valkey_rdma_reply_free(&txr);
+        const void *ea[1] = {"EXEC"}; uint32_t el[1] = {4};
+        CHECK(valkey_rdma_cluster_exec(cl, ka1, (uint32_t)strlen(ka1), 1, ea, el, &txr) == VALKEY_RDMA_FFM_OK &&
+                  txr.type == VK_REPLY_ARRAY && txr.str_len == 1,
+              "slot-0 EXEC succeeded with connections_per_node=4");
+        valkey_rdma_reply_free(&txr);
+    }
+
+    /* Regression: mid-batch MOVED redirect follows hint and updates topology */
+    {
+        CHECK(valkey_rdma_cmd_set(ctl_c, kb2, (uint32_t)strlen(kb2), "moved-to-c", 10, 0, VK_SET_FLAG_NONE) == 1,
+              "seed kb2 on C");
+        uint16_t sb2 = valkey_rdma_key_slot(kb2, (uint32_t)strlen(kb2));
+        char moved_err[64];
+        snprintf(moved_err, sizeof(moved_err), "MOVED %u 127.0.0.1:%d", (unsigned)sb2, pc);
+        const char *redir_moved[] = {"FAKE", "REDIRECT", moved_err, "GET", "1"};
+        fake_cmd(ctl_b, 5, redir_moved);
+
+        valkey_rdma_cluster_batch_t *mb = valkey_rdma_cluster_batch_create(cl);
+        const void *g0[2] = {"GET", kb2}; uint32_t g0l[2] = {3, (uint32_t)strlen(kb2)};
+        CHECK(valkey_rdma_cluster_batch_add(mb, kb2, (uint32_t)strlen(kb2), 2, g0, g0l) == VALKEY_RDMA_FFM_OK, "add MOVED GET");
+        valkey_rdma_reply_t mr[1];
+        CHECK(valkey_rdma_cluster_batch_exec(mb, mr, 1) == 1, "MOVED batch exec");
+        CHECK(mr[0].type == VK_REPLY_STRING && mr[0].str_len == 10 && memcmp(mr[0].ptr, "moved-to-c", 10) == 0,
+              "CLU-2: mid-batch MOVED routed to C");
+        valkey_rdma_cluster_batch_free_replies(mr, 1);
+        valkey_rdma_cluster_batch_free(mb);
+    }
+
+    /* Regression: mid-flight APPLY_AND_DROP on INCRBY inside cluster batch under SAFE_ONLY MUST NOT replay! */
+    {
+        CHECK(valkey_rdma_cluster_set_retry_policy(cl, VK_RETRY_SAFE_ONLY) == VALKEY_RDMA_FFM_OK, "set SAFE_ONLY");
+        const char *drop_incr[] = {"FAKE", "APPLY_AND_DROP", "INCRBY", "1"};
+        fake_cmd(ctl_a, 4, drop_incr);
+
+        valkey_rdma_cluster_batch_t *ib = valkey_rdma_cluster_batch_create(cl);
+        const void *ia[3] = {"INCRBY", ka2, "1"}; uint32_t il[3] = {6, (uint32_t)strlen(ka2), 1};
+        CHECK(valkey_rdma_cluster_batch_add(ib, ka2, (uint32_t)strlen(ka2), 3, ia, il) == VALKEY_RDMA_FFM_OK, "add INCRBY");
+        valkey_rdma_reply_t ir[1];
+        CHECK(valkey_rdma_cluster_batch_exec(ib, ir, 1) == 1, "drop batch exec");
+        CHECK(ir[0].type == VK_REPLY_ERROR && ir[0].integer < 0,
+              "dropped INCRBY returned transport error (integer < 0) without replaying");
+        valkey_rdma_cluster_batch_free_replies(ir, 1);
+        valkey_rdma_cluster_batch_free(ib);
+
+        const void *gp = NULL; uint32_t gl = 0;
+        CHECK(valkey_rdma_cmd_get(ctl_a, ka2, (uint32_t)strlen(ka2), &gp, &gl) == 1 && gl == 1 && memcmp(gp, "1", 1) == 0,
+              "INCRBY applied exactly once on server (not replayed!)");
+
+        /* Regression (RT-3): WATCH + cluster batch GET with mid-flight DROP MUST NOT silently retry! */
+        const void *wa[2] = {"WATCH", ka1}; uint32_t wl[2] = {5, (uint32_t)strlen(ka1)};
+        valkey_rdma_reply_t wr;
+        CHECK(valkey_rdma_cluster_exec(cl, ka1, (uint32_t)strlen(ka1), 2, wa, wl, &wr) == VALKEY_RDMA_FFM_OK,
+              "WATCH before batch");
+        valkey_rdma_reply_free(&wr);
+        const char *drop_get[] = {"FAKE", "DROP_NEXT", "GET", "1"};
+        fake_cmd(ctl_a, 4, drop_get);
+        valkey_rdma_cluster_batch_t *wb = valkey_rdma_cluster_batch_create(cl);
+        const void *ga[2] = {"GET", ka1}; uint32_t gls[2] = {3, (uint32_t)strlen(ka1)};
+        CHECK(valkey_rdma_cluster_batch_add(wb, ka1, (uint32_t)strlen(ka1), 2, ga, gls) == VALKEY_RDMA_FFM_OK, "add GET");
+        valkey_rdma_reply_t wrep[1];
+        CHECK(valkey_rdma_cluster_batch_exec(wb, wrep, 1) == 1, "watched batch exec");
+        CHECK(wrep[0].type == VK_REPLY_ERROR && wrep[0].integer < 0,
+              "RT-3: drop during WATCH+batch GET returned transport error (no silent retry)");
+        valkey_rdma_cluster_batch_free_replies(wrep, 1);
+        valkey_rdma_cluster_batch_free(wb);
+
+        /* Regression: flushed-TX batch_add failure must NOT replay earlier INCRBY! */
+        const char *drop_incr2[] = {"FAKE", "APPLY_AND_DROP", "INCRBY", "1"};
+        fake_cmd(ctl_a, 4, drop_incr2);
+        char *big_val = (char *)malloc(20000);
+        CHECK(big_val != NULL, "alloc 20KB");
+        memset(big_val, 'X', 20000);
+        valkey_rdma_cluster_batch_t *fb = valkey_rdma_cluster_batch_create(cl);
+        CHECK(valkey_rdma_cluster_batch_add(fb, ka2, (uint32_t)strlen(ka2), 3, ia, il) == VALKEY_RDMA_FFM_OK, "add INCRBY");
+        /* Queue 6 x 20KB SETs (>64KB TX buf) so batch_add flushes INCRBY mid-add while server drops */
+        for (int bi = 0; bi < 6; bi++) {
+            const void *bsa[3] = {"SET", ka1, big_val};
+            uint32_t bsl[3] = {3, (uint32_t)strlen(ka1), 20000};
+            CHECK(valkey_rdma_cluster_batch_add(fb, ka1, (uint32_t)strlen(ka1), 3, bsa, bsl) == VALKEY_RDMA_FFM_OK, "add big SET");
+        }
+        valkey_rdma_reply_t freps[7];
+        CHECK(valkey_rdma_cluster_batch_exec(fb, freps, 7) == 7, "flushed-TX batch exec");
+        CHECK(freps[0].type == VK_REPLY_ERROR && freps[0].integer < 0,
+              "flushed-TX INCRBY returned transport error without replay");
+        valkey_rdma_cluster_batch_free_replies(freps, 7);
+        valkey_rdma_cluster_batch_free(fb);
+        free(big_val);
+        CHECK(valkey_rdma_cmd_get(ctl_a, ka2, (uint32_t)strlen(ka2), &gp, &gl) == 1 && gl == 1 && memcmp(gp, "2", 1) == 0,
+              "flushed-TX INCRBY applied exactly once (value == 2, not 3)");
+    }
+
+    /* CLU-4: Periodic background topology refresh discovers new 3rd shard C without MOVED */
+    CHECK(valkey_rdma_cluster_refresh_slots(cl) == VALKEY_RDMA_FFM_OK, "sync to 2-node topology");
+    CHECK(valkey_rdma_cluster_node_count(cl) == 2, "node_count == 2 before bg refresh");
+    const char *slots_abc[] = {
+        "FAKE", "SET_CLUSTER_SLOTS",
+        "0", "5460", "127.0.0.1", pa_s,
+        "5461", "10922", "127.0.0.1", pb_s,
+        "10923", "16383", "127.0.0.1", pc_s
+    };
+    fake_cmd(ctl_a, 14, slots_abc);
+    fake_cmd(ctl_b, 14, slots_abc);
+    fake_cmd(ctl_c, 14, slots_abc);
+    CHECK(valkey_rdma_cluster_set_topology_refresh_ms(cl, 80) == VALKEY_RDMA_FFM_OK, "enable bg refresh 80ms");
+    int64_t deadline = test_now_ms() + 2000;
+    while (test_now_ms() < deadline && valkey_rdma_cluster_node_count(cl) != 3) {
+        struct timespec step = {0, 20 * 1000 * 1000L};
+        nanosleep(&step, NULL);
+    }
+    CHECK(valkey_rdma_cluster_node_count(cl) == 3, "CLU-4: background refresh discovered 3rd shard automatically");
+
+    /* Regression (RT-3 + CLU-4): background & explicit topology refresh must NEVER disturb active WATCH on slot 0! */
+    {
+        CHECK(valkey_rdma_cmd_set(ctl_a, ka1, (uint32_t)strlen(ka1), "before-watch", 12, 0, VK_SET_FLAG_NONE) == 1,
+              "seed ka1 before WATCH");
+        const void *wa[2] = {"WATCH", ka1}; uint32_t wl[2] = {5, (uint32_t)strlen(ka1)};
+        valkey_rdma_reply_t rep;
+        CHECK(valkey_rdma_cluster_exec(cl, ka1, (uint32_t)strlen(ka1), 2, wa, wl, &rep) == VALKEY_RDMA_FFM_OK,
+              "WATCH ka1");
+        valkey_rdma_reply_free(&rep);
+
+        /* Even if shard A would drop CLUSTER SLOTS, refresh must skip watched slot 0 completely! */
+        const char *drop_clu[] = {"FAKE", "DROP_NEXT", "CLUSTER", "2"};
+        fake_cmd(ctl_a, 4, drop_clu);
+        struct timespec wait_bg = {0, 220 * 1000 * 1000L};
+        nanosleep(&wait_bg, NULL);
+        CHECK(valkey_rdma_cluster_refresh_slots(cl) == VALKEY_RDMA_FFM_OK,
+              "explicit refresh succeeded via healthy sibling while slot 0 watched");
+
+        /* Concurrent modification of watched key must abort EXEC (VK_REPLY_NIL), proving WATCH survived! */
+        CHECK(valkey_rdma_cmd_set(ctl_a, ka1, (uint32_t)strlen(ka1), "concurrent", 10, 0, VK_SET_FLAG_NONE) == 1,
+              "concurrently modify ka1");
+        const void *ma[1] = {"MULTI"}; uint32_t ml[1] = {5};
+        const void *sa[3] = {"SET", ka1, "must-abort"}; uint32_t sl[3] = {3, (uint32_t)strlen(ka1), 10};
+        const void *ea[1] = {"EXEC"}; uint32_t el[1] = {4};
+        CHECK(valkey_rdma_cluster_exec(cl, ka1, (uint32_t)strlen(ka1), 1, ma, ml, &rep) == VALKEY_RDMA_FFM_OK, "MULTI after bg refresh");
+        valkey_rdma_reply_free(&rep);
+        CHECK(valkey_rdma_cluster_exec(cl, ka1, (uint32_t)strlen(ka1), 3, sa, sl, &rep) == VALKEY_RDMA_FFM_OK, "SET in MULTI");
+        valkey_rdma_reply_free(&rep);
+        CHECK(valkey_rdma_cluster_exec(cl, ka1, (uint32_t)strlen(ka1), 1, ea, el, &rep) == VALKEY_RDMA_FFM_OK &&
+                  rep.type == VK_REPLY_NIL,
+              "RT-3: EXEC aborted (NIL) — WATCH survived background/explicit refresh without silent reconnect");
+        valkey_rdma_reply_free(&rep);
+    }
+
+    CHECK(valkey_rdma_cluster_set_topology_refresh_ms(cl, 0) == VALKEY_RDMA_FFM_OK, "disable bg refresh cleanly");
+
+    /* Regression: dead-shard multi-key batch short-circuits instead of 470ms backoff per key */
+    {
+        CHECK(valkey_rdma_cmd_set(ctl_a, ka1, (uint32_t)strlen(ka1), "alive-a", 7, 0, VK_SET_FLAG_NONE) == 1, "seed alive-a");
+        valkey_rdma_engine_close(ctl_c);
+        ctl_c = NULL;
+        kill(srv_c, SIGTERM);
+        waitpid(srv_c, NULL, 0);
+        srv_c = -1;
+
+        char dead_keys_buf[20][32];
+        const void *dk[21];
+        uint32_t dkl[21];
+        dk[0] = ka1;
+        dkl[0] = (uint32_t)strlen(ka1);
+        int found_c = 0;
+        for (int i = 0; i < 2000 && found_c < 20; i++) {
+            char cand[32];
+            snprintf(cand, sizeof(cand), "deadc:k:%d", i);
+            uint16_t s = valkey_rdma_key_slot(cand, (uint32_t)strlen(cand));
+            if (s >= 10923) {
+                snprintf(dead_keys_buf[found_c], sizeof(dead_keys_buf[found_c]), "%s", cand);
+                dk[1 + found_c] = dead_keys_buf[found_c];
+                dkl[1 + found_c] = (uint32_t)strlen(dead_keys_buf[found_c]);
+                found_c++;
+            }
+        }
+        CHECK(found_c == 20, "found 20 keys on dead shard C");
+        valkey_rdma_reply_t dreps[21];
+        int64_t dt0 = test_now_ms();
+        CHECK(valkey_rdma_cluster_mget(cl, 21, dk, dkl, dreps) == 21, "dead-shard MGET returned 21 replies");
+        int64_t delapsed = test_now_ms() - dt0;
+        CHECK(delapsed < 2000, "dead-shard 20-key MGET short-circuited fast (<2000ms vs ~9.4s serial)");
+        CHECK(dreps[0].type == VK_REPLY_STRING && dreps[0].str_len == 7 && memcmp(dreps[0].ptr, "alive-a", 7) == 0,
+              "healthy shard A key succeeded alongside dead shard C");
+        for (int i = 1; i < 21; i++) {
+            CHECK(dreps[i].type == VK_REPLY_ERROR && dreps[i].integer < 0,
+                  "dead shard C key returned transport error (integer < 0)");
+        }
+        valkey_rdma_cluster_batch_free_replies(dreps, 21);
+    }
+
+    valkey_rdma_cluster_close(cl);
+    valkey_rdma_engine_close(ctl_a);
+    valkey_rdma_engine_close(ctl_b);
+    if (ctl_c) valkey_rdma_engine_close(ctl_c);
+    kill(srv_a, SIGTERM);
+    kill(srv_b, SIGTERM);
+    if (srv_c > 0) kill(srv_c, SIGTERM);
+    waitpid(srv_a, NULL, 0);
+    waitpid(srv_b, NULL, 0);
+    if (srv_c > 0) waitpid(srv_c, NULL, 0);
+    printf("  [PASS] test_phase3_cluster_scaling (CLU-1 %lldms same-shard parallel, CLU-2 batch+ASK+WRONGTYPE, CLU-3 mset/mget/del_multi, CLU-4 bg refresh)\n",
+           (long long)elapsed);
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -3043,6 +3406,7 @@ int main(void) {
     test_tls_mtls_and_credential_rotation();
     test_cluster_read_from_replicas();
     test_sentinel_live_watcher_and_replicas();
+    test_phase3_cluster_scaling();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

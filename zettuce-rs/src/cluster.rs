@@ -200,6 +200,32 @@ impl ClusterClient {
                 return Err(Error::Rdma("cluster set_read_from failed".into()));
             }
         }
+        if options.connections_per_node != 1 {
+            let cpc = unsafe {
+                ffi::valkey_rdma_cluster_set_connections_per_node(
+                    handle,
+                    options.connections_per_node,
+                )
+            };
+            if cpc != ffi::VALKEY_RDMA_FFM_OK {
+                unsafe { ffi::valkey_rdma_cluster_close(handle) };
+                return Err(Error::InvalidArg(
+                    "connections_per_node must be between 1 and 16".into(),
+                ));
+            }
+        }
+        if options.topology_refresh_ms != 0 {
+            let trc = unsafe {
+                ffi::valkey_rdma_cluster_set_topology_refresh_ms(
+                    handle,
+                    options.topology_refresh_ms,
+                )
+            };
+            if trc != ffi::VALKEY_RDMA_FFM_OK {
+                unsafe { ffi::valkey_rdma_cluster_close(handle) };
+                return Err(Error::InvalidArg("invalid topology_refresh_ms".into()));
+            }
+        }
         Ok(Self {
             handle,
             _cred_box: cred_box,
@@ -217,6 +243,111 @@ impl ClusterClient {
 
     pub fn read_from(&self) -> ReadFrom {
         ReadFrom::from_c_int(unsafe { ffi::valkey_rdma_cluster_get_read_from(self.handle) })
+    }
+
+    pub fn set_connections_per_node(&self, count: i32) -> Result<()> {
+        let rc = unsafe { ffi::valkey_rdma_cluster_set_connections_per_node(self.handle, count) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::InvalidArg(
+                "connections_per_node must be between 1 and 16".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn connections_per_node(&self) -> i32 {
+        unsafe { ffi::valkey_rdma_cluster_get_connections_per_node(self.handle) }
+    }
+
+    pub fn set_topology_refresh_ms(&self, interval_ms: i32) -> Result<()> {
+        let rc =
+            unsafe { ffi::valkey_rdma_cluster_set_topology_refresh_ms(self.handle, interval_ms) };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::InvalidArg("invalid topology_refresh_ms".into()));
+        }
+        Ok(())
+    }
+
+    pub fn batch(&self) -> Result<ClusterBatch<'_>> {
+        let bh = unsafe { ffi::valkey_rdma_cluster_batch_create(self.handle) };
+        if bh.is_null() {
+            return Err(Error::Rdma(format!(
+                "cluster batch_create failed: {}",
+                self.last_error()
+            )));
+        }
+        Ok(ClusterBatch {
+            cluster: self,
+            handle: bh,
+        })
+    }
+
+    /// Cross-slot scatter-gather MGET across arbitrary keys in exact input order.
+    pub fn mget(&self, keys: &[&str]) -> Result<Vec<Option<String>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut b = self.batch()?;
+        for k in keys {
+            b.get(k)?;
+        }
+        let vals = b.execute_checked()?;
+        let mut out = Vec::with_capacity(vals.len());
+        for v in vals {
+            match v {
+                Value::Nil => out.push(None),
+                Value::Error(msg) => return Err(Error::Server(msg)),
+                Value::Bytes(bytes) => out.push(Some(
+                    String::from_utf8(bytes)
+                        .map_err(|e| Error::InvalidArg(format!("invalid UTF-8: {e}")))?,
+                )),
+                other => {
+                    return Err(Error::Rdma(format!(
+                        "cluster mget unexpected reply: {other:?}"
+                    )))
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Cross-slot scatter-gather MSET across arbitrary key-value pairs.
+    pub fn mset(&self, pairs: &[(&str, &str)]) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut b = self.batch()?;
+        for (k, v) in pairs {
+            b.set(k, v)?;
+        }
+        let vals = b.execute_checked()?;
+        for v in vals {
+            if let Value::Error(msg) = v {
+                return Err(Error::Server(msg));
+            }
+        }
+        Ok(())
+    }
+
+    /// Cross-slot scatter-gather DEL across arbitrary keys, returning total deleted count.
+    pub fn del_multi(&self, keys: &[&str]) -> Result<i64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut b = self.batch()?;
+        for k in keys {
+            b.del(k)?;
+        }
+        let vals = b.execute_checked()?;
+        let mut total = 0i64;
+        for v in vals {
+            match v {
+                Value::Error(msg) => return Err(Error::Server(msg)),
+                Value::Int(n) => total += n,
+                _ => {}
+            }
+        }
+        Ok(total)
     }
 
     pub fn node_count(&self) -> usize {
@@ -362,5 +493,166 @@ impl ClusterClient {
         let byte_args: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
         let guard = self.exec_reply(routing_key.as_bytes(), &byte_args, "cluster exec failed")?;
         unsafe { decode_reply(&guard.0) }
+    }
+}
+
+struct BatchRepliesGuard(Vec<ffi::ValkeyRdmaReply>);
+
+impl Drop for BatchRepliesGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            unsafe {
+                ffi::valkey_rdma_cluster_batch_free_replies(
+                    self.0.as_mut_ptr(),
+                    self.0.len() as i32,
+                );
+            }
+        }
+    }
+}
+
+/// Shard-aware pipelined batch builder for [`ClusterClient`] (CLU-2).
+pub struct ClusterBatch<'a> {
+    cluster: &'a ClusterClient,
+    handle: *mut ffi::valkey_rdma_cluster_batch_t,
+}
+
+impl Drop for ClusterBatch<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { ffi::valkey_rdma_cluster_batch_free(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+impl<'a> ClusterBatch<'a> {
+    pub fn len(&self) -> usize {
+        unsafe { ffi::valkey_rdma_cluster_batch_count(self.handle).max(0) as usize }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn reset(&mut self) -> &mut Self {
+        unsafe { ffi::valkey_rdma_cluster_batch_reset(self.handle) };
+        self
+    }
+
+    pub fn command(&mut self, routing_key: &[u8], args: &[&[u8]]) -> Result<&mut Self> {
+        let rk_len = checked_arg_len(routing_key.len())?;
+        let argc = checked_argc(args.len())?;
+        let ptrs: Vec<*const c_void> = args.iter().map(|s| s.as_ptr() as *const c_void).collect();
+        let mut lens: Vec<u32> = Vec::with_capacity(args.len());
+        for s in args {
+            lens.push(checked_arg_len(s.len())?);
+        }
+        let rc = unsafe {
+            ffi::valkey_rdma_cluster_batch_add(
+                self.handle,
+                if routing_key.is_empty() {
+                    ptr::null()
+                } else {
+                    routing_key.as_ptr() as *const c_void
+                },
+                rk_len,
+                argc,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(Error::Rdma(format!(
+                "cluster batch add failed: {}",
+                self.cluster.last_error()
+            )));
+        }
+        Ok(self)
+    }
+
+    pub fn get(&mut self, key: &str) -> Result<&mut Self> {
+        let kb = key.as_bytes();
+        self.command(kb, &[b"GET", kb])
+    }
+
+    pub fn set(&mut self, key: &str, val: &str) -> Result<&mut Self> {
+        let (kb, vb) = (key.as_bytes(), val.as_bytes());
+        self.command(kb, &[b"SET", kb, vb])
+    }
+
+    pub fn del(&mut self, key: &str) -> Result<&mut Self> {
+        let kb = key.as_bytes();
+        self.command(kb, &[b"DEL", kb])
+    }
+
+    pub fn incr_by(&mut self, key: &str, delta: i64) -> Result<&mut Self> {
+        let kb = key.as_bytes();
+        let d = delta.to_string();
+        self.command(kb, &[b"INCRBY", kb, d.as_bytes()])
+    }
+
+    /// Execute the batch and return a per-command `Result<Value>`, preserving completed sibling
+    /// results while cleanly distinguishing transport failures (`Err(Error::Rdma)`) from server
+    /// rejections (`Err(Error::Server)`).
+    pub fn execute_results(&mut self) -> Result<Vec<Result<Value>>> {
+        let n = self.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut guard = BatchRepliesGuard(vec![ffi::ValkeyRdmaReply::default(); n]);
+        let got = unsafe {
+            ffi::valkey_rdma_cluster_batch_exec(
+                self.handle,
+                guard.0.as_mut_ptr(),
+                n as i32,
+            )
+        };
+        if got < 0 {
+            guard.0.clear();
+            return Err(Error::Rdma(format!(
+                "cluster batch exec failed: {}",
+                self.cluster.last_error()
+            )));
+        }
+        guard.0.truncate(got as usize);
+        let mut out = Vec::with_capacity(guard.0.len());
+        for rep in &guard.0 {
+            if rep.r#type == ffi::VK_REPLY_ERROR {
+                let bytes = if rep.str_len == 0 || rep.ptr.is_null() {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(rep.ptr as *const u8, rep.str_len as usize) }
+                };
+                let msg = String::from_utf8_lossy(bytes).into_owned();
+                if rep.integer < 0 {
+                    out.push(Err(Error::Rdma(msg)));
+                } else {
+                    out.push(Err(Error::Server(msg)));
+                }
+            } else {
+                out.push(unsafe { decode_reply(rep) });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute the batch, returning server rejections as `Value::Error` elements while surfacing
+    /// any transport failure as `Err(Error::Rdma)` (never disguised as a server error).
+    pub fn execute(&mut self) -> Result<Vec<Value>> {
+        let items = self.execute_results()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Ok(v) => out.push(v),
+                Err(Error::Server(msg)) => out.push(Value::Error(msg)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    fn execute_checked(&mut self) -> Result<Vec<Value>> {
+        self.execute()
     }
 }

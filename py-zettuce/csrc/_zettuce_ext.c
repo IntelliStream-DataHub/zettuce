@@ -127,7 +127,11 @@ static void cluster_capsule_destructor(PyObject *cap) {
     }
     pthread_mutex_unlock(&g->mu);
     if (to_close != NULL) {
+        /* Release GIL around cluster_close because it may join the background refresh thread
+         * which could invoke a Python credentials_provider via PyGILState_Ensure(). */
+        Py_BEGIN_ALLOW_THREADS
         valkey_rdma_cluster_close(to_close);
+        Py_END_ALLOW_THREADS
     }
     if (free_guard) {
         Py_XDECREF(g->cred_cb);
@@ -2107,6 +2111,217 @@ static PyObject *py_cluster_exec(PyObject *self, PyObject *const *args, Py_ssize
     return res;
 }
 
+static PyObject *py_cluster_set_connections_per_node(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "cluster_set_connections_per_node(cl, count)");
+        return NULL;
+    }
+    long cnt = PyLong_AsLong(args[1]);
+    if (PyErr_Occurred()) return NULL;
+    if (cnt < 1 || cnt > 16) {
+        PyErr_SetString(PyExc_ValueError, "connections_per_node must be between 1 and 16");
+        return NULL;
+    }
+    py_cluster_guard_t *g = NULL;
+    valkey_rdma_cluster_t *cl = cluster_acquire(args[0], &g);
+    if (!cl) return NULL;
+    int32_t rc = valkey_rdma_cluster_set_connections_per_node(cl, (int32_t)cnt);
+    cluster_release(g);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_SetString(PyExc_ValueError, "connections_per_node must be between 1 and 16");
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_cluster_get_connections_per_node(PyObject *self, PyObject *cap) {
+    (void)self;
+    py_cluster_guard_t *g = NULL;
+    valkey_rdma_cluster_t *cl = cluster_acquire(cap, &g);
+    if (!cl) return NULL;
+    int32_t n = valkey_rdma_cluster_get_connections_per_node(cl);
+    cluster_release(g);
+    return PyLong_FromLong(n);
+}
+
+static PyObject *py_cluster_set_topology_refresh_ms(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "cluster_set_topology_refresh_ms(cl, interval_ms)");
+        return NULL;
+    }
+    long ms = PyLong_AsLong(args[1]);
+    if (PyErr_Occurred()) return NULL;
+    if (ms < 0 || ms > INT32_MAX) {
+        PyErr_SetString(PyExc_ValueError, "invalid topology_refresh_ms (must be 0..INT32_MAX)");
+        return NULL;
+    }
+    py_cluster_guard_t *g = NULL;
+    valkey_rdma_cluster_t *cl = cluster_acquire(args[0], &g);
+    if (!cl) return NULL;
+    int32_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = valkey_rdma_cluster_set_topology_refresh_ms(cl, (int32_t)ms);
+    Py_END_ALLOW_THREADS
+    cluster_release(g);
+    if (rc != VALKEY_RDMA_FFM_OK) {
+        PyErr_SetString(PyExc_ValueError, "invalid topology_refresh_ms (must be >= 0)");
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *py_cluster_batch_exec(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "cluster_batch_exec(cl, items_seq, decode_str)");
+        return NULL;
+    }
+    PyObject *seq = PySequence_Fast(args[1], "items_seq must be a sequence of (routing_key, args)");
+    if (!seq) return NULL;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    int decode_str = PyObject_IsTrue(args[2]);
+    if (PyErr_Occurred()) {
+        Py_DECREF(seq);
+        return NULL;
+    }
+    if (n == 0) {
+        Py_DECREF(seq);
+        return PyList_New(0);
+    }
+    if (n > INT32_MAX) {
+        Py_DECREF(seq);
+        PyErr_SetString(PyExc_ValueError, "cluster batch size exceeds INT32_MAX");
+        return NULL;
+    }
+
+    py_cluster_guard_t *g = NULL;
+    valkey_rdma_cluster_t *cl = cluster_acquire(args[0], &g);
+    if (!cl) {
+        Py_DECREF(seq);
+        return NULL;
+    }
+
+    valkey_rdma_cluster_batch_t *b = valkey_rdma_cluster_batch_create(cl);
+    if (!b) {
+        Py_DECREF(seq);
+        PyErr_Format(RdmaError, "Cluster batch create failed: %s", valkey_rdma_cluster_last_error(cl));
+        cluster_release(g);
+        return NULL;
+    }
+
+    PyObject **items = PySequence_Fast_ITEMS(seq);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *pair = PySequence_Fast(items[i], "each batch item must be a (routing_key, args) pair");
+        if (!pair || PySequence_Fast_GET_SIZE(pair) != 2) {
+            Py_XDECREF(pair);
+            valkey_rdma_cluster_batch_free(b);
+            Py_DECREF(seq);
+            cluster_release(g);
+            if (!PyErr_Occurred()) {
+                PyErr_SetString(PyExc_ValueError, "each batch item must have length 2: (routing_key, args)");
+            }
+            return NULL;
+        }
+        PyObject *rk_obj = PySequence_Fast_GET_ITEM(pair, 0);
+        PyObject *cmd_obj = PySequence_Fast_GET_ITEM(pair, 1);
+
+        const void *rkptr = NULL;
+        uint32_t rklen = 0;
+        py_arg_pin_t rkpin;
+        memset(&rkpin, 0, sizeof(rkpin));
+        if (rk_obj != Py_None) {
+            if (extract_arg_bytes(rk_obj, &rkptr, &rklen, &rkpin) != 0) {
+                Py_DECREF(pair);
+                valkey_rdma_cluster_batch_free(b);
+                Py_DECREF(seq);
+                cluster_release(g);
+                return NULL;
+            }
+        }
+        const void *s_ptrs[32];
+        uint32_t s_lens[32];
+        py_arg_pin_t s_pins[32];
+        const void **ptrs = NULL;
+        uint32_t *lens = NULL;
+        py_arg_pin_t *pins = NULL;
+        int32_t argc = 0;
+        if (unpack_argv_seq(cmd_obj, &argc, s_ptrs, s_lens, s_pins, &ptrs, &lens, &pins) != 0) {
+            py_arg_pin_release(&rkpin);
+            Py_DECREF(pair);
+            valkey_rdma_cluster_batch_free(b);
+            Py_DECREF(seq);
+            cluster_release(g);
+            return NULL;
+        }
+        int32_t arc = valkey_rdma_cluster_batch_add(b, rkptr, rklen, argc, ptrs, lens);
+        release_argv_seq(argc, s_ptrs, ptrs, lens, pins);
+        py_arg_pin_release(&rkpin);
+        Py_DECREF(pair);
+        if (arc != VALKEY_RDMA_FFM_OK) {
+            valkey_rdma_cluster_batch_free(b);
+            Py_DECREF(seq);
+            PyErr_Format(RdmaError, "Cluster batch add failed: %s", valkey_rdma_cluster_last_error(cl));
+            cluster_release(g);
+            return NULL;
+        }
+    }
+    Py_DECREF(seq);
+
+    valkey_rdma_reply_t *reps = (valkey_rdma_reply_t *)calloc((size_t)n, sizeof(*reps));
+    if (!reps) {
+        valkey_rdma_cluster_batch_free(b);
+        cluster_release(g);
+        return PyErr_NoMemory();
+    }
+
+    int32_t got;
+    Py_BEGIN_ALLOW_THREADS
+    got = valkey_rdma_cluster_batch_exec(b, reps, (int32_t)n);
+    Py_END_ALLOW_THREADS
+    valkey_rdma_cluster_batch_free(b);
+
+    if (got < 0) {
+        free(reps);
+        PyErr_Format(RdmaError, "Cluster batch exec failed: %s", valkey_rdma_cluster_last_error(cl));
+        cluster_release(g);
+        return NULL;
+    }
+
+    PyObject *out = PyList_New((Py_ssize_t)got);
+    if (!out) {
+        valkey_rdma_cluster_batch_free_replies(reps, got);
+        free(reps);
+        cluster_release(g);
+        return NULL;
+    }
+    for (int32_t i = 0; i < got; i++) {
+        PyObject *obj;
+        if (reps[i].type == VK_REPLY_ERROR && reps[i].integer < 0) {
+            PyObject *msg_obj = PyUnicode_DecodeUTF8(
+                reps[i].ptr ? (const char *)reps[i].ptr : "cluster transport error",
+                (Py_ssize_t)(reps[i].ptr ? reps[i].str_len : 23), "replace");
+            obj = msg_obj ? PyObject_CallOneArg(RdmaError, msg_obj) : NULL;
+            Py_XDECREF(msg_obj);
+        } else {
+            obj = decode_reply_to_py_ex(&reps[i], decode_str, 0);
+        }
+        if (!obj) {
+            Py_DECREF(out);
+            valkey_rdma_cluster_batch_free_replies(reps, got);
+            free(reps);
+            cluster_release(g);
+            return NULL;
+        }
+        PyList_SET_ITEM(out, i, obj);
+    }
+    valkey_rdma_cluster_batch_free_replies(reps, got);
+    free(reps);
+    cluster_release(g);
+    return out;
+}
+
 /*-------------------------------------------------------------------------
  * Pub/Sub & Sentinel
  *-------------------------------------------------------------------------
@@ -2945,6 +3160,10 @@ static PyMethodDef ValkeyRdmaMethods[] = {
     {"cluster_set_retry_policy", FASTCALL_CAST(py_cluster_set_retry_policy), METH_FASTCALL, "Set cluster retry safety policy."},
     {"cluster_set_read_from", FASTCALL_CAST(py_cluster_set_read_from), METH_FASTCALL, "Set cluster ReadFrom routing policy."},
     {"cluster_get_read_from", py_cluster_get_read_from, METH_O, "Get cluster ReadFrom routing policy."},
+    {"cluster_set_connections_per_node", FASTCALL_CAST(py_cluster_set_connections_per_node), METH_FASTCALL, "Set cluster per-node connection pool size (1..16)."},
+    {"cluster_get_connections_per_node", py_cluster_get_connections_per_node, METH_O, "Get cluster per-node connection pool size."},
+    {"cluster_set_topology_refresh_ms", FASTCALL_CAST(py_cluster_set_topology_refresh_ms), METH_FASTCALL, "Enable/disable periodic background cluster topology refresh."},
+    {"cluster_batch_exec", FASTCALL_CAST(py_cluster_batch_exec), METH_FASTCALL, "Execute shard-grouped pipelined cluster batch."},
     {"cluster_get", FASTCALL_CAST(py_cluster_get), METH_FASTCALL, "Execute cluster-routed GET with MOVED/ASK."},
     {"cluster_set", FASTCALL_CAST(py_cluster_set), METH_FASTCALL, "Execute cluster-routed SET with MOVED/ASK."},
     {"cluster_del", FASTCALL_CAST(py_cluster_del), METH_FASTCALL, "Execute cluster-routed DEL with MOVED/ASK."},
