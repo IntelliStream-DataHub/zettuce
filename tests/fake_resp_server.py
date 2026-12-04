@@ -1,0 +1,1408 @@
+#!/usr/bin/env python3
+"""
+Scripted fake RESP2/RESP3 server (TH-1) shared across C, Java, Rust, and Python test suites.
+
+Supports:
+  - Real per-DB key/value, hash, list, expiry, transaction (MULTI/EXEC/DISCARD/WATCH),
+    Pub/Sub (SUBSCRIBE/PSUBSCRIBE/PUBLISH), Cluster (CLUSTER SLOTS/MOVED/ASK/ASKING/TRYAGAIN),
+    Sentinel (SENTINEL GET-MASTER-ADDR-BY-NAME), AUTH, HELLO 2/3, CLIENT SETNAME, and RESET.
+  - Full command logging (argv, db, conn_id) queryable from Python or via `FAKE LOG` / `FAKE COUNT`.
+  - Non-blocking selector-based I/O with separate per-connection read/write buffers (like Valkey),
+    so large pipelines never deadlock.
+  - Scriptable fault injection (via Python API or inline `FAKE ...` RESP commands):
+      * apply a command to state then drop the connection before replying
+      * drop the connection before applying
+      * stall reads on a connection for N ms (stopping recv so client TX buffers fill and time out)
+      * delay replies by N ms (non-blocking timer, replies late)
+      * send arbitrary raw bytes (including partial frames or hostile oversized headers)
+      * send a Pub/Sub message before a SUBSCRIBE/PSUBSCRIBE ack
+      * force -EXECABORT on EXEC
+      * simulate Cluster redirects (MOVED/ASK/TRYAGAIN/LOADING) and empty/null hosts
+"""
+
+from __future__ import annotations
+
+import argparse
+import binascii
+import os
+import selectors
+import signal
+import socket
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def encode_bulk(data: Optional[bytes]) -> bytes:
+    if data is None:
+        return b"$-1\r\n"
+    return f"${len(data)}\r\n".encode("ascii") + data + b"\r\n"
+
+
+def encode_simple(text: str) -> bytes:
+    return f"+{text}\r\n".encode("utf-8")
+
+
+def encode_error(text: str) -> bytes:
+    return f"-{text}\r\n".encode("utf-8")
+
+
+def encode_int(val: int) -> bytes:
+    return f":{val}\r\n".encode("ascii")
+
+
+def encode_array(items: List[bytes]) -> bytes:
+    out = bytearray(f"*{len(items)}\r\n".encode("ascii"))
+    for it in items:
+        out.extend(it)
+    return bytes(out)
+
+
+def encode_push(items: List[bytes]) -> bytes:
+    out = bytearray(f">{len(items)}\r\n".encode("ascii"))
+    for it in items:
+        out.extend(it)
+    return bytes(out)
+
+
+@dataclass
+class FaultRule:
+    kind: str  # apply_and_drop, drop_next, delay_reply, raw_reply, partial_reply, pubsub_msg_before_ack, execabort, redirect, cluster_slots_error
+    cmd: str = "*"  # uppercase command name or "*"
+    remaining: int = 1
+    delay_ms: int = 0
+    raw_bytes: bytes = b""
+    part2_bytes: bytes = b""
+    close_after: bool = False
+    channel: bytes = b""
+    payload: bytes = b""
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+
+class _ConnState:
+    def __init__(self, conn_id: int, sock: socket.socket):
+        self.conn_id = conn_id
+        self.sock = sock
+        self.in_buf = bytearray()
+        self.in_pos = 0
+        self.out_buf = bytearray()
+        self.out_pos = 0
+        self.db = 0
+        self.resp_version = 2
+        self.authenticated = False
+        self.client_name = b""
+        self.in_multi = False
+        self.multi_queue: List[List[bytes]] = []
+        self.watched_keys: Dict[Tuple[int, bytes], int] = {}
+        self.subscribed_channels: set[bytes] = set()
+        self.subscribed_patterns: set[bytes] = set()
+        self.asking = False
+        self.stall_read_until = 0.0
+        self.stall_after_flush_ms = 0
+        self.delayed_replies: List[Tuple[float, bytes, bool]] = []
+        self.close_after_flush = False
+        self.closed = False
+
+    def queue_out(self, data: bytes) -> None:
+        if not data:
+            return
+        if self.delayed_replies:
+            # Preserve strict FIFO wire ordering behind any delayed or partial reply.
+            tail_ready_at = self.delayed_replies[-1][0]
+            self.delayed_replies.append((tail_ready_at, data, False))
+        else:
+            self.out_buf.extend(data)
+
+    def queue_delayed(self, ready_at: float, data: bytes, close_after: bool = False) -> None:
+        if self.delayed_replies and ready_at < self.delayed_replies[-1][0]:
+            ready_at = self.delayed_replies[-1][0]
+        self.delayed_replies.append((ready_at, data, close_after))
+
+    def request_close_after_flush(self) -> None:
+        if self.delayed_replies:
+            tail_ready_at = self.delayed_replies[-1][0]
+            self.delayed_replies.append((tail_ready_at, b"", True))
+        else:
+            self.close_after_flush = True
+
+    def has_pending_out(self) -> bool:
+        return self.out_pos < len(self.out_buf)
+
+    def compact_in(self) -> None:
+        if self.in_pos > 0:
+            if self.in_pos >= len(self.in_buf):
+                self.in_buf.clear()
+                self.in_pos = 0
+            elif self.in_pos >= 65536 or self.in_pos * 2 >= len(self.in_buf):
+                del self.in_buf[: self.in_pos]
+                self.in_pos = 0
+
+    def compact_out(self) -> None:
+        if self.out_pos > 0:
+            if self.out_pos >= len(self.out_buf):
+                self.out_buf.clear()
+                self.out_pos = 0
+            elif self.out_pos >= 65536 or self.out_pos * 2 >= len(self.out_buf):
+                del self.out_buf[: self.out_pos]
+                self.out_pos = 0
+
+
+def _try_parse_command(buf: bytearray, pos: int) -> Tuple[Optional[List[bytes]], int]:
+    """
+    Parse one RESP array command or inline command starting at `pos`.
+    Returns (argv, new_pos) if complete, or (None, pos) if incomplete.
+    """
+    n = len(buf)
+    if pos >= n:
+        return None, pos
+
+    if buf[pos : pos + 1] == b"*":
+        crlf = buf.find(b"\r\n", pos + 1)
+        if crlf < 0:
+            return None, pos
+        try:
+            argc = int(buf[pos + 1 : crlf])
+        except ValueError:
+            return [b"__INVALID__"], crlf + 2
+        if argc < 0:
+            return [], crlf + 2
+        cur = crlf + 2
+        argv: List[bytes] = []
+        for _ in range(argc):
+            if cur >= n:
+                return None, pos
+            if buf[cur : cur + 1] != b"$":
+                return [b"__INVALID__"], n
+            lcrlf = buf.find(b"\r\n", cur + 1)
+            if lcrlf < 0:
+                return None, pos
+            try:
+                blen = int(buf[cur + 1 : lcrlf])
+            except ValueError:
+                return [b"__INVALID__"], n
+            data_start = lcrlf + 2
+            if blen < 0:
+                argv.append(b"")
+                cur = data_start
+                continue
+            data_end = data_start + blen
+            if data_end + 2 > n:
+                return None, pos
+            argv.append(bytes(buf[data_start:data_end]))
+            cur = data_end + 2
+        return argv, cur
+
+    # Inline command (e.g. "PING\r\n")
+    nl = buf.find(b"\n", pos)
+    if nl < 0:
+        return None, pos
+    line = bytes(buf[pos:nl]).rstrip(b"\r")
+    parts = line.split()
+    return parts, nl + 1
+
+
+class FakeRespServer:
+    """
+    Event-driven scripted RESP2/RESP3 server for testing Zettuce clients.
+    Safe to start in a background thread from Python tests or run standalone via CLI.
+    """
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        unix_path: Optional[str] = None,
+        backlog: int = 128,
+    ):
+        self.host = host
+        self.port = port
+        self.unix_path = unix_path
+        self.backlog = backlog
+
+        self._sel = selectors.DefaultSelector()
+        self._listen_sock: Optional[socket.socket] = None
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+        self._next_conn_id = 1
+        self._conns: Dict[int, _ConnState] = {}
+
+        # Real server state
+        self.dbs: Dict[int, Dict[bytes, Any]] = {}
+        self.expiries: Dict[Tuple[int, bytes], float] = {}
+        self.key_versions: Dict[Tuple[int, bytes], int] = {}
+        self.command_log: List[Dict[str, Any]] = []
+        self.require_auth_user: Optional[bytes] = None
+        self.require_auth_pass: Optional[bytes] = None
+        self.faults: List[FaultRule] = []
+        self.next_conn_stall_ms: int = 0
+        self.cluster_slots_table: Optional[List[Tuple[int, int, Optional[bytes], int]]] = None
+        self.sentinel_masters: Dict[bytes, Tuple[bytes, int]] = {}
+        self.last_asking_seen: int = 0
+
+    def _wake(self) -> None:
+        try:
+            self._wake_w.send(b"x")
+        except OSError:
+            pass
+
+    def start(self) -> Tuple[str, int]:
+        if self.unix_path:
+            try:
+                os.unlink(self.unix_path)
+            except FileNotFoundError:
+                pass
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.bind(self.unix_path)
+            sock.listen(self.backlog)
+            sock.setblocking(False)
+            self._listen_sock = sock
+            bound_host, bound_port = self.unix_path, 0
+        else:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.host, self.port))
+            sock.listen(self.backlog)
+            sock.setblocking(False)
+            self._listen_sock = sock
+            bound_host, bound_port = sock.getsockname()[:2]
+            self.host, self.port = bound_host, bound_port
+
+        self._sel.register(self._listen_sock, selectors.EVENT_READ, data=("accept", None))
+        self._sel.register(self._wake_r, selectors.EVENT_READ, data=("wake", None))
+
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._serve_loop, name="FakeRespServer", daemon=True)
+        self._thread.start()
+        return bound_host, bound_port
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        with self._lock:
+            for st in list(self._conns.values()):
+                self._close_conn(st)
+            self._conns.clear()
+        if self._listen_sock is not None:
+            try:
+                self._sel.unregister(self._listen_sock)
+            except Exception:
+                pass
+            try:
+                self._listen_sock.close()
+            except OSError:
+                pass
+            self._listen_sock = None
+        try:
+            self._sel.unregister(self._wake_r)
+        except Exception:
+            pass
+        for s in (self._wake_r, self._wake_w):
+            try:
+                s.close()
+            except OSError:
+                pass
+        try:
+            self._sel.close()
+        except Exception:
+            pass
+        if self.unix_path:
+            try:
+                os.unlink(self.unix_path)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "FakeRespServer":
+        self.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
+    # ------------------------------------------------------------------
+    # Python scripting API
+    # ------------------------------------------------------------------
+
+    def reset(self) -> None:
+        with self._lock:
+            self.dbs.clear()
+            self.expiries.clear()
+            self.key_versions.clear()
+            self.command_log.clear()
+            self.faults.clear()
+            self.require_auth_user = None
+            self.require_auth_pass = None
+            self.next_conn_stall_ms = 0
+            self.cluster_slots_table = None
+            self.sentinel_masters.clear()
+            self.last_asking_seen = 0
+        self._wake()
+
+    def clear_log(self) -> None:
+        with self._lock:
+            self.command_log.clear()
+
+    def get_log(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self.command_log)
+
+    def count_command(self, cmd: str) -> int:
+        target = cmd.upper().encode("ascii")
+        with self._lock:
+            return sum(1 for entry in self.command_log if entry["argv"] and entry["argv"][0].upper() == target)
+
+    def add_fault(self, rule: FaultRule) -> None:
+        with self._lock:
+            self.faults.append(rule)
+        self._wake()
+
+    def set_require_auth(self, password: Optional[bytes], username: Optional[bytes] = None) -> None:
+        with self._lock:
+            self.require_auth_user = username
+            self.require_auth_pass = password
+
+    def set_cluster_slots(self, slots: List[Tuple[int, int, Optional[bytes], int]]) -> None:
+        with self._lock:
+            self.cluster_slots_table = list(slots)
+
+    def set_sentinel_master(self, name: bytes, host: bytes, port: int) -> None:
+        with self._lock:
+            self.sentinel_masters[name] = (host, port)
+
+    def get_db_value(self, key: bytes, db: int = 0) -> Any:
+        with self._lock:
+            self._expire_if_needed(db, key)
+            return self.dbs.get(db, {}).get(key)
+
+    def set_db_value(self, key: bytes, val: Any, db: int = 0) -> None:
+        with self._lock:
+            self.dbs.setdefault(db, {})[key] = val
+            self._bump_version(db, key)
+
+    def drop_all_clients(self) -> None:
+        with self._lock:
+            for st in list(self._conns.values()):
+                self._close_conn(st)
+        self._wake()
+
+    # ------------------------------------------------------------------
+    # Internal event loop
+    # ------------------------------------------------------------------
+
+    def _update_interest(self, st: _ConnState, now: float) -> None:
+        if st.closed:
+            return
+        events = 0
+        if now >= st.stall_read_until and not st.close_after_flush:
+            events |= selectors.EVENT_READ
+        if st.has_pending_out():
+            events |= selectors.EVENT_WRITE
+        try:
+            key = self._sel.get_key(st.sock)
+            if events == 0:
+                self._sel.unregister(st.sock)
+            elif key.events != events:
+                self._sel.modify(st.sock, events, data=("conn", st))
+        except KeyError:
+            if events != 0:
+                self._sel.register(st.sock, events, data=("conn", st))
+
+    def _close_conn(self, st: _ConnState) -> None:
+        if st.closed:
+            return
+        st.closed = True
+        try:
+            self._sel.unregister(st.sock)
+        except Exception:
+            pass
+        try:
+            st.sock.close()
+        except OSError:
+            pass
+        self._conns.pop(st.conn_id, None)
+
+    def _compute_timeout(self, now: float) -> float:
+        timeout = 0.05
+        for st in self._conns.values():
+            if st.stall_read_until > now:
+                timeout = min(timeout, max(0.001, st.stall_read_until - now))
+            if st.delayed_replies:
+                ready_at = st.delayed_replies[0][0]
+                if ready_at <= now:
+                    return 0.0
+                timeout = min(timeout, max(0.001, ready_at - now))
+        return timeout
+
+    def _serve_loop(self) -> None:
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+            with self._lock:
+                # Fire due timers (strictly FIFO) and resume buffered commands after stalls
+                for st in list(self._conns.values()):
+                    if st.closed:
+                        continue
+                    while st.delayed_replies and st.delayed_replies[0][0] <= now:
+                        _, payload, close_after = st.delayed_replies.pop(0)
+                        if payload:
+                            st.out_buf.extend(payload)
+                        if close_after:
+                            st.close_after_flush = True
+                    if (
+                        not st.closed
+                        and not st.close_after_flush
+                        and now >= st.stall_read_until
+                        and st.stall_after_flush_ms == 0
+                        and st.in_pos < len(st.in_buf)
+                    ):
+                        self._parse_buffered_commands(st, now)
+                    if st.close_after_flush and not st.has_pending_out() and not st.delayed_replies:
+                        self._close_conn(st)
+                        continue
+                    self._update_interest(st, now)
+                timeout = self._compute_timeout(now)
+
+            try:
+                ready = self._sel.select(timeout=timeout)
+            except OSError:
+                if self._stop_event.is_set():
+                    break
+                continue
+
+            now = time.monotonic()
+            for key, mask in ready:
+                kind, obj = key.data
+                if kind == "wake":
+                    try:
+                        while self._wake_r.recv(1024):
+                            pass
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        pass
+                elif kind == "accept":
+                    self._handle_accept(now)
+                elif kind == "conn":
+                    st: _ConnState = obj
+                    with self._lock:
+                        if st.closed:
+                            continue
+                        if mask & selectors.EVENT_READ:
+                            self._handle_read(st, now)
+                        if not st.closed and (mask & selectors.EVENT_WRITE):
+                            self._handle_write(st, now)
+                        if not st.closed:
+                            self._update_interest(st, now)
+
+    def _handle_accept(self, now: float) -> None:
+        assert self._listen_sock is not None
+        while True:
+            try:
+                csock, _ = self._listen_sock.accept()
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            csock.setblocking(False)
+            if not self.unix_path:
+                try:
+                    csock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            with self._lock:
+                cid = self._next_conn_id
+                self._next_conn_id += 1
+                st = _ConnState(cid, csock)
+                if self.next_conn_stall_ms > 0:
+                    st.stall_read_until = now + (self.next_conn_stall_ms / 1000.0)
+                    self.next_conn_stall_ms = 0
+                self._conns[cid] = st
+                self._update_interest(st, now)
+
+    def _parse_buffered_commands(self, st: _ConnState, now: float) -> None:
+        while not st.closed and not st.close_after_flush and now >= st.stall_read_until and st.stall_after_flush_ms == 0:
+            argv, new_pos = _try_parse_command(st.in_buf, st.in_pos)
+            if argv is None:
+                break
+            st.in_pos = new_pos
+            if argv:
+                self._dispatch_command(st, argv, now)
+            now = time.monotonic()
+        st.compact_in()
+
+    def _handle_read(self, st: _ConnState, now: float) -> None:
+        while now >= st.stall_read_until and st.stall_after_flush_ms == 0 and not st.closed and not st.close_after_flush:
+            try:
+                chunk = st.sock.recv(262144)
+            except BlockingIOError:
+                break
+            except OSError:
+                self._close_conn(st)
+                return
+            if not chunk:
+                self._close_conn(st)
+                return
+            st.in_buf.extend(chunk)
+            self._parse_buffered_commands(st, now)
+            # Yield back to selector if output buffer is large so we flush replies concurrently
+            if len(st.out_buf) - st.out_pos >= 262144:
+                self._handle_write(st, now)
+                break
+
+    def _handle_write(self, st: _ConnState, now: float) -> None:
+        while st.has_pending_out() and not st.closed:
+            mv = memoryview(st.out_buf)
+            view = mv[st.out_pos :]
+            try:
+                sent = st.sock.send(view)
+            except BlockingIOError:
+                view.release()
+                mv.release()
+                break
+            except OSError:
+                view.release()
+                mv.release()
+                self._close_conn(st)
+                return
+            view.release()
+            mv.release()
+            if sent <= 0:
+                self._close_conn(st)
+                return
+            st.out_pos += sent
+            st.compact_out()
+        if not st.has_pending_out():
+            if st.stall_after_flush_ms > 0:
+                st.stall_read_until = time.monotonic() + (st.stall_after_flush_ms / 1000.0)
+                st.stall_after_flush_ms = 0
+            if st.close_after_flush and not st.delayed_replies:
+                self._close_conn(st)
+
+    # ------------------------------------------------------------------
+    # State helpers & command execution
+    # ------------------------------------------------------------------
+
+    def _bump_version(self, db: int, key: bytes) -> None:
+        k = (db, key)
+        self.key_versions[k] = self.key_versions.get(k, 0) + 1
+
+    def _expire_if_needed(self, db: int, key: bytes) -> None:
+        exp = self.expiries.get((db, key))
+        if exp is not None and time.monotonic() >= exp:
+            self.expiries.pop((db, key), None)
+            self.dbs.get(db, {}).pop(key, None)
+            self._bump_version(db, key)
+
+    def _pop_fault(self, cmd_upper: str, kinds: Optional[Tuple[str, ...]] = None) -> Optional[FaultRule]:
+        for idx, rule in enumerate(self.faults):
+            if kinds is not None and rule.kind not in kinds:
+                continue
+            if rule.cmd == "*" or rule.cmd == cmd_upper:
+                rule.remaining -= 1
+                matched = rule
+                if rule.remaining <= 0:
+                    self.faults.pop(idx)
+                return matched
+        return None
+
+    def _dispatch_command(self, st: _ConnState, argv: List[bytes], now: float) -> None:
+        try:
+            self._dispatch_command_inner(st, argv, now)
+        except Exception as exc:
+            st.queue_out(encode_error(f"ERR {exc}"))
+
+    def _dispatch_command_inner(self, st: _ConnState, argv: List[bytes], now: float) -> None:
+        cmd = argv[0].decode("latin-1").upper()
+
+        # Inline control plane: FAKE <subcmd> ... (never logged, never faulted)
+        if cmd == "FAKE":
+            self._handle_fake_control(st, argv, now)
+            return
+
+        self.command_log.append({
+            "conn_id": st.conn_id,
+            "db": st.db,
+            "argv": list(argv),
+            "ts": now,
+        })
+
+        # Check pre-execution faults: drop_next, raw_reply, partial_reply, redirect
+        pre = self._pop_fault(cmd, ("drop_next", "raw_reply", "partial_reply", "redirect"))
+        if pre is not None:
+            if pre.kind == "drop_next":
+                self._close_conn(st)
+                return
+            if pre.kind == "raw_reply":
+                st.queue_out(pre.raw_bytes)
+                if pre.close_after:
+                    st.request_close_after_flush()
+                return
+            if pre.kind == "partial_reply":
+                st.queue_out(pre.raw_bytes)
+                if pre.delay_ms > 0:
+                    st.queue_delayed(now + pre.delay_ms / 1000.0, pre.part2_bytes, pre.close_after)
+                else:
+                    if pre.part2_bytes:
+                        st.queue_out(pre.part2_bytes)
+                    if pre.close_after:
+                        st.request_close_after_flush()
+                return
+            if pre.kind == "redirect":
+                st.queue_out(encode_error(pre.extra["err"]))
+                return
+
+        # Auth check
+        if self.require_auth_pass is not None and not st.authenticated and cmd not in ("AUTH", "HELLO", "QUIT", "RESET"):
+            st.queue_out(encode_error("NOAUTH Authentication required."))
+            return
+
+        # Check post-apply faults
+        post = self._pop_fault(cmd, ("apply_and_drop", "delay_reply"))
+
+        reply = self._execute_command(st, cmd, argv, now)
+
+        if post is not None:
+            if post.kind == "apply_and_drop":
+                self._close_conn(st)
+                return
+            if post.kind == "delay_reply":
+                if reply is not None:
+                    st.queue_delayed(now + post.delay_ms / 1000.0, reply, False)
+                return
+
+        if reply is not None:
+            st.queue_out(reply)
+
+    def _execute_command(self, st: _ConnState, cmd: str, argv: List[bytes], now: float) -> Optional[bytes]:
+        # Handle MULTI queueing
+        if st.in_multi and cmd not in ("EXEC", "DISCARD", "MULTI", "WATCH", "UNWATCH", "RESET", "QUIT"):
+            st.multi_queue.append(argv)
+            return encode_simple("QUEUED")
+
+        if cmd == "MULTI":
+            if st.in_multi:
+                return encode_error("ERR MULTI calls can not be nested")
+            st.in_multi = True
+            st.multi_queue.clear()
+            return encode_simple("OK")
+
+        if cmd == "DISCARD":
+            if not st.in_multi:
+                return encode_error("ERR DISCARD without MULTI")
+            st.in_multi = False
+            st.multi_queue.clear()
+            st.watched_keys.clear()
+            return encode_simple("OK")
+
+        if cmd == "WATCH":
+            if st.in_multi:
+                return encode_error("ERR WATCH inside MULTI is not allowed")
+            for k in argv[1:]:
+                st.watched_keys[(st.db, k)] = self.key_versions.get((st.db, k), 0)
+            return encode_simple("OK")
+
+        if cmd == "UNWATCH":
+            st.watched_keys.clear()
+            return encode_simple("OK")
+
+        if cmd == "EXEC":
+            if not st.in_multi:
+                return encode_error("ERR EXEC without MULTI")
+            st.in_multi = False
+            queued = list(st.multi_queue)
+            st.multi_queue.clear()
+            ea = self._pop_fault("EXEC", ("execabort",))
+            if ea is not None:
+                st.watched_keys.clear()
+                return encode_error("EXECABORT Transaction discarded because of previous errors.")
+            # Check WATCHed keys
+            for (wdb, wkey), old_ver in st.watched_keys.items():
+                if self.key_versions.get((wdb, wkey), 0) != old_ver:
+                    st.watched_keys.clear()
+                    return b"*-1\r\n"
+            st.watched_keys.clear()
+            results: List[bytes] = []
+            for qargv in queued:
+                qcmd = qargv[0].decode("latin-1").upper()
+                res = self._execute_single(st, qcmd, qargv, now)
+                results.append(res if res is not None else b"$-1\r\n")
+            return encode_array(results)
+
+        return self._execute_single(st, cmd, argv, now)
+
+    def _execute_single(self, st: _ConnState, cmd: str, argv: List[bytes], now: float) -> Optional[bytes]:
+        if cmd == "PING":
+            if len(argv) >= 2:
+                return encode_bulk(argv[1])
+            return encode_simple("PONG")
+
+        if cmd == "ECHO":
+            if len(argv) < 2:
+                return encode_error("ERR wrong number of arguments for 'echo' command")
+            return encode_bulk(argv[1])
+
+        if cmd == "QUIT":
+            st.request_close_after_flush()
+            return encode_simple("OK")
+
+        if cmd == "RESET":
+            st.db = 0
+            st.resp_version = 2
+            st.authenticated = False
+            st.client_name = b""
+            st.in_multi = False
+            st.multi_queue.clear()
+            st.watched_keys.clear()
+            st.subscribed_channels.clear()
+            st.subscribed_patterns.clear()
+            return encode_simple("RESET")
+
+        if cmd == "AUTH":
+            if len(argv) == 2:
+                user, pw = b"default", argv[1]
+            elif len(argv) >= 3:
+                user, pw = argv[1], argv[2]
+            else:
+                return encode_error("ERR wrong number of arguments for 'auth' command")
+            if self.require_auth_pass is None:
+                st.authenticated = True
+                return encode_simple("OK")
+            expected_user = self.require_auth_user or b"default"
+            if pw == self.require_auth_pass and (self.require_auth_user is None or user == expected_user):
+                st.authenticated = True
+                return encode_simple("OK")
+            return encode_error("WRONGPASS invalid username-password pair or user is disabled.")
+
+        if cmd == "HELLO":
+            proto = 2
+            if len(argv) >= 2:
+                try:
+                    proto = int(argv[1])
+                except ValueError:
+                    return encode_error("NOPROTO unsupported protocol version")
+            if proto not in (2, 3):
+                return encode_error("NOPROTO unsupported protocol version")
+            idx = 2
+            inline_authed = False
+            pending_client_name: Optional[bytes] = None
+            while idx < len(argv):
+                opt = argv[idx].decode("latin-1").upper()
+                if opt == "AUTH" and idx + 2 < len(argv):
+                    user, pw = argv[idx + 1], argv[idx + 2]
+                    if self.require_auth_pass is not None:
+                        expected_user = self.require_auth_user or b"default"
+                        if pw != self.require_auth_pass or (self.require_auth_user is not None and user != expected_user):
+                            return encode_error("WRONGPASS invalid username-password pair or user is disabled.")
+                    inline_authed = True
+                    idx += 3
+                elif opt == "SETNAME" and idx + 1 < len(argv):
+                    pending_client_name = argv[idx + 1]
+                    idx += 2
+                else:
+                    idx += 1
+            if self.require_auth_pass is not None and not st.authenticated and not inline_authed:
+                return encode_error("NOAUTH Authentication required.")
+            if inline_authed:
+                st.authenticated = True
+            if pending_client_name is not None:
+                st.client_name = pending_client_name
+            st.resp_version = proto
+            if proto == 3:
+                return (
+                    b"%2\r\n"
+                    + encode_bulk(b"server")
+                    + encode_bulk(b"valkey")
+                    + encode_bulk(b"proto")
+                    + encode_int(3)
+                )
+            return encode_array([
+                encode_bulk(b"server"),
+                encode_bulk(b"valkey"),
+                encode_bulk(b"proto"),
+                encode_int(2),
+            ])
+
+        if cmd == "SELECT":
+            if len(argv) < 2:
+                return encode_error("ERR wrong number of arguments for 'select' command")
+            try:
+                db = int(argv[1])
+            except ValueError:
+                return encode_error("ERR value is not an integer or out of range")
+            if db < 0:
+                return encode_error("ERR DB index is out of range")
+            st.db = db
+            return encode_simple("OK")
+
+        if cmd == "CLIENT":
+            if len(argv) >= 2:
+                sub = argv[1].decode("latin-1").upper()
+                if sub == "SETNAME" and len(argv) >= 3:
+                    st.client_name = argv[2]
+                    return encode_simple("OK")
+                if sub == "GETNAME":
+                    return encode_bulk(st.client_name if st.client_name else None)
+                if sub == "ID":
+                    return encode_int(st.conn_id)
+            return encode_simple("OK")
+
+        if cmd == "ASKING":
+            st.asking = True
+            self.last_asking_seen += 1
+            return encode_simple("OK")
+
+        if cmd == "GET":
+            if len(argv) != 2:
+                return encode_error("ERR wrong number of arguments for 'get' command")
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            val = self.dbs.get(st.db, {}).get(key)
+            if val is None:
+                return b"$-1\r\n"
+            if not isinstance(val, bytes):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return encode_bulk(val)
+
+        if cmd == "SET":
+            if len(argv) < 3:
+                return encode_error("ERR wrong number of arguments for 'set' command")
+            key, val = argv[1], argv[2]
+            nx = False
+            xx = False
+            ttl_sec: Optional[float] = None
+            i = 3
+            while i < len(argv):
+                opt = argv[i].decode("latin-1").upper()
+                if opt == "NX":
+                    nx = True
+                    i += 1
+                elif opt == "XX":
+                    xx = True
+                    i += 1
+                elif opt == "PX" and i + 1 < len(argv):
+                    try:
+                        ms = int(argv[i + 1])
+                    except ValueError:
+                        return encode_error("ERR value is not an integer or out of range")
+                    if ms <= 0:
+                        return encode_error("ERR invalid expire time in 'set' command")
+                    ttl_sec = ms / 1000.0
+                    i += 2
+                elif opt == "EX" and i + 1 < len(argv):
+                    try:
+                        sec = int(argv[i + 1])
+                    except ValueError:
+                        return encode_error("ERR value is not an integer or out of range")
+                    if sec <= 0:
+                        return encode_error("ERR invalid expire time in 'set' command")
+                    ttl_sec = float(sec)
+                    i += 2
+                else:
+                    return encode_error("ERR syntax error")
+            self._expire_if_needed(st.db, key)
+            dbmap = self.dbs.setdefault(st.db, {})
+            exists = key in dbmap
+            if nx and exists:
+                return b"$-1\r\n"
+            if xx and not exists:
+                return b"$-1\r\n"
+            dbmap[key] = val
+            if ttl_sec is not None:
+                self.expiries[(st.db, key)] = now + ttl_sec
+            else:
+                self.expiries.pop((st.db, key), None)
+            self._bump_version(st.db, key)
+            return encode_simple("OK")
+
+        if cmd == "DEL":
+            dbmap = self.dbs.get(st.db, {})
+            deleted = 0
+            for key in argv[1:]:
+                self._expire_if_needed(st.db, key)
+                if key in dbmap:
+                    del dbmap[key]
+                    self.expiries.pop((st.db, key), None)
+                    self._bump_version(st.db, key)
+                    deleted += 1
+            return encode_int(deleted)
+
+        if cmd in ("INCR", "INCRBY", "DECR", "DECRBY"):
+            if cmd in ("INCR", "DECR"):
+                if len(argv) != 2:
+                    return encode_error(f"ERR wrong number of arguments for '{cmd.lower()}' command")
+                delta = 1 if cmd == "INCR" else -1
+            else:
+                if len(argv) != 3:
+                    return encode_error(f"ERR wrong number of arguments for '{cmd.lower()}' command")
+                try:
+                    delta = int(argv[2])
+                except ValueError:
+                    return encode_error("ERR value is not an integer or out of range")
+                if cmd == "DECRBY":
+                    delta = -delta
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            dbmap = self.dbs.setdefault(st.db, {})
+            cur = dbmap.get(key)
+            if cur is None:
+                num = 0
+            elif not isinstance(cur, bytes):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            else:
+                try:
+                    num = int(cur.decode("ascii"))
+                except (ValueError, UnicodeDecodeError):
+                    return encode_error("ERR value is not an integer or out of range")
+            num += delta
+            dbmap[key] = str(num).encode("ascii")
+            self._bump_version(st.db, key)
+            return encode_int(num)
+
+        if cmd == "HSET":
+            if len(argv) < 4 or (len(argv) - 2) % 2 != 0:
+                return encode_error("ERR wrong number of arguments for 'hset' command")
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            dbmap = self.dbs.setdefault(st.db, {})
+            cur = dbmap.get(key)
+            if cur is None:
+                cur = {}
+                dbmap[key] = cur
+            elif not isinstance(cur, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            added = 0
+            for i in range(2, len(argv), 2):
+                f, v = argv[i], argv[i + 1]
+                if f not in cur:
+                    added += 1
+                cur[f] = v
+            self._bump_version(st.db, key)
+            return encode_int(added)
+
+        if cmd == "HGET":
+            if len(argv) != 3:
+                return encode_error("ERR wrong number of arguments for 'hget' command")
+            key, fld = argv[1], argv[2]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is None:
+                return b"$-1\r\n"
+            if not isinstance(cur, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return encode_bulk(cur.get(fld))
+
+        if cmd == "LPUSH":
+            if len(argv) < 3:
+                return encode_error("ERR wrong number of arguments for 'lpush' command")
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            dbmap = self.dbs.setdefault(st.db, {})
+            cur = dbmap.get(key)
+            if cur is None:
+                cur = []
+                dbmap[key] = cur
+            elif not isinstance(cur, list):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            for item in argv[2:]:
+                cur.insert(0, item)
+            self._bump_version(st.db, key)
+            return encode_int(len(cur))
+
+        if cmd == "LLEN":
+            if len(argv) != 2:
+                return encode_error("ERR wrong number of arguments for 'llen' command")
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is None:
+                return encode_int(0)
+            if not isinstance(cur, list):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return encode_int(len(cur))
+
+        if cmd == "LRANGE":
+            if len(argv) != 4:
+                return encode_error("ERR wrong number of arguments for 'lrange' command")
+            try:
+                start = int(argv[2])
+                stop = int(argv[3])
+            except ValueError:
+                return encode_error("ERR value is not an integer or out of range")
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            cur = self.dbs.get(st.db, {}).get(key)
+            if cur is None:
+                return encode_array([])
+            if not isinstance(cur, list):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            n = len(cur)
+            if start < 0:
+                start = max(0, n + start)
+            if stop < 0:
+                stop = n + stop
+            if start > stop or start >= n or stop < 0:
+                return encode_array([])
+            sliced = cur[start : min(n, stop + 1)]
+            return encode_array([encode_bulk(x) for x in sliced])
+
+        if cmd == "PTTL":
+            if len(argv) != 2:
+                return encode_error("ERR wrong number of arguments for 'pttl' command")
+            key = argv[1]
+            self._expire_if_needed(st.db, key)
+            if key not in self.dbs.get(st.db, {}):
+                return encode_int(-2)
+            exp = self.expiries.get((st.db, key))
+            if exp is None:
+                return encode_int(-1)
+            return encode_int(max(0, int((exp - now) * 1000)))
+
+        if cmd == "SUBSCRIBE":
+            out = bytearray()
+            pre_msg = self._pop_fault("SUBSCRIBE", ("pubsub_msg_before_ack",))
+            if pre_msg is not None:
+                frame = [encode_bulk(b"message"), encode_bulk(pre_msg.channel), encode_bulk(pre_msg.payload)]
+                out.extend(encode_push(frame) if st.resp_version == 3 else encode_array(frame))
+            for ch in argv[1:]:
+                st.subscribed_channels.add(ch)
+                cnt = len(st.subscribed_channels) + len(st.subscribed_patterns)
+                ack = [encode_bulk(b"subscribe"), encode_bulk(ch), encode_int(cnt)]
+                out.extend(encode_push(ack) if st.resp_version == 3 else encode_array(ack))
+            return bytes(out)
+
+        if cmd == "UNSUBSCRIBE":
+            out = bytearray()
+            targets = list(argv[1:]) if len(argv) > 1 else list(st.subscribed_channels)
+            if not targets:
+                ack = [encode_bulk(b"unsubscribe"), b"$-1\r\n", encode_int(len(st.subscribed_patterns))]
+                out.extend(encode_push(ack) if st.resp_version == 3 else encode_array(ack))
+            else:
+                for ch in targets:
+                    st.subscribed_channels.discard(ch)
+                    cnt = len(st.subscribed_channels) + len(st.subscribed_patterns)
+                    ack = [encode_bulk(b"unsubscribe"), encode_bulk(ch), encode_int(cnt)]
+                    out.extend(encode_push(ack) if st.resp_version == 3 else encode_array(ack))
+            return bytes(out)
+
+        if cmd == "PSUBSCRIBE":
+            out = bytearray()
+            pre_msg = self._pop_fault("PSUBSCRIBE", ("pubsub_msg_before_ack",))
+            if pre_msg is not None:
+                frame = [encode_bulk(b"message"), encode_bulk(pre_msg.channel), encode_bulk(pre_msg.payload)]
+                out.extend(encode_push(frame) if st.resp_version == 3 else encode_array(frame))
+            for pat in argv[1:]:
+                st.subscribed_patterns.add(pat)
+                cnt = len(st.subscribed_channels) + len(st.subscribed_patterns)
+                ack = [encode_bulk(b"psubscribe"), encode_bulk(pat), encode_int(cnt)]
+                out.extend(encode_push(ack) if st.resp_version == 3 else encode_array(ack))
+            return bytes(out)
+
+        if cmd == "PUNSUBSCRIBE":
+            out = bytearray()
+            targets = list(argv[1:]) if len(argv) > 1 else list(st.subscribed_patterns)
+            if not targets:
+                ack = [encode_bulk(b"punsubscribe"), b"$-1\r\n", encode_int(len(st.subscribed_channels))]
+                out.extend(encode_push(ack) if st.resp_version == 3 else encode_array(ack))
+            else:
+                for pat in targets:
+                    st.subscribed_patterns.discard(pat)
+                    cnt = len(st.subscribed_channels) + len(st.subscribed_patterns)
+                    ack = [encode_bulk(b"punsubscribe"), encode_bulk(pat), encode_int(cnt)]
+                    out.extend(encode_push(ack) if st.resp_version == 3 else encode_array(ack))
+            return bytes(out)
+
+        if cmd == "PUBLISH":
+            if len(argv) != 3:
+                return encode_error("ERR wrong number of arguments for 'publish' command")
+            ch, payload = argv[1], argv[2]
+            delivered = 0
+            for other in list(self._conns.values()):
+                if other.closed:
+                    continue
+                if ch in other.subscribed_channels:
+                    frame = [encode_bulk(b"message"), encode_bulk(ch), encode_bulk(payload)]
+                    other.queue_out(encode_push(frame) if other.resp_version == 3 else encode_array(frame))
+                    self._update_interest(other, now)
+                    delivered += 1
+                for pat in other.subscribed_patterns:
+                    if self._glob_match(pat, ch):
+                        frame = [encode_bulk(b"pmessage"), encode_bulk(pat), encode_bulk(ch), encode_bulk(payload)]
+                        other.queue_out(encode_push(frame) if other.resp_version == 3 else encode_array(frame))
+                        self._update_interest(other, now)
+                        delivered += 1
+            return encode_int(delivered)
+
+        if cmd == "CLUSTER":
+            if len(argv) >= 2 and argv[1].decode("latin-1").upper() == "SLOTS":
+                err_rule = self._pop_fault("CLUSTER", ("cluster_slots_error",))
+                if err_rule is not None:
+                    return encode_error(err_rule.extra["err"])
+                table = self.cluster_slots_table
+                if table is None:
+                    table = [(0, 16383, self.host.encode("ascii"), self.port)]
+                entries = []
+                for start_slot, end_slot, host_b, port_i in table:
+                    node_arr = encode_array([
+                        b"$-1\r\n" if host_b is None else encode_bulk(host_b),
+                        encode_int(port_i),
+                    ])
+                    entries.append(encode_array([encode_int(start_slot), encode_int(end_slot), node_arr]))
+                return encode_array(entries)
+            return encode_simple("OK")
+
+        if cmd == "SENTINEL":
+            if len(argv) >= 3 and argv[1].decode("latin-1").upper() == "GET-MASTER-ADDR-BY-NAME":
+                name = argv[2]
+                info = self.sentinel_masters.get(name)
+                if info is None:
+                    return b"*-1\r\n"
+                return encode_array([encode_bulk(info[0]), encode_bulk(str(info[1]).encode("ascii"))])
+            return encode_error("ERR unknown sentinel subcommand")
+
+        if cmd == "FLUSHDB":
+            dbmap = self.dbs.get(st.db)
+            if dbmap:
+                for key in list(dbmap.keys()):
+                    self._bump_version(st.db, key)
+                    self.expiries.pop((st.db, key), None)
+                dbmap.clear()
+            return encode_simple("OK")
+
+        if cmd == "FLUSHALL":
+            for db_id, dbmap in self.dbs.items():
+                for key in list(dbmap.keys()):
+                    self._bump_version(db_id, key)
+            self.dbs.clear()
+            self.expiries.clear()
+            return encode_simple("OK")
+
+        return encode_error(f"ERR unknown command '{cmd}'")
+
+    @staticmethod
+    def _glob_match(pat: bytes, text: bytes) -> bool:
+        import fnmatch
+        return fnmatch.fnmatchcase(text.decode("latin-1"), pat.decode("latin-1"))
+
+    def _handle_fake_control(self, st: _ConnState, argv: List[bytes], now: float) -> None:
+        if len(argv) < 2:
+            st.queue_out(encode_error("ERR FAKE requires a subcommand"))
+            return
+        sub = argv[1].decode("latin-1").upper()
+
+        if sub == "RESET":
+            self.reset()
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "CLEAR_LOG":
+            self.command_log.clear()
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "COUNT":
+            target = argv[2].decode("latin-1").upper() if len(argv) >= 3 else "*"
+            if target == "*":
+                cnt = len(self.command_log)
+            else:
+                tb = target.encode("ascii")
+                cnt = sum(1 for e in self.command_log if e["argv"] and e["argv"][0].upper() == tb)
+            st.queue_out(encode_int(cnt))
+            return
+
+        if sub == "LOG":
+            items = []
+            for e in self.command_log:
+                items.append(encode_array([encode_bulk(a) for a in e["argv"]]))
+            st.queue_out(encode_array(items))
+            return
+
+        if sub == "APPLY_AND_DROP":
+            target = argv[2].decode("latin-1").upper() if len(argv) >= 3 else "*"
+            cnt = int(argv[3]) if len(argv) >= 4 else 1
+            self.faults.append(FaultRule(kind="apply_and_drop", cmd=target, remaining=cnt))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "DROP_NEXT":
+            target = argv[2].decode("latin-1").upper() if len(argv) >= 3 else "*"
+            cnt = int(argv[3]) if len(argv) >= 4 else 1
+            self.faults.append(FaultRule(kind="drop_next", cmd=target, remaining=cnt))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "STALL_READ":
+            ms = int(argv[2]) if len(argv) >= 3 else 1000
+            # Stall this connection immediately AFTER flushing +OK
+            st.stall_after_flush_ms = ms
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "STALL_NEXT_CONN":
+            ms = int(argv[2]) if len(argv) >= 3 else 1000
+            self.next_conn_stall_ms = ms
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "DELAY_REPLY":
+            ms = int(argv[2]) if len(argv) >= 3 else 500
+            target = argv[3].decode("latin-1").upper() if len(argv) >= 4 else "*"
+            cnt = int(argv[4]) if len(argv) >= 5 else 1
+            self.faults.append(FaultRule(kind="delay_reply", cmd=target, delay_ms=ms, remaining=cnt))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "RAW_REPLY":
+            raw = argv[2] if len(argv) >= 3 else b""
+            target = argv[3].decode("latin-1").upper() if len(argv) >= 4 else "*"
+            close_after = len(argv) >= 5 and argv[4].decode("latin-1").upper() == "CLOSE"
+            self.faults.append(FaultRule(kind="raw_reply", cmd=target, raw_bytes=raw, close_after=close_after))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "RAW_REPLY_HEX":
+            raw = binascii.unhexlify(argv[2]) if len(argv) >= 3 else b""
+            target = argv[3].decode("latin-1").upper() if len(argv) >= 4 else "*"
+            close_after = len(argv) >= 5 and argv[4].decode("latin-1").upper() == "CLOSE"
+            self.faults.append(FaultRule(kind="raw_reply", cmd=target, raw_bytes=raw, close_after=close_after))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "PARTIAL_REPLY":
+            part1 = argv[2] if len(argv) >= 3 else b""
+            ms = int(argv[3]) if len(argv) >= 4 else 500
+            part2 = argv[4] if len(argv) >= 5 else b""
+            target = argv[5].decode("latin-1").upper() if len(argv) >= 6 else "*"
+            self.faults.append(
+                FaultRule(kind="partial_reply", cmd=target, raw_bytes=part1, delay_ms=ms, part2_bytes=part2)
+            )
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "PUBSUB_MSG_BEFORE_ACK":
+            ch = argv[2] if len(argv) >= 3 else b"ch"
+            payload = argv[3] if len(argv) >= 4 else b"early"
+            target = argv[4].decode("latin-1").upper() if len(argv) >= 5 else "SUBSCRIBE"
+            self.faults.append(
+                FaultRule(kind="pubsub_msg_before_ack", cmd=target, channel=ch, payload=payload)
+            )
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "EXECABORT_NEXT":
+            self.faults.append(FaultRule(kind="execabort", cmd="EXEC", remaining=1))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "REQUIRE_AUTH":
+            if len(argv) == 2:
+                self.require_auth_user = None
+                self.require_auth_pass = None
+            elif len(argv) == 3:
+                self.require_auth_user = None
+                self.require_auth_pass = argv[2]
+            else:
+                self.require_auth_user = argv[2]
+                self.require_auth_pass = argv[3]
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "REDIRECT":
+            # FAKE REDIRECT <err_str> [cmd] [count]
+            err_str = argv[2].decode("latin-1") if len(argv) >= 3 else "TRYAGAIN try again"
+            target = argv[3].decode("latin-1").upper() if len(argv) >= 4 else "*"
+            cnt = int(argv[4]) if len(argv) >= 5 else 1
+            self.faults.append(FaultRule(kind="redirect", cmd=target, remaining=cnt, extra={"err": err_str}))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "CLUSTER_SLOTS_ERROR":
+            err_str = argv[2].decode("latin-1") if len(argv) >= 3 else "LOADING Valkey is loading the dataset in memory"
+            cnt = int(argv[3]) if len(argv) >= 4 else 1
+            self.faults.append(FaultRule(kind="cluster_slots_error", cmd="CLUSTER", remaining=cnt, extra={"err": err_str}))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "SET_CLUSTER_SLOTS":
+            # FAKE SET_CLUSTER_SLOTS start end host port [start end host port ...]
+            # host == "__NULL__" encodes a nil bulk string; "" encodes empty string
+            table: List[Tuple[int, int, Optional[bytes], int]] = []
+            i = 2
+            while i + 3 < len(argv):
+                s = int(argv[i])
+                e = int(argv[i + 1])
+                h = None if argv[i + 2] == b"__NULL__" else argv[i + 2]
+                p = int(argv[i + 3])
+                table.append((s, e, h, p))
+                i += 4
+            self.cluster_slots_table = table
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "SET_SENTINEL_MASTER":
+            # FAKE SET_SENTINEL_MASTER <name> <host> <port>
+            if len(argv) >= 5:
+                self.sentinel_masters[argv[2]] = (argv[3], int(argv[4]))
+            st.queue_out(encode_simple("OK"))
+            return
+
+        if sub == "ASKING_COUNT":
+            st.queue_out(encode_int(self.last_asking_seen))
+            return
+
+        if sub == "CONN_COUNT":
+            st.queue_out(encode_int(len(self._conns)))
+            return
+
+        st.queue_out(encode_error(f"ERR unknown FAKE subcommand '{sub}'"))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Zettuce scripted fake RESP2/RESP3 server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--unix", default=None)
+    parser.add_argument("--backlog", type=int, default=128)
+    parser.add_argument("--require-auth", default=None, help="password or user:password")
+    args = parser.parse_args()
+
+    srv = FakeRespServer(host=args.host, port=args.port, unix_path=args.unix, backlog=args.backlog)
+    if args.require_auth is not None:
+        if ":" in args.require_auth:
+            u, p = args.require_auth.split(":", 1)
+            srv.set_require_auth(p.encode("utf-8"), u.encode("utf-8"))
+        else:
+            srv.set_require_auth(args.require_auth.encode("utf-8"))
+
+    bound_host, bound_port = srv.start()
+    if args.unix:
+        print(f"FAKE_RESP_SERVER_READY unix {bound_host}", flush=True)
+    else:
+        print(f"FAKE_RESP_SERVER_READY {bound_host} {bound_port}", flush=True)
+
+    stop_flag = threading.Event()
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        stop_flag.set()
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    try:
+        while not stop_flag.is_set():
+            stop_flag.wait(0.2)
+    finally:
+        srv.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

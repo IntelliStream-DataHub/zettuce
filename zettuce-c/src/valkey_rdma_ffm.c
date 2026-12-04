@@ -37,7 +37,9 @@
  *-------------------------------------------------------------------------
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "valkey_rdma_ffm.h"
 #include "rdma_cma_compat.h"
 
@@ -92,8 +94,12 @@
 #define CPU_RELAX() ((void)0)
 #endif
 
+#ifndef LIKELY
 #define LIKELY(x)   __builtin_expect(!!(x), 1)
+#endif
+#ifndef UNLIKELY
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#endif
 
 /*-------------------------------------------------------------------------
  * Valkey-over-RDMA Wire Protocol Structures

@@ -5,7 +5,7 @@ CARGO  ?= cargo
 PYTHON ?= python3
 JAVA   ?= java
 
-.PHONY: all c java rust python test test-c test-java test-rust test-python test-jepsen clean
+.PHONY: all c java rust python test test-harness test-c test-java test-rust test-python test-jepsen clean
 
 all: c java rust python
 
@@ -21,7 +21,10 @@ rust: c
 python: c
 	$(MAKE) -C py-zettuce all
 
-test: test-c test-java test-rust test-python test-jepsen
+test: test-harness test-c test-java test-rust test-python test-jepsen
+
+test-harness:
+	$(PYTHON) -m unittest tests/test_fake_resp_server.py -v
 
 test-c:
 	$(MAKE) -C zettuce-c check

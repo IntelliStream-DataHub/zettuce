@@ -30,7 +30,9 @@
  *-------------------------------------------------------------------------
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "valkey_rdma_resp.h"
 
 #include <errno.h>
@@ -43,8 +45,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef LIKELY
 #define LIKELY(x)   __builtin_expect(!!(x), 1)
+#endif
+#ifndef UNLIKELY
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#endif
 
 #define FAST_SPIN_ITERS      2048
 #define INITIAL_ARENA_CAP    (64U * 1024U)

@@ -1,0 +1,166 @@
+/*-------------------------------------------------------------------------
+ *
+ * test_rdma_stub_cq.c
+ *      Hardware-free RDMA receive-path unit tests using a stub Completion Queue
+ *      (TH-2).
+ *
+ * BIG PICTURE
+ * -----------
+ * Exercises the genuine RDMA data plane in valkey_rdma_ffm.c and the stateful
+ * RESP reader in valkey_rdma_resp.c without RDMA hardware by replacing
+ * ibv_context.ops.poll_cq / post_recv / post_send / req_notify_cq with an
+ * in-process stub (rdma_stub_harness.h).
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "rdma_stub_harness.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));                      \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+
+static void test_stub_cq_tiny_chunks_and_wraps(void) {
+    /*
+     * Concatenate 5 distinct RESP2/RESP3 replies (85 bytes total) and stream
+     * them 3 bytes at a time through a tiny 32-byte RDMA RX buffer so every
+     * reply exercises multiple CQ completions, rx_boundary spilling, and
+     * RegisterXferMemory wrap-arounds.
+     */
+    const char *wire =
+        "+PONG\r\n"
+        "$26\r\nabcdefghijklmnopqrstuvwxyz\r\n"
+        ":123456789\r\n"
+        "*3\r\n$3\r\nfoo\r\n$3\r\nbar\r\n:42\r\n"
+        "$0\r\n\r\n";
+
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 32, 500) == 0, "rdma_stub_init");
+    rdma_stub_set_stream(&ctx, (const uint8_t *)wire, strlen(wire), 3);
+
+    valkey_rdma_reply_t rep;
+
+    /* Reply 1: +PONG */
+    valkey_rdma_engine_reset_arena(ctx.eng);
+    CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep) == VALKEY_RDMA_FFM_OK, "read reply 1");
+    CHECK(rep.type == VK_REPLY_STRING && rep.str_len == 4 && memcmp(rep.ptr, "PONG", 4) == 0, "reply 1 == PONG");
+
+    /* Reply 2: $26 alphabet spanning RX wrap */
+    valkey_rdma_engine_reset_arena(ctx.eng);
+    CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep) == VALKEY_RDMA_FFM_OK, "read reply 2");
+    CHECK(rep.type == VK_REPLY_STRING && rep.str_len == 26 &&
+              memcmp(rep.ptr, "abcdefghijklmnopqrstuvwxyz", 26) == 0,
+          "reply 2 == alphabet");
+
+    /* Reply 3: :123456789 */
+    valkey_rdma_engine_reset_arena(ctx.eng);
+    CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep) == VALKEY_RDMA_FFM_OK, "read reply 3");
+    CHECK(rep.type == VK_REPLY_INTEGER && rep.integer == 123456789LL, "reply 3 == 123456789");
+
+    /* Reply 4: *3 [foo, bar, 42] */
+    valkey_rdma_engine_reset_arena(ctx.eng);
+    CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep) == VALKEY_RDMA_FFM_OK, "read reply 4");
+    CHECK(rep.type == VK_REPLY_ARRAY && rep.str_len == 3, "reply 4 is array[3]");
+    const valkey_rdma_reply_t *elems = (const valkey_rdma_reply_t *)rep.ptr;
+    CHECK(elems[0].type == VK_REPLY_STRING && elems[0].str_len == 3 && memcmp(elems[0].ptr, "foo", 3) == 0,
+          "elem 0 == foo");
+    CHECK(elems[1].type == VK_REPLY_STRING && elems[1].str_len == 3 && memcmp(elems[1].ptr, "bar", 3) == 0,
+          "elem 1 == bar");
+    CHECK(elems[2].type == VK_REPLY_INTEGER && elems[2].integer == 42, "elem 2 == 42");
+
+    /* Reply 5: $0 empty bulk string */
+    valkey_rdma_engine_reset_arena(ctx.eng);
+    CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep) == VALKEY_RDMA_FFM_OK, "read reply 5");
+    CHECK(rep.type == VK_REPLY_STRING && rep.str_len == 0, "reply 5 == empty string");
+
+    CHECK(ctx.register_xfer_calls >= 2, "expected multiple RegisterXferMemory wraps on 32B RX buffer");
+    CHECK(ctx.conn->m_rx_wraps == ctx.register_xfer_calls, "m_rx_wraps matches RegisterXferMemory sends");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_tiny_chunks_and_wraps\n");
+}
+
+static void test_stub_cq_exact_wrap_scalar_stability(void) {
+    /*
+     * A 16-byte RX buffer receiving an exact 16-byte reply ("+0123456789abc\r\n").
+     * Consuming the exact 16th byte triggers RegisterXferMemory immediately,
+     * so out_reply->ptr must be copied into the arena before the buffer wraps.
+     */
+    const char *wire = "+0123456789abc\r\n+NEXT\r\n";
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 16, 500) == 0, "rdma_stub_init");
+    rdma_stub_set_stream(&ctx, (const uint8_t *)wire, strlen(wire), 16);
+
+    valkey_rdma_reply_t rep1;
+    valkey_rdma_engine_reset_arena(ctx.eng);
+    CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep1) == VALKEY_RDMA_FFM_OK, "read exact-wrap reply");
+    CHECK(ctx.register_xfer_calls == 1, "exact 16B reply must trigger RegisterXferMemory");
+    /* Overwrite recv_buf to prove rep1.ptr is NOT aliasing recv_buf */
+    memset(ctx.conn->recv_buf, 'Z', 16);
+    CHECK(rep1.type == VK_REPLY_STRING && rep1.str_len == 13 &&
+              memcmp(rep1.ptr, "0123456789abc", 13) == 0,
+          "scalar reply preserved across RX wrap");
+
+    valkey_rdma_reply_t rep2;
+    CHECK(valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep2) == VALKEY_RDMA_FFM_OK, "read second reply");
+    CHECK(rep2.type == VK_REPLY_STRING && rep2.str_len == 4 && memcmp(rep2.ptr, "NEXT", 4) == 0,
+          "second reply == NEXT");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_exact_wrap_scalar_stability\n");
+}
+
+static void test_stub_cq_eof_on_wr_flush(void) {
+    const char *wire = "$10\r\nabcd"; /* truncated */
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 64, 500) == 0, "rdma_stub_init");
+    rdma_stub_set_stream(&ctx, (const uint8_t *)wire, strlen(wire), 4);
+    ctx.deliver_eof_at_end = 1;
+
+    valkey_rdma_reply_t rep;
+    int32_t rc = valkey_rdma_engine_read_one_reply(ctx.eng, 500, &rep);
+    CHECK(rc == VALKEY_RDMA_FFM_EOF, "truncated RDMA stream with WR_FLUSH_ERR must return EOF");
+    CHECK(!valkey_rdma_is_connected(ctx.conn), "connection marked disconnected on WR_FLUSH_ERR");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_eof_on_wr_flush\n");
+}
+
+static void test_stub_cq_idle_timeout(void) {
+    /*
+     * Silent peer: stop_at_stream_pos == 0 delivers no bytes and no EOF,
+     * exercising the genuine epoll_wait deadline inside valkey_rdma_rx_wait().
+     */
+    const char *wire = "+PONG\r\n";
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, 64, 150) == 0, "rdma_stub_init");
+    rdma_stub_set_stream(&ctx, (const uint8_t *)wire, strlen(wire), 64);
+    ctx.stop_at_stream_pos = 0;
+
+    valkey_rdma_reply_t rep;
+    int64_t t0 = monotonic_ms();
+    int32_t rc = valkey_rdma_engine_read_one_reply(ctx.eng, 150, &rep);
+    int64_t elapsed = monotonic_ms() - t0;
+    CHECK(rc == VALKEY_RDMA_FFM_TIMEOUT, "silent RDMA peer must return TIMEOUT");
+    CHECK(elapsed >= 120 && elapsed < 1000, "idle RDMA timeout must honour configured deadline");
+
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_idle_timeout (%lld ms)\n", (long long)elapsed);
+}
+
+int main(void) {
+    printf("=== Zettuce RDMA Stub CQ Read-Path Test Suite (TH-2) ===\n");
+    test_stub_cq_tiny_chunks_and_wraps();
+    test_stub_cq_exact_wrap_scalar_stability();
+    test_stub_cq_eof_on_wr_flush();
+    test_stub_cq_idle_timeout();
+    printf("=== RDMA STUB CQ SUITE PASSED ===\n");
+    return 0;
+}
