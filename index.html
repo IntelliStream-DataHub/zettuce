@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Zettuce — Zero-Copy Valkey &amp; Redis Client (RDMA + io_uring TCP)</title>
+<meta name="description" content="Zettuce is a fast, zero-dependency alternative to Java Lettuce for Valkey and Redis, with C, Rust, and Python clients backed by one C11 RDMA + Linux io_uring TCP engine. Apache 2.0.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css?v=ecf6795">
+<script src="assets/site.js?v=ecf6795"></script>
+</head>
+<body class="home">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="index.html"><img src="assets/logo.svg" alt="" width="28" height="28"><span>Zettuce</span></a>
+<nav class="topnav" id="topnav" aria-label="Main">
+<a href="index.html" aria-current="page">Home</a>
+<a href="docs/index.html">Docs</a>
+<a href="docs/clients.html">Clients</a>
+<a href="docs/benchmarks.html">Benchmarks</a>
+<a href="docs/production.html">Production</a>
+<a class="gh" href="https://github.com/IntelliStream-DataHub/zettuce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a>
+</nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+
+<main id="main">
+<section class="hero" aria-labelledby="hero-title">
+<div class="hero-glow" aria-hidden="true"></div>
+<div class="hero-track" aria-hidden="true"></div>
+<div class="hero-grid">
+<div class="hero-text">
+<span class="pill">Apache 2.0 · Linux · Java 22+ FFM · Rust · Python · C11</span>
+<h1 id="hero-title">Zero-copy speed.<br>Drop-in Lettuce alternative.</h1>
+<p class="lead">Zettuce replaces Netty and kernel TCP copies with a single zero-dependency C11 engine for <strong>Valkey and Redis</strong>. Transfer Valkey data directly from Host A's memory to Host B's memory over <strong>RDMA</strong> in <strong>7.98 µs</strong> — or connect to <strong>Redis or Valkey</strong> over <strong>Linux <code>io_uring</code> TCP</strong> (and Unix sockets) and still beat Lettuce 7.9 by up to <strong>2.6×</strong>.</p>
+<div class="actions">
+<a class="btn filled" href="docs/clients.html">Read the client docs</a>
+<a class="btn" href="docs/benchmarks.html">See benchmarks</a>
+<a class="btn" href="docs/index.html">How it works</a>
+</div>
+</div>
+
+<div class="hero-visual">
+<svg xmlns="http://www.w3.org/2000/svg" class="fabric-svg" viewBox="0 0 640 448" role="img" aria-label="Animated diagram comparing traditional TCP through CPU and OS kernel buffers (38.2 microseconds, 4 memory copies) against Zettuce zero-copy RDMA transferring directly from Host A RAM to Host B RAM while bypassing both CPUs (7.98 microseconds)" style="width: 100%; height: auto; display: block;">
+  <style>
+    @keyframes tcp-march {
+      from { stroke-dashoffset: 36; }
+      to { stroke-dashoffset: 0; }
+    }
+    @keyframes rdma-march {
+      from { stroke-dashoffset: 56; }
+      to { stroke-dashoffset: 0; }
+    }
+    @keyframes rail-breathe {
+      0%, 100% { opacity: 0.25; }
+      50% { opacity: 0.52; }
+    }
+    .tcp-flow {
+      stroke-dasharray: 8 10;
+      animation: tcp-march 2.40s linear infinite;
+    }
+    .rdma-flow {
+      stroke-dasharray: 16 12;
+      animation: rdma-march 0.55s linear infinite;
+    }
+    .rdma-rail-glow {
+      animation: rail-breathe 1.40s ease-in-out infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .tcp-flow, .rdma-flow, .rdma-rail-glow {
+        animation: none;
+      }
+    }
+  </style>
+
+  <defs>
+    <linearGradient id="rdma-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#36e2ff"></stop>
+      <stop offset="55%" stop-color="#8f80ff"></stop>
+      <stop offset="100%" stop-color="#ff5ad9"></stop>
+    </linearGradient>
+    <linearGradient id="tcp-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffb547"></stop>
+      <stop offset="100%" stop-color="#ff6b81"></stop>
+    </linearGradient>
+    <linearGradient id="card-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141c3c"></stop>
+      <stop offset="100%" stop-color="#0b1024"></stop>
+    </linearGradient>
+    <filter id="neon-cyan" x="-25%" y="-40%" width="150%" height="180%">
+      <feGaussianBlur stdDeviation="3.2" result="b"></feGaussianBlur>
+      <feMerge>
+        <feMergeNode in="b"></feMergeNode>
+        <feMergeNode in="SourceGraphic"></feMergeNode>
+      </feMerge>
+    </filter>
+    <filter id="neon-amber" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="2.2" result="b"></feGaussianBlur>
+      <feMerge>
+        <feMergeNode in="b"></feMergeNode>
+        <feMergeNode in="SourceGraphic"></feMergeNode>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="6" y="6" width="628" height="436" rx="20" fill="#090e21" stroke="rgba(150,165,255,0.22)" stroke-width="1.2"></rect>
+
+  <!-- ==================== TOP LANE: TRADITIONAL TCP / NETTY ==================== -->
+  <rect x="20" y="20" width="600" height="184" rx="14" fill="rgba(255,107,129,0.05)" stroke="rgba(255,181,71,0.25)" stroke-width="1"></rect>
+  <text x="36" y="42" fill="#ffb547" font-size="11" font-weight="800" letter-spacing="0.05em" font-family="system-ui,sans-serif">TRADITIONAL TCP / NETTY (LETTUCE)</text>
+  <rect x="396" y="27" width="210" height="22" rx="11" fill="rgba(255,107,129,0.14)" stroke="rgba(255,107,129,0.45)"></rect>
+  <text x="501" y="41.5" text-anchor="middle" fill="#ffb3be" font-size="9.5" font-weight="700" font-family="ui-monospace,monospace">38.2 µs · 4 copies · CPU busy</text>
+
+  <!-- Host A & B containers (TCP) -->
+  <rect x="34" y="58" width="210" height="134" rx="11" fill="url(#card-bg)" stroke="rgba(150,165,255,0.2)"></rect>
+  <text x="46" y="74" fill="#a3abd0" font-size="10.5" font-weight="700" font-family="system-ui,sans-serif">HOST A · CLIENT</text>
+
+  <rect x="396" y="58" width="210" height="134" rx="11" fill="url(#card-bg)" stroke="rgba(150,165,255,0.2)"></rect>
+  <text x="408" y="74" fill="#a3abd0" font-size="10.5" font-weight="700" font-family="system-ui,sans-serif">HOST B · VALKEY 9.2</text>
+
+  <!-- TCP Path rendered BEHIND component boxes so internal hops never cross box labels -->
+  <path d="M 116 104 L 185 104 L 185 163 L 455 163 L 455 104 L 524 104" fill="none" stroke="rgba(255,181,71,0.22)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"></path>
+  <path d="M 116 104 L 185 104 L 185 163 L 455 163 L 455 104 L 524 104" fill="none" stroke="url(#tcp-grad)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" class="tcp-flow" filter="url(#neon-amber)"></path>
+
+  <!-- Exposed wire labels (above and below the y=163 wire, zero overlap) -->
+  <text x="320" y="151" text-anchor="middle" fill="#a3abd0" font-size="10" font-family="ui-monospace,monospace">TCP packets</text>
+  <text x="320" y="182" text-anchor="middle" fill="#ffb3be" font-size="9.5" font-family="system-ui,sans-serif">context switches + 4 memory copies</text>
+
+  <!-- TCP Component Boxes (drawn over internal path segments) -->
+  <!-- Host A inner boxes -->
+  <rect x="46" y="83" width="70" height="42" rx="7" fill="#161f42" stroke="rgba(255,181,71,0.5)"></rect>
+  <text x="81" y="100" text-anchor="middle" fill="#e9ecff" font-size="10" font-weight="700" font-family="system-ui,sans-serif">App Heap</text>
+  <text x="81" y="114" text-anchor="middle" fill="#ffb547" font-size="8.4" font-family="ui-monospace,monospace">ByteBuf</text>
+
+  <rect x="138" y="83" width="94" height="42" rx="7" fill="#23162b" stroke="#ff6b81" stroke-dasharray="3 2"></rect>
+  <text x="185" y="100" text-anchor="middle" fill="#ffd2d9" font-size="10" font-weight="700" font-family="system-ui,sans-serif">CPU + Kernel</text>
+  <text x="185" y="114" text-anchor="middle" fill="#ffb3be" font-size="8.4" font-family="ui-monospace,monospace">syscall + TCP</text>
+
+  <rect x="138" y="145" width="94" height="36" rx="7" fill="#161f42" stroke="rgba(150,165,255,0.4)"></rect>
+  <text x="185" y="167" text-anchor="middle" fill="#c5cbe8" font-size="10" font-weight="700" font-family="system-ui,sans-serif">NIC A (DMA)</text>
+
+  <!-- Host A Copy Legend (Copies 1 & 2) -->
+  <rect x="44" y="143" width="88" height="38" rx="6" fill="rgba(255,107,129,0.09)" stroke="rgba(255,181,71,0.32)" stroke-width="0.9"></rect>
+  <circle cx="54" cy="154.5" r="5.5" fill="#2b141d" stroke="#ffb547" stroke-width="1"></circle>
+  <text x="54" y="157.5" text-anchor="middle" fill="#ffd99a" font-size="7.5" font-weight="800" font-family="ui-monospace,monospace">1</text>
+  <text x="63" y="157.5" fill="#ffd2a6" font-size="8" font-family="ui-monospace,monospace">user→kern</text>
+  <circle cx="54" cy="170.5" r="5.5" fill="#2b141d" stroke="#ff6b81" stroke-width="1"></circle>
+  <text x="54" y="173.5" text-anchor="middle" fill="#ffb3be" font-size="7.5" font-weight="800" font-family="ui-monospace,monospace">2</text>
+  <text x="63" y="173.5" fill="#ffb3be" font-size="8" font-family="ui-monospace,monospace">kern→NIC</text>
+
+  <!-- Host B inner boxes -->
+  <rect x="408" y="145" width="94" height="36" rx="7" fill="#161f42" stroke="rgba(150,165,255,0.4)"></rect>
+  <text x="455" y="167" text-anchor="middle" fill="#c5cbe8" font-size="10" font-weight="700" font-family="system-ui,sans-serif">NIC B (IRQ)</text>
+
+  <rect x="408" y="83" width="94" height="42" rx="7" fill="#23162b" stroke="#ff6b81" stroke-dasharray="3 2"></rect>
+  <text x="455" y="100" text-anchor="middle" fill="#ffd2d9" font-size="10" font-weight="700" font-family="system-ui,sans-serif">CPU + Kernel</text>
+  <text x="455" y="114" text-anchor="middle" fill="#ffb3be" font-size="8.4" font-family="ui-monospace,monospace">IRQ + sk_buff</text>
+
+  <rect x="524" y="83" width="70" height="42" rx="7" fill="#161f42" stroke="rgba(255,181,71,0.5)"></rect>
+  <text x="559" y="100" text-anchor="middle" fill="#e9ecff" font-size="10" font-weight="700" font-family="system-ui,sans-serif">Valkey</text>
+  <text x="559" y="114" text-anchor="middle" fill="#ffb547" font-size="8.4" font-family="ui-monospace,monospace">recv buf</text>
+
+  <!-- Host B Copy Legend (Copies 3 & 4) -->
+  <rect x="508" y="143" width="88" height="38" rx="6" fill="rgba(255,107,129,0.09)" stroke="rgba(255,181,71,0.32)" stroke-width="0.9"></rect>
+  <circle cx="518" cy="154.5" r="5.5" fill="#2b141d" stroke="#ff6b81" stroke-width="1"></circle>
+  <text x="518" y="157.5" text-anchor="middle" fill="#ffb3be" font-size="7.5" font-weight="800" font-family="ui-monospace,monospace">3</text>
+  <text x="527" y="157.5" fill="#ffb3be" font-size="8" font-family="ui-monospace,monospace">NIC→kern</text>
+  <circle cx="518" cy="170.5" r="5.5" fill="#2b141d" stroke="#ffb547" stroke-width="1"></circle>
+  <text x="518" y="173.5" text-anchor="middle" fill="#ffd99a" font-size="7.5" font-weight="800" font-family="ui-monospace,monospace">4</text>
+  <text x="527" y="173.5" fill="#ffd2a6" font-size="8" font-family="ui-monospace,monospace">kern→user</text>
+
+  <!-- Clean port dots at wire boundary -->
+  <circle cx="232" cy="163" r="2.8" fill="#ff8f6b"></circle>
+  <circle cx="408" cy="163" r="2.8" fill="#ff8f6b"></circle>
+
+  <!-- Animated TCP packet navigating the full slow path -->
+  <g filter="url(#neon-amber)">
+    <circle r="4.5" fill="#ffb547">
+      <animateMotion dur="3.80s" repeatCount="indefinite" path="M 116 104 L 185 104 L 185 163 L 455 163 L 455 104 L 524 104"></animateMotion>
+    </circle>
+    <circle r="2" fill="#fff3d6">
+      <animateMotion dur="3.80s" repeatCount="indefinite" path="M 116 104 L 185 104 L 185 163 L 455 163 L 455 104 L 524 104"></animateMotion>
+    </circle>
+  </g>
+
+  <!-- 4 Numbered TCP Copy Markers on exact copy boundaries (pulse as packet crosses each copy) -->
+  <!-- Copy 1: App Heap -> Kernel (user -> kern) -->
+  <g>
+    <circle cx="127" cy="104" r="8" fill="none" stroke="#ffb547" stroke-width="1.6" opacity="0">
+      <animate attributeName="r" values="8;16;16" keyTimes="0;0.14;1" dur="3.80s" begin="0.08s" repeatCount="indefinite"></animate>
+      <animate attributeName="opacity" values="0.9;0;0" keyTimes="0;0.14;1" dur="3.80s" begin="0.08s" repeatCount="indefinite"></animate>
+    </circle>
+    <circle cx="127" cy="104" r="8" fill="#2b141d" stroke="#ffb547" stroke-width="1.4"></circle>
+    <text x="127" y="107.2" text-anchor="middle" fill="#ffd99a" font-size="9" font-weight="800" font-family="ui-monospace,monospace">1</text>
+  </g>
+  <!-- Copy 2: Kernel -> NIC A (kern -> NIC DMA) -->
+  <g>
+    <circle cx="185" cy="135" r="8" fill="none" stroke="#ff6b81" stroke-width="1.6" opacity="0">
+      <animate attributeName="r" values="8;16;16" keyTimes="0;0.14;1" dur="3.80s" begin="0.72s" repeatCount="indefinite"></animate>
+      <animate attributeName="opacity" values="0.9;0;0" keyTimes="0;0.14;1" dur="3.80s" begin="0.72s" repeatCount="indefinite"></animate>
+    </circle>
+    <circle cx="185" cy="135" r="8" fill="#2b141d" stroke="#ff6b81" stroke-width="1.4"></circle>
+    <text x="185" y="138.2" text-anchor="middle" fill="#ffb3be" font-size="9" font-weight="800" font-family="ui-monospace,monospace">2</text>
+  </g>
+  <!-- Copy 3: NIC B -> Kernel (NIC DMA -> sk_buff) -->
+  <g>
+    <circle cx="455" cy="135" r="8" fill="none" stroke="#ff6b81" stroke-width="1.6" opacity="0">
+      <animate attributeName="r" values="8;16;16" keyTimes="0;0.14;1" dur="3.80s" begin="3.08s" repeatCount="indefinite"></animate>
+      <animate attributeName="opacity" values="0.9;0;0" keyTimes="0;0.14;1" dur="3.80s" begin="3.08s" repeatCount="indefinite"></animate>
+    </circle>
+    <circle cx="455" cy="135" r="8" fill="#2b141d" stroke="#ff6b81" stroke-width="1.4"></circle>
+    <text x="455" y="138.2" text-anchor="middle" fill="#ffb3be" font-size="9" font-weight="800" font-family="ui-monospace,monospace">3</text>
+  </g>
+  <!-- Copy 4: Kernel -> Valkey (kern -> user) -->
+  <g>
+    <circle cx="513" cy="104" r="8" fill="none" stroke="#ffb547" stroke-width="1.6" opacity="0">
+      <animate attributeName="r" values="8;16;16" keyTimes="0;0.14;1" dur="3.80s" begin="3.72s" repeatCount="indefinite"></animate>
+      <animate attributeName="opacity" values="0.9;0;0" keyTimes="0;0.14;1" dur="3.80s" begin="3.72s" repeatCount="indefinite"></animate>
+    </circle>
+    <circle cx="513" cy="104" r="8" fill="#2b141d" stroke="#ffb547" stroke-width="1.4"></circle>
+    <text x="513" y="107.2" text-anchor="middle" fill="#ffd99a" font-size="9" font-weight="800" font-family="ui-monospace,monospace">4</text>
+  </g>
+
+  <!-- ==================== BOTTOM LANE: ZETTUCE ZERO-COPY RDMA ==================== -->
+  <rect x="20" y="216" width="600" height="212" rx="14" fill="rgba(54,226,255,0.06)" stroke="rgba(54,226,255,0.48)" stroke-width="1.3"></rect>
+  <text x="36" y="238" fill="#36e2ff" font-size="11" font-weight="800" letter-spacing="0.05em" font-family="system-ui,sans-serif">ZETTUCE ZERO-COPY RDMA (KERNEL &amp; CPU BYPASS)</text>
+  <rect x="396" y="223" width="210" height="22" rx="11" fill="rgba(54,226,255,0.16)" stroke="rgba(54,226,255,0.65)"></rect>
+  <text x="501" y="237.5" text-anchor="middle" fill="#6ff2b0" font-size="9.5" font-weight="800" font-family="ui-monospace,monospace">7.98 µs · 0 copies · 0 syscalls</text>
+
+  <!-- Host A (RDMA) -->
+  <rect x="34" y="254" width="210" height="160" rx="11" fill="url(#card-bg)" stroke="rgba(54,226,255,0.38)"></rect>
+  <text x="46" y="271" fill="#7fe6ff" font-size="10.5" font-weight="700" font-family="system-ui,sans-serif">HOST A · ZETTUCE CLIENT</text>
+
+  <!-- Bypassed CPU / OS Kernel on Host A (isolated above HCA) -->
+  <rect x="136" y="280" width="96" height="36" rx="7" fill="rgba(22,30,61,0.55)" stroke="rgba(111,242,176,0.38)" stroke-dasharray="4 3"></rect>
+  <text x="184" y="295" text-anchor="middle" fill="#7782b0" font-size="10" font-weight="600" font-family="system-ui,sans-serif">CPU / OS Kernel</text>
+  <text x="184" y="308" text-anchor="middle" fill="#6ff2b0" font-size="8.8" font-weight="700" font-family="ui-monospace,monospace">BYPASSED</text>
+
+  <!-- Host A Registered RAM (MR) extending down to y=400 to meet the y=382 RDMA rail -->
+  <rect x="46" y="280" width="76" height="120" rx="8" fill="rgba(54,226,255,0.12)" stroke="#36e2ff" stroke-width="1.5"></rect>
+  <text x="84" y="312" text-anchor="middle" fill="#e9ecff" font-size="10.5" font-weight="800" font-family="system-ui,sans-serif">Host A</text>
+  <text x="84" y="327" text-anchor="middle" fill="#36e2ff" font-size="10" font-weight="700" font-family="system-ui,sans-serif">RAM (MR)</text>
+  <text x="84" y="345" text-anchor="middle" fill="#a9f0b6" font-size="8.8" font-family="ui-monospace,monospace">Zero-Copy</text>
+  <text x="84" y="358" text-anchor="middle" fill="#a9f0b6" font-size="8.8" font-family="ui-monospace,monospace">Direct DMA</text>
+
+  <!-- RDMA HCA A positioned cleanly ABOVE the y=382 highway (y=324..362) -->
+  <rect x="136" y="324" width="96" height="38" rx="8" fill="rgba(143,128,255,0.18)" stroke="#8f80ff" stroke-width="1.5"></rect>
+  <text x="184" y="340" text-anchor="middle" fill="#e9ecff" font-size="10.5" font-weight="800" font-family="system-ui,sans-serif">RDMA HCA A</text>
+  <text x="184" y="354" text-anchor="middle" fill="#7fe6ff" font-size="8.8" font-family="ui-monospace,monospace">MMIO Doorbell</text>
+
+  <!-- Host B (RDMA) -->
+  <rect x="396" y="254" width="210" height="160" rx="11" fill="url(#card-bg)" stroke="rgba(54,226,255,0.38)"></rect>
+  <text x="408" y="271" fill="#7fe6ff" font-size="10.5" font-weight="700" font-family="system-ui,sans-serif">HOST B · VALKEY 9.2 RDMA</text>
+
+  <!-- Bypassed CPU / OS Kernel on Host B -->
+  <rect x="408" y="280" width="96" height="36" rx="7" fill="rgba(22,30,61,0.55)" stroke="rgba(111,242,176,0.38)" stroke-dasharray="4 3"></rect>
+  <text x="456" y="295" text-anchor="middle" fill="#7782b0" font-size="10" font-weight="600" font-family="system-ui,sans-serif">CPU / OS Kernel</text>
+  <text x="456" y="308" text-anchor="middle" fill="#6ff2b0" font-size="8.8" font-weight="700" font-family="ui-monospace,monospace">BYPASSED</text>
+
+  <!-- RDMA HCA B positioned cleanly ABOVE the y=382 highway (y=324..362) -->
+  <rect x="408" y="324" width="96" height="38" rx="8" fill="rgba(143,128,255,0.18)" stroke="#8f80ff" stroke-width="1.5"></rect>
+  <text x="456" y="340" text-anchor="middle" fill="#e9ecff" font-size="10.5" font-weight="800" font-family="system-ui,sans-serif">RDMA HCA B</text>
+  <text x="456" y="354" text-anchor="middle" fill="#7fe6ff" font-size="8.8" font-family="ui-monospace,monospace">Direct Write</text>
+
+  <!-- Valkey Registered RAM on Host B extending down to y=400 -->
+  <rect x="518" y="280" width="76" height="120" rx="8" fill="rgba(255,90,217,0.13)" stroke="#ff5ad9" stroke-width="1.5"></rect>
+  <text x="556" y="312" text-anchor="middle" fill="#e9ecff" font-size="10.5" font-weight="800" font-family="system-ui,sans-serif">Host B</text>
+  <text x="556" y="327" text-anchor="middle" fill="#ff9be3" font-size="10" font-weight="700" font-family="system-ui,sans-serif">RAM (MR)</text>
+  <text x="556" y="345" text-anchor="middle" fill="#a9f0b6" font-size="8.8" font-family="ui-monospace,monospace">Valkey RX</text>
+  <text x="556" y="358" text-anchor="middle" fill="#a9f0b6" font-size="8.8" font-family="ui-monospace,monospace">Ring Buffer</text>
+
+  <!-- Center Fabric Badge cleanly ABOVE the y=382 highway -->
+  <rect x="254" y="324" width="132" height="38" rx="10" fill="#0d1430" stroke="url(#rdma-grad)" stroke-width="1.2"></rect>
+  <text x="320" y="340" text-anchor="middle" fill="#36e2ff" font-size="9.5" font-weight="800" font-family="ui-monospace,monospace">RDMA_WRITE_WITH_IMM</text>
+  <text x="320" y="354" text-anchor="middle" fill="#c5cbe8" font-size="9" font-family="system-ui,sans-serif">RoCE / InfiniBand</text>
+
+  <!-- Vertical PCIe / DMA taps connecting HCA A and HCA B down to the dedicated y=382 highway -->
+  <line x1="184" y1="362" x2="184" y2="382" stroke="#8f80ff" stroke-width="2"></line>
+  <line x1="456" y1="362" x2="456" y2="382" stroke="#8f80ff" stroke-width="2"></line>
+
+  <!-- Dedicated Unobstructed Zero-Copy RDMA Highway (RAM A -> HCA A -> Fabric -> HCA B -> RAM B) -->
+  <line x1="122" y1="382" x2="518" y2="382" stroke="rgba(54,226,255,0.22)" stroke-width="6.5" stroke-linecap="round" class="rdma-rail-glow"></line>
+  <line x1="122" y1="382" x2="518" y2="382" stroke="url(#rdma-grad)" stroke-width="2.2" stroke-linecap="round" opacity="0.55"></line>
+  <line x1="122" y1="382" x2="518" y2="382" stroke="url(#rdma-grad)" stroke-width="3.6" stroke-linecap="round" class="rdma-flow" filter="url(#neon-cyan)"></line>
+
+  <!-- Junction & Memory Registration Port Nodes -->
+  <circle cx="122" cy="382" r="4" fill="#36e2ff" stroke="#090e21" stroke-width="1.5"></circle>
+  <circle cx="184" cy="382" r="3.5" fill="#8f80ff" stroke="#090e21" stroke-width="1.5"></circle>
+  <circle cx="456" cy="382" r="3.5" fill="#b96dff" stroke="#090e21" stroke-width="1.5"></circle>
+  <circle cx="518" cy="382" r="4" fill="#ff5ad9" stroke="#090e21" stroke-width="1.5"></circle>
+
+  <!-- Dual high-speed zero-copy RDMA packet capsules -->
+  <g filter="url(#neon-cyan)">
+    <g>
+      <rect x="-10" y="-3.5" width="20" height="7" rx="3.5" fill="url(#rdma-grad)"></rect>
+      <rect x="-5" y="-1.5" width="10" height="3" rx="1.5" fill="#ffffff" opacity="0.9"></rect>
+      <animateMotion dur="0.80s" repeatCount="indefinite" path="M 122 382 L 518 382"></animateMotion>
+    </g>
+    <g>
+      <rect x="-10" y="-3.5" width="20" height="7" rx="3.5" fill="url(#rdma-grad)"></rect>
+      <rect x="-5" y="-1.5" width="10" height="3" rx="1.5" fill="#ffffff" opacity="0.9"></rect>
+      <animateMotion dur="0.80s" begin="0.40s" repeatCount="indefinite" path="M 122 382 L 518 382"></animateMotion>
+    </g>
+  </g>
+
+  <!-- Subtle write-arrival pulse on Host B RAM MR -->
+  <circle cx="518" cy="382" r="4" fill="none" stroke="#ff5ad9" stroke-width="1.5" opacity="0">
+    <animate attributeName="r" values="4;13" dur="0.80s" repeatCount="indefinite"></animate>
+    <animate attributeName="opacity" values="0.85;0" dur="0.80s" repeatCount="indefinite"></animate>
+  </circle>
+
+  <!-- Bottom flow legend cleanly below the highway -->
+  <text x="320" y="407" text-anchor="middle" fill="#6ff2b0" font-size="9.5" font-weight="700" font-family="system-ui,sans-serif">RAM → HCA → Wire → HCA → RAM · zero kernel involvement</text>
+</svg>
+</div>
+</div>
+</section>
+
+<section class="stats" aria-label="Headline benchmark numbers">
+<div class="wrap">
+<div class="stats-in">
+<div class="stat c1"><div class="big">7.98 µs</div><p>Java 25 median RDMA round-trip (9.72 µs p99) against Valkey 9.2.0 across two hosts.</p></div>
+<div class="stat c2"><div class="big">5.13×</div><p>Higher single-connection throughput over RDMA than Lettuce 7.9.0 with native Netty Epoll.</p></div>
+<div class="stat c3"><div class="big">1.76×</div><p>Faster than Lettuce 7.9.0 <strong>even over plain TCP</strong> via 1-syscall Linux <code>io_uring</code>.</p></div>
+<div class="stat c4"><div class="big">0 deps</div><p>No Netty, no Reactor, no liburing. One C11 engine shared by Java FFM, Rust, Python, and C.</p></div>
+</div>
+<p class="stats-src">Measured on two AlmaLinux 10.2 hosts (Linux 6.12, Mellanox ConnectX-3 RoCE) against Valkey 9.2.0. <a href="docs/benchmarks.html">Full methodology and tables</a>.</p>
+</div>
+</section>
+
+<section class="section" aria-labelledby="advantages">
+<div class="wrap">
+<h2 id="advantages">Why switch from Lettuce?</h2>
+<p class="intro">Lettuce was built for an era before Java Panama FFM, Linux <code>io_uring</code>, and Valkey-over-RDMA. Zettuce keeps a clean, familiar client API while stripping away every layer between your application and the wire.</p>
+<div class="features">
+<a class="feature f1" href="docs/index.html#transports"><h3>RDMA, TCP, TLS/mTLS &amp; Unix</h3><p>Use kernel-bypass RDMA with <strong>Valkey</strong>, or Linux <code>io_uring</code> TCP, <strong>TLS 1.2/1.3 &amp; mTLS</strong>, dynamic credential rotation, and <code>AF_UNIX</code> sockets with both <strong>Valkey and Redis</strong>.</p></a>
+<a class="feature f2" href="docs/benchmarks.html"><h3>Faster than Lettuce on plain TCP</h3><p>On Linux 5.6+, Zettuce links <code>SEND</code> + <code>RECV</code> into a single <code>io_uring_enter()</code> syscall and falls back to <code>epoll</code> automatically in restricted containers.</p></a>
+<a class="feature f3" href="docs/java-frameworks.html"><h3>Spring Boot, Micronaut &amp; GraalVM 25</h3><p>Zero-dependency core <code>zettuce-java</code> plus first-class <code>zettuce-spring</code> (<code>RedisTemplate</code> &amp; <code>@Cacheable</code>), <code>zettuce-micronaut</code>, <code>zettuce-observability</code> (Micrometer/OTel), and GraalVM 25 Native Image metadata.</p></a>
+<a class="feature f4" href="docs/clients.html"><h3>Four languages, one engine</h3><p>Java 22+ FFM, Rust, Python (<code>METH_FASTCALL</code>, GIL-releasing + <code>asyncio</code>), and C11 all execute on the exact same battle-tested C core.</p></a>
+<a class="feature f5" href="docs/production.html#reliability"><h3>Failover, Cluster scaling &amp; ClientCache</h3><p><code>ReadFrom</code> replica routing, live <code>SentinelPool</code> failover, per-node Cluster pools &amp; scatter-gather, RESP3 <code>CLIENT TRACKING</code> cache, and pluggable <code>ZettuceCodec</code>.</p></a>
+<a class="feature f6" href="docs/production.html#verification"><h3>Linearizable &amp; sanitizer-clean</h3><p>Verified with Wing &amp; Gong Jepsen chaos tests, operational server-fault suites, 100k RESP2/3 fuzzing, GraalVM native smoke tests, and strict ASan + UBSan + LSan.</p></a>
+</div>
+<div class="note" style="margin-top:24px">
+<p><strong>Valkey &amp; Redis support:</strong> Zettuce works with both <strong>Valkey</strong> and <strong>Redis</strong> over <strong>TCP</strong> (<code>io_uring</code> / <code>epoll</code>) and <strong>Unix domain sockets</strong> (<code>AF_UNIX</code>) — giving Redis users the same 1.7×–2.6× speedup over Lettuce with zero Netty dependencies. Kernel-bypass <strong>RDMA</strong> is supported with <strong>Valkey</strong> (<code>valkey-rdma.so</code>), as Redis does not support RDMA.</p>
+<p><strong>Platform support — Linux native engine (+ pure-Java dev fallback):</strong> Zettuce's native C11 engine targets <strong>Linux <code>x86_64</code> and <code>aarch64</code></strong> because it talks directly to Linux-native interfaces: <code>libibverbs</code>/<code>librdmacm</code> (Valkey-over-RDMA), raw <code>io_uring</code> syscalls (linked <code>SEND</code> + <code>RECV</code>), <code>epoll</code>, and Linux <code>AF_UNIX</code> domain sockets. On <strong>macOS/Windows</strong> developer workstations or older-glibc Linux hosts, <code>zettuce-java</code> automatically falls back to a zero-dependency pure-Java TCP/Unix RESP2/RESP3 backend so local development and tests work out of the box. For production non-Linux deployments (Windows/FreeBSD), use <strong>Lettuce</strong>.</p>
+</div>
+</div>
+</section>
+
+<section class="section" aria-labelledby="compare">
+<div class="wrap">
+<h2 id="compare">How Zettuce compares to Lettuce 7.9</h2>
+<p class="intro">Head-to-head on two physical servers against Valkey 9.2.0 (OpenJDK 25, Lettuce 7.9.0.RELEASE with native Netty 4.2.17 Epoll verified active). Every Zettuce bar uses the exact same Java API—only the transport option changes.</p>
+
+<div class="charts">
+<figure class="chart" id="chart-ping-lat">
+<figcaption><h3>PING p50 latency (pipe=1)</h3><p>microseconds; shorter is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">p50 latency</th></tr></thead>
+<tbody>
+<tr class="us" data-len="0.2088"><th scope="row">Zettuce Java RDMA</th><td>7.98 µs (4.8× lower)</td></tr>
+<tr class="tcp" data-len="0.6162"><th scope="row">Zettuce Java TCP (io_uring)</th><td>23.55 µs (1.6× lower)</td></tr>
+<tr data-len="1.0000"><th scope="row">Lettuce 7.9 (Epoll TCP)</th><td>38.22 µs</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="chart-ping-p99">
+<figcaption><h3>PING p99 tail latency (pipe=1)</h3><p>microseconds; shorter is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">p99 latency</th></tr></thead>
+<tbody>
+<tr class="us" data-len="0.1198"><th scope="row">Zettuce Java RDMA</th><td>9.72 µs (8.3× lower)</td></tr>
+<tr class="tcp" data-len="0.4538"><th scope="row">Zettuce Java TCP (io_uring)</th><td>36.81 µs (2.2× lower)</td></tr>
+<tr data-len="1.0000"><th scope="row">Lettuce 7.9 (Epoll TCP)</th><td>81.12 µs</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="chart-get64-ops">
+<figcaption><h3>GET 64B throughput (pipe=1)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">Zettuce Java RDMA</th><td>111,023 ops/s (4.94×)</td></tr>
+<tr class="tcp" data-len="0.3383"><th scope="row">Zettuce Java TCP (io_uring)</th><td>37,562 ops/s (1.67×)</td></tr>
+<tr data-len="0.2025"><th scope="row">Lettuce 7.9 (Epoll TCP)</th><td>22,480 ops/s</td></tr>
+</tbody></table></div>
+</figure>
+
+<figure class="chart" id="chart-pipe64-ops">
+<figcaption><h3>Pipelined GET 64B throughput (pipe=64)</h3><p>operations/sec; longer is better</p></figcaption>
+<div class="chart-svg"></div>
+<div class="chart-table table-wrap"><table class="chart-data">
+<thead><tr><th scope="col">Client</th><th scope="col">ops/sec</th></tr></thead>
+<tbody>
+<tr class="us" data-len="1.0000"><th scope="row">Zettuce Java RDMA</th><td>1,171,494 ops/s (4.52×)</td></tr>
+<tr class="tcp" data-len="0.5791"><th scope="row">Zettuce Java TCP (io_uring)</th><td>678,387 ops/s (2.62×)</td></tr>
+<tr data-len="0.2211"><th scope="row">Lettuce 7.9 (Epoll TCP)</th><td>259,024 ops/s</td></tr>
+</tbody></table></div>
+</figure>
+</div>
+<p class="chart-notes">Cyan-to-violet bars: Zettuce over RDMA. Violet-to-magenta bars: Zettuce over plain TCP (<code>io_uring</code>). Green bars: Lettuce 7.9.0.RELEASE over Netty 4.2.17 Epoll TCP.</p>
+<p class="more"><a class="btn" href="docs/benchmarks.html">All benchmark charts &amp; C / Rust / Python results</a></p>
+</div>
+</section>
+
+<section class="section" aria-labelledby="try">
+<div class="wrap">
+<h2 id="try">Try it in your language</h2>
+<p class="intro">Pick your preferred language once—every code tab across the site and documentation remembers your choice automatically.</p>
+
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="c">C</button>
+</div>
+
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java">import ai.intellistream.zettuce.*;
+import java.time.Duration;
+
+// AUTO tries RDMA on port 6379 and falls back cleanly to TCP (io_uring / epoll) on 6380.
+RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+        .transport(RdmaConnectionOptions.Transport.AUTO)
+        .tcpFallbackPort(6380)
+        .auth("my-secret")
+        .respVersion(3)
+        .database(0)
+        .clientName("orders-service")
+        .build();
+
+try (ValkeyRdmaConnection conn = Zettuce.connect("10.99.99.41", 6379, opts)) {
+    conn.set("order:42", "confirmed");
+    String status = conn.get("order:42");
+
+    // Pipeline multiple commands in ONE RDMA doorbell or ONE TCP write
+    ValkeyRdmaBatch batch = conn.batch();
+    batch.get("order:42");
+    batch.ping();
+    var replies = batch.execute();
+
+    System.out.println("transport=" + conn.activeTransport() + " metrics=" + conn.metrics());
+}</code></pre>
+<p class="code-source">Zero dependencies beyond JDK 22+. Run with <code>--enable-native-access=ALL-UNNAMED</code>.</p>
+</div>
+
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust">use zettuce::{Client, RdmaOptions};
+
+fn main() -&gt; zettuce::Result&lt;()&gt; {
+    // AUTO tries RDMA on 6379, falling back to Linux io_uring / epoll TCP on 6380.
+    let opts = RdmaOptions::auto(6380)
+        .with_password("my-secret")
+        .with_resp_version(3)
+        .with_client_name("orders-service");
+
+    let mut conn = Client::with_options("10.99.99.41", 6379, opts).connect()?;
+    conn.set("order:42", "confirmed")?;
+    let status = conn.get("order:42")?;
+
+    let mut batch = conn.batch()?;
+    batch.get("order:42")?;
+    batch.ping()?;
+    let replies = batch.execute()?;
+
+    println!("transport={:?} status={:?} metrics={:?}",
+             conn.active_transport(), status, conn.metrics()?);
+    Ok(())
+}</code></pre>
+<p class="code-source">Zero runtime crate dependencies—statically links the C11 <code>zettuce-c</code> engine (no separate <code>.so</code> required; opt-in <code>ZETTUCE_LIB_DIR</code> override).</p>
+</div>
+
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python">from zettuce import ValkeyRdmaClient, RdmaOptions
+
+# AUTO tries RDMA on 6379, falling back to io_uring / epoll TCP on 6380.
+opts = RdmaOptions(
+    transport=RdmaOptions.auto(6380).transport,
+    tcp_fallback_port=6380,
+    password="my-secret",
+    resp_version=3,
+    client_name="orders-service",
+)
+
+with ValkeyRdmaClient("10.99.99.41", 6379, opts).connect() as conn:
+    conn.set("order:42", "confirmed")
+    status = conn.get("order:42")
+
+    # C-side pipelined batch (releases the GIL on every round-trip)
+    batch = conn.batch()
+    batch.get("order:42").ping()
+    replies = batch.execute()
+
+    print("transport=", conn.active_transport, "metrics=", conn.metrics())</code></pre>
+<p class="code-source">Native CPython <code>METH_FASTCALL</code> C-extension statically linked against <code>zettuce-c</code> (no separate <code>.so</code> required), releasing the GIL + full <code>asyncio</code> support.</p>
+</div>
+
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c">#include &lt;stdio.h&gt;
+#include "valkey_rdma_resp.h"
+
+int main(void) {
+    char err[256] = {0};
+    /* AUTO tries RDMA on 6379, falling back to io_uring / epoll TCP on 6380. */
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "10.99.99.41", 6379, NULL, 1024 * 1024,
+        5000, 5000, 0, 50,
+        VALKEY_TRANSPORT_AUTO, 6380, err, sizeof(err));
+    if (!eng) { fprintf(stderr, "connect failed: %s\n", err); return 1; }
+
+    valkey_rdma_cmd_set(eng, "order:42", 8, "confirmed", 9, 0, 0);
+
+    const void *val = NULL;
+    uint32_t vlen = 0;
+    if (valkey_rdma_cmd_get(eng, "order:42", 8, &amp;val, &amp;vlen) == 1) {
+        printf("value=%.*s transport=%d\n",
+               (int)vlen, (const char *)val, valkey_rdma_engine_transport(eng));
+    }
+    valkey_rdma_engine_close(eng);
+    return 0;
+}</code></pre>
+<p class="code-source">Compile with <code>cc -std=c11 -O3 -Izettuce-c/include app.c -Lzettuce-c/build -lvalkey_rdma_ffm</code>.</p>
+</div>
+</div>
+
+<ol class="steps">
+<li><strong>Build all four clients</strong> in one command on Linux (requires <code>libibverbs-dev</code> / <code>rdma-core-devel</code> headers to compile from source; RDMA runtime libraries are optional if you only need TCP):
+<pre><code class="language-sh">git clone https://github.com/IntelliStream-DataHub/zettuce.git
+cd zettuce &amp;&amp; make</code></pre></li>
+<li><strong>Run the verification suite</strong> (C, Java, Rust, Python, 100k RESP fuzzer, Jepsen chaos, and ASan/UBSan):
+<pre><code class="language-sh">make test
+make -C zettuce-c check-asan</code></pre></li>
+<li><strong>Connect to Valkey or Redis</strong> over RDMA, TCP, Unix domain sockets, or <code>AUTO</code>. <a href="docs/clients.html">The clients guide</a> covers pools, Cluster, Pub/Sub, Sentinel, and metrics in every language.</li>
+</ol>
+</div>
+</section>
+</main>
+
+<footer class="site">
+<div class="footer-in">
+<p class="footer-brand"><img src="assets/logo.svg" alt="" width="24" height="24"> Zettuce</p>
+<p>Open source under the <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>. Source code, issues, and releases on <a href="https://github.com/IntelliStream-DataHub/zettuce">GitHub</a>.</p>
+<p>Built on a single zero-dependency C11 Valkey RDMA + Linux <code>io_uring</code> TCP engine for Java 22+ FFM, Rust, Python, and C.</p>
+</div>
+</footer>
+</body>
+</html>

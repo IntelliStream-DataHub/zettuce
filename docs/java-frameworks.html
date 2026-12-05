@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Spring Boot, Micronaut &amp; Quarkus — Zettuce Docs</title>
+<meta name="description" content="First-class Spring Boot (zettuce-spring), Micronaut (zettuce-micronaut), Micrometer/OpenTelemetry (zettuce-observability), and Quarkus integrations for Zettuce, plus GraalVM 25 Native Image and NUMA tuning.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/site.css?v=ecf6795">
+<script src="../assets/site.js?v=ecf6795"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>Zettuce</span></a>
+<nav class="topnav" id="topnav" aria-label="Main">
+<a href="../index.html">Home</a>
+<a href="index.html">Docs</a>
+<a href="clients.html" aria-current="page">Clients</a>
+<a href="benchmarks.html">Benchmarks</a>
+<a href="production.html">Production</a>
+<a class="gh" href="https://github.com/IntelliStream-DataHub/zettuce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a>
+</nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar">
+<nav aria-label="Documentation">
+<h2>Start</h2>
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="clients.html">Clients (Java, Rust, Python, C)</a></li>
+<li><a href="java-frameworks.html" aria-current="page">Spring Boot, Micronaut &amp; Quarkus</a></li>
+</ul>
+<h2>Performance &amp; Ops</h2>
+<ul>
+<li><a href="benchmarks.html">Benchmarks vs Lettuce</a></li>
+<li><a href="production.html">Production &amp; Security</a></li>
+</ul>
+</nav>
+</aside>
+
+<main id="main" class="doc">
+<h1>Spring Boot, Micronaut &amp; Quarkus</h1>
+<p class="lead">First-class integrations for <strong>Spring Boot / Spring Data Redis</strong> (<code>zettuce-spring</code>), <strong>Micronaut Cache &amp; Template</strong> (<code>zettuce-micronaut</code>), <strong>Micrometer &amp; OpenTelemetry</strong> (<code>zettuce-observability</code>), and <strong>Quarkus</strong>—all built on zero-dependency <code>zettuce-java</code> (Java 22+ FFM).</p>
+
+<h2 id="prod-tuning">Production performance checklist</h2>
+<p>Unlike Lettuce (which multiplexes onto Netty event loops), each <code>ValkeyRdmaConnection</code> is a dedicated, single-owner native handle backed by an RDMA Queue Pair + pinned Memory Region (or a Linux <code>io_uring</code> ring). Follow five rules for peak throughput and minimal p99 tail latency:</p>
+<ul>
+<li><strong>Always inject a singleton <code>ValkeyRdmaPool</code>:</strong> Never share one <code>ValkeyRdmaConnection</code> across threads and never connect per request. Use <code>pool.execute(conn -&gt; ...)</code> so connections return on the lock-free <code>ConcurrentLinkedDeque</code> in <code>finally</code>.</li>
+<li><strong>Keep <code>maxTotal == maxIdle</code> and pre-warm at startup:</strong> Sizing <code>maxTotal = maxIdle = 2 × vCPU</code> (typically <code>16–64</code>) and pre-warming connections during application boot eliminates cold QP/MR registration, <code>AUTH</code>/<code>HELLO 3</code> handshake, and FFM JIT latency spikes on the first production requests.</li>
+<li><strong>Use hybrid spin by default:</strong> Set <code>busyPoll(false).spinMicros(50)</code> for multi-tenant microservices (~8–10 µs hot RTT with ~0% idle CPU). Reserve <code>busyPoll(true)</code> for CPU-pinned ultra-low-latency pods where <code>maxTotal</code> ≤ dedicated cores.</li>
+<li><strong>Never block Netty/Vert.x HTTP event loops or pin virtual-thread carriers:</strong> Blocking native FFM I/O calls can pin JVM virtual-thread carriers under slow responses. In Spring Boot MVC, Micronaut (<code>@ExecuteOn(TaskExecutors.BLOCKING)</code>), and Quarkus (<code>@Blocking</code>), run synchronous <code>pool.execute(...)</code> on platform worker threads; from reactive event loops use <code>pool.async()</code> (which uses a bounded daemon platform-thread pool sized to <code>maxTotal</code> by default).</li>
+<li><strong>Pipeline multi-key lookups with <code>conn.batch()</code>:</strong> Group related reads/writes inside one <code>pool.execute(...)</code> call so they flush in a single RDMA doorbell or a single <code>io_uring_enter()</code> syscall.</li>
+</ul>
+
+<div class="note">
+<p><strong>Required JVM flag (least-privilege JPMS vs. fat JAR):</strong> <code>zettuce-java</code> ships an explicit <code>module-info.java</code> (<code>ai.intellistream.zettuce</code>). For least privilege, keep <code>zettuce-java-0.9.3.jar</code> on <code>--module-path</code> (<code>-p</code>) and pass <code>--add-modules ai.intellistream.zettuce --enable-native-access=ai.intellistream.zettuce</code> so <em>only</em> Zettuce gets native FFM access (no other JAR on <code>-cp</code>). For single fat/shadow JARs, use <code>--enable-native-access=ALL-UNNAMED</code>. On RDMA hosts, also set <code>LimitMEMLOCK=infinity</code> (<code>ulimit -l unlimited</code>).</p>
+</div>
+
+<h2 id="sync-vs-async">Sync pool vs. async <code>CompletableFuture</code> overhead</h2>
+<p>Measured on AlmaLinux 10.3 / OpenJDK 25 (50,000 <code>GET 64B</code> ops) over both 56G InfiniBand RDMA and native <code>io_uring</code> TCP so you can see what each threading layer costs:</p>
+
+<table>
+<thead>
+<tr><th>Execution pattern</th><th>56G InfiniBand RDMA</th><th>Native <code>io_uring</code> TCP</th><th>When to use</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Direct <code>conn.get()</code></strong> (sync)</td><td><strong>2.76 µs</strong> p50 / 3.91 µs p99</td><td><strong>34.11 µs</strong> p50</td><td>Dedicated single-threaded worker / benchmark</td></tr>
+<tr><td><strong><code>pool.execute(...)</code></strong> (sync, caller thread)</td><td><strong>2.84 µs</strong> p50 / 3.88 µs p99</td><td><strong>32.73 µs</strong> p50</td><td><strong>Default &amp; fastest</strong> — Spring MVC, Micronaut <code>@ExecuteOn(BLOCKING)</code>, Quarkus <code>@Blocking</code></td></tr>
+<tr><td><strong><code>pool.async()</code></strong> (bounded platform pool)</td><td>11.82 µs p50 / 64.38 µs p99</td><td>116.0 µs p50 (c=1 cold wake)</td><td><strong>Async event-loop callers</strong> (Netty filters, Spring WebFlux, reactive Quarkus) — avoids pinning virtual-thread carriers</td></tr>
+<tr><td><strong>16-thread sync <code>pool.execute(...)</code></strong></td><td><strong>925,876 ops/s</strong></td><td><strong>195,662 ops/s</strong></td><td>Maximum sustained throughput with zero per-op future handoff</td></tr>
+</tbody>
+</table>
+
+<ul>
+<li><strong>Zero-overhead rule for blocking endpoints:</strong> <code>ValkeyRdmaPool.execute(...)</code> adds essentially zero overhead (~0.08 µs over a raw connection). In <strong>Spring Boot MVC</strong>, <strong>Micronaut</strong> controllers annotated with <code>@ExecuteOn(TaskExecutors.BLOCKING)</code>, and <strong>Quarkus</strong> <code>@Blocking</code> routes, always call <code>pool.execute(...)</code> synchronously. Never bounce to <code>ValkeyRdmaAsyncCommands</code> from an already-offloaded thread—that pays a redundant thread handoff.</li>
+<li><strong>Event-loop-safe rule for reactive / Netty / Vert.x callers:</strong> If a service (such as an async session store, Netty HTTP filter, WebSocket handler, or Spring WebFlux chain) is invoked directly on an event-loop thread and must return a <code>CompletableFuture</code>, use <code>ValkeyRdmaAsyncCommands</code> via <code>pool.async()</code> (which defaults to a bounded daemon platform-thread pool sized to <code>maxTotal</code> with submission-time <code>borrowTimeout</code> enforcement so blocking native FFM calls never pin virtual-thread carriers).</li>
+<li><strong>Amortize multi-command flows into one handoff:</strong> Instead of chaining <code>async.get(k).thenCompose(v -&gt; async.expire(k, ttl))</code> (2 thread hops + 2 pool borrows), use <code>async.withConnection(c -&gt; { ... })</code> or <code>async.executeBatch(b -&gt; { ... })</code> so you pay only one dispatch and one borrow per logical operation.</li>
+<li><strong>No <code>librdmacm1</code>/<code>libibverbs1</code> required for TCP/Unix, plus automatic dev fallback:</strong> Linux containers without RDMA packages run natively on C11 <code>io_uring</code>/<code>epoll</code> (<code>Zettuce.isNativeAvailable() == true</code>, <code>Zettuce.isRdmaAvailable() == false</code>). On macOS/Windows developer workstations or older-glibc hosts, <code>zettuce-java</code> automatically falls back to a zero-dependency pure-Java TCP/Unix RESP2/RESP3 backend for <code>TCP</code>, <code>AUTO</code>, and <code>UNIX</code> transports.</li>
+</ul>
+
+<h2 id="spring-boot">Spring Boot (3.x / 4.x) — <code>zettuce-spring</code></h2>
+<p>Add <code>zettuce-spring</code> to get full Spring Data Redis (<code>RedisConnectionFactory</code>, <code>RedisTemplate</code>, <code>StringRedisTemplate</code>, pipelines, <code>MULTI</code>/<code>EXEC</code>, Lua scripting with <code>NOSCRIPT</code> → <code>EVAL</code> fallback, typed <code>SCAN</code>) plus Spring Cache (<code>@Cacheable</code> / <code>@CachePut</code> / <code>@CacheEvict</code> via <code>RedisCacheManager</code>) and Actuator <code>ZettuceHealthIndicator</code> via zero-config Spring Boot AutoConfiguration. Your existing beans automatically take precedence via <code>@ConditionalOnMissingBean</code>, and any registered <code>CommandListener</code> beans (such as Micrometer or OpenTelemetry from <code>zettuce-observability</code>) are auto-wired.</p>
+
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
+  &lt;artifactId&gt;zettuce-spring&lt;/artifactId&gt;
+  &lt;version&gt;0.9.3&lt;/version&gt;
+&lt;/dependency&gt;
+&lt;!-- Optional: Micrometer metrics + OpenTelemetry tracing --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
+  &lt;artifactId&gt;zettuce-observability&lt;/artifactId&gt;
+  &lt;version&gt;0.9.3&lt;/version&gt;
+&lt;/dependency&gt;</code></pre>
+
+<pre><code class="language-yaml"># src/main/resources/application.yml
+# Keep standard platform servlet worker threads (do NOT enable virtual threads for
+# blocking native FFM I/O, which can pin virtual-thread carriers under slow replies).
+zettuce:
+  host: 10.99.99.41
+  port: 6379
+  tcp-fallback-port: 6380
+  transport: AUTO     # RDMA | TCP | UNIX | AUTO
+  username: app-user
+  password: ${VALKEY_PASSWORD:}
+  database: 0
+  resp-version: 3
+  client-name: ${spring.application.name:orders-svc}
+  pool-max-size: 32   # ~2x vCPU
+  connect-timeout: 3s
+  io-timeout: 2s
+  cache-ttl: 15m      # Default TTL for @Cacheable entries
+  tls:
+    enabled: false    # Set true for TLS 1.2/1.3 or mTLS over TCP
+    ca-cert-file: /etc/certs/ca.crt
+    verify-mode: FULL # FULL | CA_ONLY | NONE
+    min-version: TLS_1_2</code></pre>
+
+<pre><code class="language-java">import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.CachePut;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.cache.annotation.EnableCaching;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+import ai.intellistream.zettuce.ValkeyRdmaPool;
+
+import java.time.Duration;
+import java.util.List;
+
+@Service
+public class OrderCacheService {
+    private final StringRedisTemplate redis;
+    private final ValkeyRdmaPool pool; // Also auto-configured for direct zero-copy batching
+
+    public OrderCacheService(StringRedisTemplate redis, ValkeyRdmaPool pool) {
+        this.redis = redis;
+        this.pool = pool;
+    }
+
+    @Cacheable(cacheNames = "orders", key = "#orderId")
+    public String loadOrder(String orderId) {
+        return fetchFromDatabase(orderId);
+    }
+
+    @CachePut(cacheNames = "orders", key = "#orderId")
+    public String saveOrder(String orderId, String payload) {
+        return payload;
+    }
+
+    @CacheEvict(cacheNames = "orders", key = "#orderId")
+    public void evictOrder(String orderId) {}
+
+    public void setStatus(String orderId, String status) {
+        redis.opsForValue().set("order:status:" + orderId, status, Duration.ofMinutes(15));
+    }
+
+    /** Ultra-low-latency path: bypass Spring serialization and send 1 RDMA doorbell / 1 io_uring syscall. */
+    public List&lt;Object&gt; loadOrderSnapshot(String orderId, String userId) {
+        return pool.execute(c -&gt; {
+            var batch = c.batch();
+            batch.get("order:status:" + orderId);
+            batch.get("user:" + userId);
+            return batch.execute();
+        });
+    }
+}</code></pre>
+
+<p>To disable Zettuce's auto-configured <code>CacheManager</code> while keeping <code>RedisTemplate</code>, set <code>spring.cache.type=none</code> or supply your own <code>CacheManager</code> bean. For zero-latency startup on RDMA hosts, add an <code>ApplicationRunner</code> that borrows and pings <code>pool</code> connections during boot.</p>
+
+<h2 id="micronaut">Micronaut (4.x / 5.x) — <code>zettuce-micronaut</code></h2>
+<p>Add <code>zettuce-micronaut</code> for first-class Micronaut <code>@Cacheable</code> / <code>@CachePut</code> / <code>@CacheInvalidate</code> (backed by <code>ZettuceCacheManager</code>, <code>SyncCache</code>, and <code>AsyncCache</code>), a generic <code>ZettuceTemplate&lt;K, V&gt;</code> with pluggable <code>ZettuceCodec</code>, and a Micronaut Management <code>ZettuceHealthIndicator</code>. Offload blocking calls off Netty's event loop with <code>@ExecuteOn(TaskExecutors.BLOCKING)</code> backed by a fixed platform-thread pool.</p>
+
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
+  &lt;artifactId&gt;zettuce-micronaut&lt;/artifactId&gt;
+  &lt;version&gt;0.9.3&lt;/version&gt;
+&lt;/dependency&gt;</code></pre>
+
+<pre><code class="language-yaml"># src/main/resources/application.yml
+zettuce:
+  enabled: true       # Set false to opt out cleanly without breaking @Cacheable beans
+  host: 10.99.99.41
+  port: 6379
+  tcp-fallback-port: 6380
+  transport: AUTO
+  password: ${VALKEY_PASSWORD:}
+  resp-version: 3
+  client-name: ${micronaut.application.name:orders-mn}
+  pool-max-size: 32
+  cache-key-prefix: "zettuce:cache"
+  cache-ttl: 15m
+  # Default conservative JEP 290 ObjectInputFilter allows primitives/wrappers/String/UUID/java.time/enums
+  # and rejects everything else (!*). Add your own Serializable DTO packages as needed:
+  cache-deserialization-filter: "com.example.dto.**;java.lang.*;java.util.UUID;java.time.*;!*"
+  tls:
+    enabled: false
+
+micronaut:
+  caches:
+    catalog:
+      expire-after-write: 5m   # Per-cache TTL override honored by ZettuceCacheManager
+  executors:
+    blocking:
+      type: fixed     # Bounded platform worker threads (avoids pinning virtual-thread carriers on native FFM I/O)
+      nThreads: 32</code></pre>
+
+<pre><code class="language-java">import ai.intellistream.zettuce.ValkeyRdmaPool;
+import ai.intellistream.zettuce.ZettuceCodec;
+import ai.intellistream.zettuce.micronaut.ZettuceTemplate;
+import io.micronaut.cache.annotation.CacheInvalidate;
+import io.micronaut.cache.annotation.CachePut;
+import io.micronaut.cache.annotation.Cacheable;
+import io.micronaut.http.annotation.Controller;
+import io.micronaut.http.annotation.Get;
+import io.micronaut.scheduling.TaskExecutors;
+import io.micronaut.scheduling.annotation.ExecuteOn;
+import jakarta.inject.Singleton;
+
+import java.time.Duration;
+
+@Singleton
+public class CatalogService {
+    @Cacheable("catalog")
+    public String lookupItem(String id) {
+        return fetchItemFromDb(id);
+    }
+
+    @CachePut(value = "catalog", parameters = "id")
+    public String replaceItem(String id, String value) {
+        return value;
+    }
+
+    @CacheInvalidate("catalog")
+    public void evictItem(String id) {}
+}
+
+@Controller("/orders")
+public class OrderController {
+    private final ZettuceTemplate&lt;String, String&gt; template;
+    private final CatalogService catalog;
+
+    public OrderController(ZettuceTemplate&lt;String, String&gt; template, CatalogService catalog) {
+        this.template = template;
+        this.catalog = catalog;
+    }
+
+    @Get("/{id}")
+    @ExecuteOn(TaskExecutors.BLOCKING)   // Fastest path: platform blocking executor (~2.8 us RDMA p50)
+    public String getOrder(String id) {
+        template.set("order:last-read", id, Duration.ofMinutes(5));
+        return catalog.lookupItem(id);
+    }
+}</code></pre>
+
+<p>Need custom binary/JSON serialization? Call <code>template.withCodec(myCodec)</code> for a zero-overhead typed view backed by the same <code>ValkeyRdmaPool</code>. Multiple <code>CommandListener</code> beans registered in Micronaut's context are automatically composed into a single listener chain.</p>
+
+<h2 id="observability">Micrometer &amp; OpenTelemetry — <code>zettuce-observability</code></h2>
+<p><code>zettuce-observability</code> plugs directly into Zettuce's zero-overhead <code>CommandListener</code> SPI (both in standalone Java apps and automatically when declared as beans in Spring Boot or Micronaut):</p>
+
+<pre><code class="language-java">import ai.intellistream.zettuce.*;
+import ai.intellistream.zettuce.observability.*;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.opentelemetry.api.OpenTelemetry;
+
+// 1. Micrometer: command latency timers, error counters, pool gauges &amp; client-cache hit/miss/invalidation gauges
+ZettuceMicrometerBinder micrometer = new ZettuceMicrometerBinder();
+
+// 2. OpenTelemetry: CLIENT spans with db.system=valkey, db.operation.name, server.address, server.port
+ZettuceOpenTelemetryListener otel = new ZettuceOpenTelemetryListener(openTelemetry);
+
+// 3. Compose both listeners on your connection/pool options (keys/values are never added to span attributes)
+RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+        .transport(RdmaConnectionOptions.Transport.AUTO)
+        .tcpFallbackPort(6380)
+        .commandListener(new CompositeCommandListener(micrometer, otel))
+        .build();
+
+ValkeyRdmaPool pool = Zettuce.boundedPool(
+        "198.51.100.11", 6379, 32, 32, Duration.ofSeconds(2), Duration.ofMinutes(5), opts);
+micrometer.bindPool("orders", pool);
+micrometer.bindTo(meterRegistry);</code></pre>
+
+<h2 id="quarkus">Quarkus (3.x)</h2>
+<p>Use SmallRye <code>@ConfigMapping</code>, an <code>@ApplicationScoped</code> CDI producer with <code>@Disposes</code> for deterministic QP/MR cleanup, <code>@Startup</code> pre-warming, SmallRye <code>@Readiness</code> health checks, and <code>@Blocking</code> on REST endpoints so Quarkus executes synchronous FFM I/O on platform worker threads without blocking Vert.x event loops or pinning virtual-thread carriers.</p>
+
+<pre><code class="language-properties"># src/main/resources/application.properties
+zettuce.host=10.99.99.41
+zettuce.port=6379
+zettuce.tcp-fallback-port=6380
+zettuce.transport=AUTO
+zettuce.password=${VALKEY_PASSWORD:}
+zettuce.resp-version=3
+zettuce.client-name=orders-quarkus
+zettuce.busy-poll=false
+zettuce.spin-micros=50
+zettuce.pool.max-total=32
+zettuce.pool.max-idle=32
+zettuce.pool.pre-warm=16
+zettuce.pool.borrow-timeout=PT2S
+zettuce.pool.idle-timeout=PT5M</code></pre>
+
+<pre><code class="language-java">package com.example.cache;
+
+import io.quarkus.runtime.StartupEvent;
+import io.smallrye.common.annotation.Blocking;
+import io.smallrye.config.ConfigMapping;
+import io.smallrye.config.WithDefault;
+import ai.intellistream.zettuce.*;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.event.Observes;
+import jakarta.enterprise.inject.Disposes;
+import jakarta.enterprise.inject.Produces;
+import jakarta.inject.Inject;
+import jakarta.inject.Singleton;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import org.eclipse.microprofile.health.HealthCheck;
+import org.eclipse.microprofile.health.HealthCheckResponse;
+import org.eclipse.microprofile.health.Readiness;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Optional;
+
+@ConfigMapping(prefix = "zettuce")
+public interface ZettuceConfig {
+    @WithDefault("127.0.0.1") String host();
+    @WithDefault("6379") int port();
+    @WithDefault("6380") int tcpFallbackPort();
+    @WithDefault("AUTO") RdmaConnectionOptions.Transport transport();
+    Optional&lt;String&gt; password();
+    @WithDefault("3") int respVersion();
+    @WithDefault("quarkus-svc") String clientName();
+    @WithDefault("false") boolean busyPoll();
+    @WithDefault("50") int spinMicros();
+    Pool pool();
+
+    interface Pool {
+        @WithDefault("32") int maxTotal();
+        @WithDefault("32") int maxIdle();
+        @WithDefault("16") int preWarm();
+        @WithDefault("PT2S") Duration borrowTimeout();
+        @WithDefault("PT5M") Duration idleTimeout();
+    }
+}
+
+@ApplicationScoped
+public class ZettuceProducer {
+
+    @Inject
+    ZettuceConfig cfg;
+
+    @Produces
+    @Singleton
+    public ValkeyRdmaPool createPool() {
+        RdmaConnectionOptions.Builder b = RdmaConnectionOptions.builder()
+                .transport(cfg.transport())
+                .tcpFallbackPort(cfg.tcpFallbackPort())
+                .respVersion(cfg.respVersion())
+                .clientName(cfg.clientName())
+                .busyPoll(cfg.busyPoll())
+                .spinMicros(cfg.spinMicros())
+                .connectTimeout(Duration.ofSeconds(3))
+                .ioTimeout(Duration.ofSeconds(2))
+                .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY);
+        cfg.password().filter(s -&gt; !s.isEmpty()).ifPresent(b::auth);
+
+        RdmaConnectionOptions opts = b.build();
+        ValkeyRdmaClient client = opts.getTransport() == RdmaConnectionOptions.Transport.UNIX
+                ? ValkeyRdmaClient.createUnix(cfg.host(), opts)
+                : ValkeyRdmaClient.create(cfg.host(), cfg.port(), opts);
+
+        return new ValkeyRdmaPool(
+                client,
+                cfg.pool().maxTotal(),
+                cfg.pool().maxIdle(),
+                cfg.pool().borrowTimeout(),
+                cfg.pool().idleTimeout());
+    }
+
+    void closePool(@Disposes ValkeyRdmaPool pool) {
+        pool.close();
+    }
+
+    void onStart(@Observes StartupEvent ev, ValkeyRdmaPool pool) {
+        int n = Math.min(cfg.pool().preWarm(), cfg.pool().maxTotal());
+        var held = new ArrayList&lt;ValkeyRdmaConnection&gt;(n);
+        try {
+            for (int i = 0; i &lt; n; i++) {
+                ValkeyRdmaConnection c = pool.borrow();
+                c.ping();
+                held.add(c);
+            }
+        } finally {
+            held.forEach(pool::release);
+        }
+    }
+}
+
+@Readiness
+@ApplicationScoped
+public class ZettuceReadinessCheck implements HealthCheck {
+    @Inject
+    ValkeyRdmaPool pool;
+
+    @Override
+    public HealthCheckResponse call() {
+        try {
+            var m = pool.execute(c -&gt; {
+                c.ping();
+                return c.metrics();
+            });
+            return HealthCheckResponse.named("zettuce")
+                    .up()
+                    .withData("transport", m.activeTransport().name())
+                    .withData("reconnects", m.reconnects())
+                    .build();
+        } catch (Exception e) {
+            return HealthCheckResponse.named("zettuce").down().withData("error", e.getMessage()).build();
+        }
+    }
+}
+
+@Path("/orders")
+public class OrderResource {
+    @Inject
+    ValkeyRdmaPool pool;
+
+    @GET
+    @Path("/{id}")
+    @Blocking             // Runs on Quarkus platform worker pool (never blocks Vert.x event loop or pins virtual threads)
+    public String getOrder(@PathParam("id") String id) {
+        return pool.execute(c -&gt; c.get("order:" + id));
+    }
+}</code></pre>
+
+<div class="note">
+<p><strong>GraalVM Native Image support:</strong> <code>zettuce-java</code> ships built-in <code>META-INF/native-image/.../reachability-metadata.json</code> and <code>native-image.properties</code> for <strong>GraalVM 25+</strong> (registering all Panama FFM downcalls/upcalls, shared arenas, and bundled <code>libvalkey_rdma_ffm.so</code> resources, verified in CI). Build native images with <code>-H:+UnlockExperimentalVMOptions -H:+ForeignAPISupport -H:+SharedArenaSupport --enable-native-access=ALL-UNNAMED</code>, or run in JVM mode on JDK 22+/25. Native-image metadata for <code>zettuce-spring</code> and <code>zettuce-micronaut</code> is included as experimental; register any custom serialized cache value classes in your application's serialization metadata.</p>
+</div>
+
+<h2 id="cluster-and-jvm">Cluster bean &amp; production JVM flags</h2>
+<p>For Valkey/Redis Cluster deployments, register a singleton <code>ValkeyRdmaClusterClient</code> (which is already thread-safe internally and handles <code>MOVED</code>/<code>ASK</code>/<code>TRYAGAIN</code> slot routing) with <code>destroyMethod = "close"</code> / <code>@Disposes</code>:</p>
+<pre><code class="language-java">// Works identically as a @Bean (Spring), @Singleton @Bean(preDestroy="close") (Micronaut), or @Produces @Singleton (Quarkus)
+RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+        .transport(RdmaConnectionOptions.Transport.AUTO)
+        .rdmaPortOffset(100)       // e.g. cluster announces TCP 7001, RDMA listens on 7101
+        .respVersion(3)
+        .spinMicros(50)
+        .build();
+
+ValkeyRdmaClusterClient cluster = ValkeyRdmaClusterClient.connect("10.99.99.41", 7001, opts);</code></pre>
+
+<p>Recommended production JVM flags for Spring Boot, Micronaut, and Quarkus on Linux (JDK 25). Placing <code>zettuce-java-0.9.3.jar</code> on <code>-p</code> restricts Panama FFM native access exclusively to <code>ai.intellistream.zettuce</code>:</p>
+<pre><code class="language-sh"># Least-privilege JPMS launch (recommended: only ai.intellistream.zettuce gets native FFM access)
+java \
+  -p /opt/orders/mods/zettuce-java-0.9.3.jar \
+  --add-modules ai.intellistream.zettuce \
+  --enable-native-access=ai.intellistream.zettuce \
+  -XX:+UseZGC \
+  -XX:+AlwaysPreTouch \
+  -Xms4g -Xmx4g \
+  -cp '/opt/orders/lib/*' \
+  com.example.orders.Application
+
+# Alternative for single fat/shadow JARs (all classes live in ALL-UNNAMED)
+java \
+  --enable-native-access=ALL-UNNAMED \
+  -XX:+UseZGC \
+  -XX:+AlwaysPreTouch \
+  -Xms4g -Xmx4g \
+  -jar /opt/orders/orders-all.jar</code></pre>
+<ul>
+<li><code>--enable-native-access=ai.intellistream.zettuce</code>: Grants Java 22+ FFM native access <em>only</em> to the Zettuce module; application code and third-party JARs on <code>-cp</code> remain blocked from calling native code. Also compatible with <code>jlink</code> custom runtime images.</li>
+<li><code>-XX:+UseZGC</code> + <code>-XX:+AlwaysPreTouch</code>: Keeps JVM GC pauses sub-millisecond and faults all heap pages onto the pinned NUMA node at startup so GC never masks Zettuce's microsecond RDMA / <code>io_uring</code> TCP tail latency.</li>
+<li><strong>Memory lock limits:</strong> Keep <code>maxTotal</code> bounded so pinned RDMA memory (<code>~2.2 MiB × maxTotal</code>) stays comfortably inside <code>RLIMIT_MEMLOCK</code>.</li>
+</ul>
+
+<h2 id="systemd-numa">systemd service &amp; NIC-local NUMA pinning</h2>
+<p>On dual-socket or multi-NUMA servers, every PCIe network card (InfiniBand/RoCE HCA or 25/100 GbE NIC) is physically wired to a single CPU socket's PCIe root complex. If your JVM threads or RDMA Memory Regions live on the <em>other</em> NUMA node, every DMA transfer and completion poll crosses the inter-socket UPI/xGMI interconnect—adding <strong>1–3 µs of latency</strong> and reducing throughput. Pinning your Java service's CPUs and memory strictly to the NIC's NUMA node eliminates cross-socket hops completely.</p>
+
+<h3>1. Identify the NUMA node attached to your NIC</h3>
+<pre><code class="language-sh"># For an RDMA HCA (e.g. mlx5_0 or mlx4_0):
+cat /sys/class/infiniband/mlx5_0/device/numa_node       # e.g. 1
+cat /sys/class/infiniband/mlx5_0/device/local_cpulist   # e.g. 16-31,48-63
+
+# Or by Linux network interface name (e.g. ens3f0, enp94s0, ib0):
+cat /sys/class/net/ens3f0/device/numa_node              # e.g. 1
+cat /sys/class/net/ens3f0/device/local_cpulist          # e.g. 16-31,48-63
+
+# Inspect full NUMA topology (CPUs + RAM per node):
+numactl --hardware</code></pre>
+
+<h3>2. Production systemd unit pinned to the NIC's NUMA node</h3>
+<p>Suppose your RDMA / 100 GbE NIC is attached to <strong>NUMA node <code>1</code></strong> with local CPUs <strong><code>16-31</code></strong>. Save the following unit as <code>/etc/systemd/system/orders-svc.service</code> (works identically for Spring Boot, Micronaut 5, and Quarkus JVM distributions):</p>
+
+<pre><code class="language-ini">[Unit]
+Description=Orders Service (Zettuce Java 25 FFM, NUMA-pinned to NIC node 1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orders
+Group=orders
+WorkingDirectory=/opt/orders
+
+# Pin CPU scheduling and memory allocation strictly to the NIC's NUMA node (node 1)
+NUMAPolicy=bind
+NUMAMask=1
+CPUAffinity=16-31
+# On cgroups v2 (systemd 244+, RHEL 9/10, Ubuntu 24.04+, Debian 12/13, Fedora),
+# AllowedCPUs/AllowedMemoryNodes enforce hard cpuset isolation for all child threads too:
+AllowedCPUs=16-31
+AllowedMemoryNodes=1
+
+# Required for RDMA ibv_reg_mr() memory pinning &amp; high-concurrency sockets
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+EnvironmentFile=-/etc/orders-svc/env
+
+# Least-privilege JPMS launch: only ai.intellistream.zettuce receives native FFM access.
+# -XX:+AlwaysPreTouch faults the entire Java heap onto NUMA node 1 during startup.
+ExecStart=/usr/lib/jvm/java-25/bin/java \
+  -p /opt/orders/mods/zettuce-java-0.9.3.jar \
+  --add-modules ai.intellistream.zettuce \
+  --enable-native-access=ai.intellistream.zettuce \
+  -XX:+UseZGC \
+  -XX:+AlwaysPreTouch \
+  -Xms4g -Xmx4g \
+  -cp /opt/orders/lib/* \
+  com.example.orders.Application
+
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+
+# Service hardening (compatible with RDMA /dev/infiniband and io_uring)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/orders
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+
+<div class="note">
+<p><strong>Older systemd or ad-hoc CLI alternative:</strong> If you are launching outside systemd or on an environment without cgroups v2 <code>AllowedMemoryNodes</code>, wrap the command with <code>numactl --cpunodebind=1 --membind=1 /usr/lib/jvm/java-25/bin/java ...</code> (replace <code>1</code> with the NIC's <code>numa_node</code>).</p>
+</div>
+
+<h3>3. Enable and verify NUMA locality</h3>
+<pre><code class="language-sh">sudo systemctl daemon-reload
+sudo systemctl enable --now orders-svc
+
+# Confirm CPU affinity and NUMA memory binding of the running JVM:
+PID=$(systemctl show -p MainPID --value orders-svc)
+taskset -pc "$PID"                # Should list only CPUs from local_cpulist (e.g. 16-31)
+numastat -p "$PID"                # Should show ~100% of heap &amp; native MR memory on Node 1
+grep -E 'Cpus_allowed_list|Mems_allowed_list' "/proc/$PID/status"</code></pre>
+
+<nav class="pager" aria-label="Previous and next page">
+<a href="clients.html"><span>Previous</span>Clients (Java, Rust, Python, C)</a>
+<a class="next" href="benchmarks.html"><span>Next</span>Benchmarks vs Lettuce</a>
+</nav>
+</main>
+</div>
+
+<footer class="site">
+<div class="footer-in">
+<p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> Zettuce</p>
+<p>Open source under the <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>. Source code, issues, and releases on <a href="https://github.com/IntelliStream-DataHub/zettuce">GitHub</a>.</p>
+</div>
+</footer>
+</body>
+</html>

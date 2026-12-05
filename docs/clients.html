@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Clients (Java, Rust, Python, C) — Zettuce Docs</title>
+<meta name="description" content="Complete guide for all four Zettuce clients: Java 22+ FFM, Rust, Python (METH_FASTCALL + asyncio), and C11. Synchronized code tabs remember your preferred language.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/site.css?v=ecf6795">
+<script src="../assets/site.js?v=ecf6795"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>Zettuce</span></a>
+<nav class="topnav" id="topnav" aria-label="Main">
+<a href="../index.html">Home</a>
+<a href="index.html">Docs</a>
+<a href="clients.html" aria-current="page">Clients</a>
+<a href="benchmarks.html">Benchmarks</a>
+<a href="production.html">Production</a>
+<a class="gh" href="https://github.com/IntelliStream-DataHub/zettuce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a>
+</nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar">
+<nav aria-label="Documentation">
+<h2>Start</h2>
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="clients.html" aria-current="page">Clients (Java, Rust, Python, C)</a></li>
+<li><a href="java-frameworks.html">Spring Boot, Micronaut &amp; Quarkus</a></li>
+</ul>
+<h2>Performance &amp; Ops</h2>
+<ul>
+<li><a href="benchmarks.html">Benchmarks vs Lettuce</a></li>
+<li><a href="production.html">Production &amp; Security</a></li>
+</ul>
+</nav>
+</aside>
+
+<main id="main" class="doc">
+<h1>Clients</h1>
+<p class="lead">Zettuce provides first-class clients for <strong>Java 22+ FFM</strong>, <strong>Rust</strong>, <strong>Python 3.10+</strong>, and <strong>C11</strong>, all backed by the same zero-dependency C engine. Pick your language on any tab below—every example across all pages switches with it and remembers your choice.</p>
+
+<h2 id="install">1. Install &amp; build</h2>
+<p>Build all four libraries from a checkout with <code>make</code> on Linux (compiling from source requires <code>libibverbs-dev</code> on Debian/Ubuntu or <code>rdma-core-devel</code> on RHEL/AlmaLinux/Fedora). RDMA <em>runtime</em> libraries (<code>libibverbs.so.1</code>, <code>librdmacm.so.1</code>) are loaded dynamically via <code>dlopen</code>, so TCP and Unix modes work even on machines without RDMA hardware or RDMA packages (prebuilt Java JARs on Maven Central—and Linux <code>x86_64</code>/<code>aarch64</code> Python wheels built in CI—need neither a compiler nor RDMA headers).</p>
+
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="c">C</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<p>Requires <strong>JDK 22+</strong>. Available on <a href="https://central.sonatype.com/artifact/ai.intellistream.zettuce/zettuce-java">Maven Central</a> with bundled Linux <code>x86_64</code> and <code>aarch64</code> native libraries (glibc 2.38+; build from source on RHEL 9 / Debian 12 via <code>make java</code>) plus built-in GraalVM 25+ Native Image FFM metadata:</p>
+<pre><code class="language-xml">&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
+  &lt;artifactId&gt;zettuce-java&lt;/artifactId&gt;
+  &lt;version&gt;0.9.3&lt;/version&gt;
+&lt;/dependency&gt;</code></pre>
+<p>Optional Java ecosystem modules (leaving <code>zettuce-java</code> strictly zero-dependency): <a href="java-frameworks.html#spring-boot"><code>zettuce-spring</code></a> (Spring Data Redis <code>RedisTemplate</code> &amp; <code>@Cacheable</code>), <a href="java-frameworks.html#micronaut"><code>zettuce-micronaut</code></a> (Micronaut <code>@Cacheable</code> &amp; <code>ZettuceTemplate</code>), and <a href="java-frameworks.html#observability"><code>zettuce-observability</code></a> (Micrometer &amp; OpenTelemetry). Restrict Panama FFM native access exclusively to Zettuce via <code>-p zettuce-java-0.9.3.jar --add-modules ai.intellistream.zettuce --enable-native-access=ai.intellistream.zettuce</code>, or pass <code>--enable-native-access=ALL-UNNAMED</code> for classpath / fat-JAR launches.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<p>Requires Rust 1.75+. Zero runtime crate dependencies—<code>build.rs</code> compiles and statically links the bundled C11 <code>zettuce-c</code> engine with hidden symbol visibility (no external <code>.so</code> or rpath required). Add the dependency to <code>Cargo.toml</code>:</p>
+<pre><code class="language-toml">[dependencies]
+zettuce-rs = { path = "path/to/zettuce/zettuce-rs" }</code></pre>
+<p>Import as <code>use zettuce::*;</code> (the crate exports library name <code>zettuce</code>). To opt into linking a custom prebuilt <code>libvalkey_rdma_ffm.{a,so}</code> instead of compiling from source, set <code>ZETTUCE_LIB_DIR=/path/to/dir</code>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<p>Requires Python 3.10+. <code>py-zettuce</code> statically embeds <code>zettuce-c</code> directly into <code>_zettuce_ext</code> (no external <code>.so</code> required; Linux <code>x86_64</code> and <code>aarch64</code> wheels are built and verified in CI, with PyPI publishing planned). To build from source (requires <code>python3-devel</code> / <code>python3-dev</code> and RDMA headers):</p>
+<pre><code class="language-sh">make -C py-zettuce
+PYTHONPATH=py-zettuce python3 -c "import zettuce; print('RDMA:', zettuce.is_available())"</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<p>Build <code>libvalkey_rdma_ffm.so</code> (also aliased as <code>libzettuce.so</code>) with <code>make -C zettuce-c</code>, then include <code>valkey_rdma_resp.h</code>, <code>valkey_rdma_cluster.h</code>, or <code>valkey_rdma_pubsub.h</code>:</p>
+<pre><code class="language-sh">cc -std=c11 -O3 -Izettuce-c/include app.c \
+  -Lzettuce-c/build -Wl,-rpath,'$ORIGIN/zettuce-c/build' -lvalkey_rdma_ffm -o app</code></pre>
+</div>
+</div>
+
+<h2 id="connect">2. Connect (RDMA, TCP, TLS/mTLS, Unix sockets &amp; credential rotation)</h2>
+<p>Every client supports four transports—<code>RDMA</code>, <code>TCP</code> (Linux <code>io_uring</code> with automatic <code>epoll</code> fallback and optional <strong>TLS 1.2/1.3 &amp; mTLS</strong> via OpenSSL/JSSE), <code>UNIX</code> (<code>AF_UNIX</code> socket paths like <code>/var/run/valkey/valkey.sock</code> or <code>unix:///...</code>), and <code>AUTO</code> (try RDMA, fall back cleanly to TCP; when TLS is enabled, Zettuce refuses cleartext RDMA and routes straight to TLS-TCP)—plus automatic session replay for <code>AUTH</code> (static or dynamic <code>CredentialsProvider</code> rotation), <code>HELLO 3</code>, <code>SELECT</code>, and <code>CLIENT SETNAME</code>.</p>
+
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="c">C</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java">import ai.intellistream.zettuce.*;
+import java.time.Duration;
+
+// 1. Dedicated RDMA low-latency connection (busy-poll CQ in userspace)
+try (ValkeyRdmaConnection rdma = Zettuce.connectLowLatency("10.99.99.41", 6379)) {
+    System.out.println(rdma.ping()); // "PONG"
+}
+
+// 2. Plain TCP or local Unix domain socket (Linux io_uring with automatic epoll fallback)
+try (ValkeyRdmaConnection tcp = Zettuce.connectTcp("10.99.99.41", 6380);
+     ValkeyRdmaConnection uds = Zettuce.connectUnix("/var/run/valkey/valkey.sock")) {
+    System.out.println(tcp.activeTransport() + " / " + uds.activeTransport()); // TCP / UNIX
+}
+
+// 3. Full production options: TLS 1.2/1.3 + mTLS + dynamic CredentialsProvider rotation + RESP3
+TlsOptions tls = TlsOptions.builder()
+        .caCertFile("/etc/certs/ca.crt")
+        .clientCertFile("/etc/certs/client.crt")
+        .clientKeyFile("/etc/certs/client.key")
+        .verifyMode(TlsOptions.VerifyMode.FULL)
+        .minVersion(TlsOptions.TlsVersion.TLS_1_2)
+        .build();
+
+RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+        .transport(RdmaConnectionOptions.Transport.AUTO)
+        .tcpFallbackPort(6380)
+        .tls(tls)
+        .credentialsProvider(() -&gt; Credentials.of("app-user", fetchShortLivedToken()))
+        .respVersion(3)
+        .database(2)
+        .clientName("billing-api")
+        .connectTimeout(Duration.ofSeconds(3))
+        .ioTimeout(Duration.ofSeconds(5))
+        .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY)
+        .build();
+
+try (ValkeyRdmaConnection conn = Zettuce.connect("10.99.99.41", 6379, opts)) {
+    // Reconnects transparently replay AUTH -&gt; HELLO 3 -&gt; SELECT 2 -&gt; CLIENT SETNAME
+    System.out.println("Connected over " + conn.activeTransport());
+}</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust">use zettuce::{Client, RdmaOptions, RetryPolicy};
+
+// 1. Dedicated RDMA low-latency connection
+let mut rdma = Client::with_options("10.99.99.41", 6379, RdmaOptions::low_latency()).connect()?;
+assert_eq!(rdma.ping()?, "PONG");
+
+// 2. Plain TCP or local Unix domain socket (Linux io_uring with automatic epoll fallback)
+let mut tcp = Client::with_options("10.99.99.41", 6380, RdmaOptions::tcp()).connect()?;
+let mut uds = Client::unix("/var/run/valkey/valkey.sock").connect()?;
+println!("transports={:?} / {:?}", tcp.active_transport(), uds.active_transport());
+
+// 3. TLS 1.2/1.3 + dynamic credentials_provider rotation + RESP3
+let tls = zettuce::TlsOptions::defaults()
+    .ca_cert_file("/etc/certs/ca.crt")
+    .verify_mode(zettuce::TlsVerifyMode::Full);
+let mut opts = RdmaOptions::tcp()
+    .tls(tls)
+    .credentials_provider(|| Ok(zettuce::Credentials::new(Some("app-user".into()), fetch_short_lived_token())))
+    .with_resp_version(3)
+    .with_database(2)
+    .with_client_name("billing-api");
+opts.retry_policy = RetryPolicy::SafeOnly;
+
+let mut conn = Client::with_options("10.99.99.41", 6379, opts).connect()?;
+println!("connected over {:?}", conn.active_transport());</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python">from zettuce import (
+    ValkeyRdmaClient, RdmaOptions,
+    TRANSPORT_AUTO, RETRY_SAFE_ONLY,
+)
+
+# 1. Dedicated RDMA low-latency connection
+with ValkeyRdmaClient("10.99.99.41", 6379, RdmaOptions.low_latency()).connect() as rdma:
+    assert rdma.ping() == "PONG"
+
+# 2. Plain TCP or local Unix domain socket (Linux io_uring with automatic epoll fallback)
+with ValkeyRdmaClient("10.99.99.41", 6380, RdmaOptions.tcp()).connect() as tcp, \
+     ValkeyRdmaClient.unix("/var/run/valkey/valkey.sock").connect() as uds:
+    print("transports=", tcp.active_transport, uds.active_transport)
+
+# 3. TLS 1.2/1.3 + dynamic credentials_provider rotation + RESP3
+from zettuce import TlsOptions, Credentials, TLS_VERIFY_FULL
+
+opts = RdmaOptions(
+    transport=TRANSPORT_AUTO,
+    tcp_fallback_port=6380,
+    tls=TlsOptions(ca_cert_file="/etc/certs/ca.crt", verify_mode=TLS_VERIFY_FULL),
+    credentials_provider=lambda: Credentials(username="app-user", password=fetch_short_lived_token()),
+    resp_version=3,
+    database=2,
+    client_name="billing-api",
+    retry_policy=RETRY_SAFE_ONLY,
+)
+with ValkeyRdmaClient("10.99.99.41", 6379, opts).connect() as conn:
+    print("connected over transport=", conn.active_transport)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c">#include "valkey_rdma_resp.h"
+
+char err[256] = {0};
+/* VALKEY_TRANSPORT_RDMA (0), TCP (1), AUTO (2), or UNIX (3, or any "/path" / "unix://") */
+valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+    "10.99.99.41", 6379, NULL, 1024 * 1024,
+    3000, 5000, /* busy_poll= */ 0, /* spin_us= */ 50,
+    VALKEY_TRANSPORT_AUTO, 6380, err, sizeof(err));
+
+/* Local Unix domain socket example: */
+valkey_rdma_engine_t *uds = valkey_rdma_engine_connect_ex(
+    "/var/run/valkey/valkey.sock", 0, NULL, 1024 * 1024,
+    3000, 5000, 0, 0, VALKEY_TRANSPORT_UNIX, 0, err, sizeof(err));
+
+/* Configure session state replayed automatically on valkey_rdma_engine_reconnect() */
+valkey_rdma_engine_set_auth(eng, "app-user", "strong-password");
+valkey_rdma_engine_set_resp_version(eng, 3);
+valkey_rdma_engine_set_db(eng, 2);
+valkey_rdma_engine_set_client_name(eng, "billing-api");
+valkey_rdma_engine_set_retry_policy(eng, VK_RETRY_SAFE_ONLY, 2, 5);</code></pre>
+</div>
+</div>
+
+<h2 id="commands">3. Commands, codecs &amp; single-doorbell batching</h2>
+<p>Hot commands (<code>ping</code>, <code>get</code>, <code>set</code>, <code>del</code>, <code>incrBy</code>, <code>hget</code>, <code>hset</code>) take dedicated fast C entry points with zero intermediate allocations. Expanded typed command coverage across Java, Rust, and Python includes <strong>Geo</strong> (<code>geoadd</code>/<code>geopos</code>/<code>geodist</code>/<code>geosearch</code>), <strong>HyperLogLog</strong> (<code>pfadd</code>/<code>pfcount</code>/<code>pfmerge</code>), <strong>Bitmaps</strong> (<code>setbit</code>/<code>getbit</code>/<code>bitcount</code>/<code>bitop</code>/<code>bitpos</code>), <strong>Valkey Functions &amp; Lua</strong> (<code>scriptLoad</code>/<code>evalSha</code>/<code>functionLoad</code>/<code>fcall</code>/<code>fcallRo</code>), <strong>Streams consumer groups</strong> (<code>xgroupCreate</code>/<code>xreadGroup</code>/<code>xack</code>/<code>xpending</code>/<code>xautoclaim</code>), <strong>Hash Field Expiry</strong> (<code>hexpire</code>/<code>httl</code>), typed <strong><code>scan</code>/<code>hscan</code>/<code>sscan</code>/<code>zscan</code></strong>, and <strong>ACL</strong>. In Java, pluggable <code>ZettuceCodec&lt;K, V&gt;</code> wraps connections, pools, and client caches (<code>ZettuceTypedConnection</code> / <code>ZettuceTypedPool</code>) for typed binary/JSON payloads. For maximum throughput, <code>batch()</code> queues commands directly into the C TX ring and flushes them in <strong>one RDMA doorbell</strong> or <strong>one TCP write</strong>.</p>
+
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="c">C</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java">// Fast typed commands
+conn.set("session:42", "active", Duration.ofMinutes(15));
+String s = conn.get("session:42");
+long views = conn.incrBy("page:views", 1);
+conn.hset("user:42", "plan", "enterprise");
+String plan = conn.hget("user:42", "plan");
+
+// Generic command escape hatch (any Valkey/Redis module command)
+Object info = conn.execute("CLIENT", "GETNAME");
+
+// Pipelined batch: all commands sent in one RDMA WRITE / TCP send
+ValkeyRdmaBatch batch = conn.batch();
+for (int i = 0; i &lt; 64; i++) {
+    batch.get("item:" + i);
+}
+List&lt;Object&gt; values = batch.execute();</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust">// Fast typed commands
+conn.set_px("session:42", "active", 900_000)?;
+let s: Option&lt;String&gt; = conn.get("session:42")?;
+let views: i64 = conn.incr_by("page:views", 1)?;
+conn.hset("user:42", "plan", "enterprise")?;
+let plan: Option&lt;String&gt; = conn.hget("user:42", "plan")?;
+
+// Generic command execution
+let name = conn.execute(&amp;["CLIENT", "GETNAME"])?;
+
+// Pipelined batch: one doorbell for 64 GETs
+let mut batch = conn.batch()?;
+for i in 0..64 {
+    batch.get(&amp;format!("item:{i}"))?;
+}
+let replies = batch.execute()?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python"># Fast METH_FASTCALL commands (GIL released during C I/O)
+conn.set("session:42", "active", px=900_000)
+s = conn.get("session:42")
+views = conn.incr_by("page:views", 1)
+conn.hset("user:42", "plan", "enterprise")
+plan = conn.hget("user:42", "plan")
+
+# Generic command execution
+name = conn.execute("CLIENT", "GETNAME")
+
+# Pipelined batch: one doorbell for 64 GETs
+batch = conn.batch()
+for i in range(64):
+    batch.get(f"item:{i}")
+values = batch.execute()</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c">/* Fast single-call commands */
+valkey_rdma_cmd_set(eng, "session:42", 10, "active", 6, 900000, 0);
+int64_t views = 0;
+valkey_rdma_cmd_incrby(eng, "page:views", 10, 1, &amp;views);
+
+/* Pipelined batch: queue commands into C TX ring, flush in ONE doorbell */
+valkey_rdma_batch_reset(eng);
+for (int i = 0; i &lt; 16; i++) {
+    valkey_rdma_batch_add_get(eng, "session:42", 10);
+}
+valkey_rdma_reply_t replies[16];
+int32_t n = valkey_rdma_batch_exec(eng, replies, 16);</code></pre>
+</div>
+</div>
+
+<h2 id="pooling">4. Bounded connection pools &amp; concurrency</h2>
+<p>A single connection is single-owner (no mutex contention on the hot path). For multi-threaded servers, use the bounded connection pool—it enforces a hard upper bound on HCA Queue Pairs / TCP sockets with configurable borrow timeout, idle eviction, and automatic eviction on release whenever a connection's session state changed (<code>SELECT</code>, <code>AUTH</code>, <code>HELLO</code>, <code>CLIENT SETNAME</code>) or it was left in <code>MULTI</code>/<code>WATCH</code>. In Java, <code>pool.borrow()</code> returns a single-use lease (<code>try (var c = pool.borrow())</code>) that returns the permit once.</p>
+
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="c">C</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java">RdmaConnectionOptions opts = RdmaConnectionOptions.auto(6380);
+try (ValkeyRdmaPool pool = Zettuce.boundedPool(
+        "10.99.99.41", 6379,
+        /* maxTotal= */ 16, /* maxIdle= */ 8,
+        Duration.ofMillis(250), Duration.ofSeconds(60), opts)) {
+
+    String val = pool.execute(c -&gt; {
+        c.set("k", "v");
+        return c.get("k");
+    });
+
+    ValkeyRdmaPool.PoolMetrics pm = pool.metrics();
+    System.out.printf("active=%d idle=%d borrowed=%d timeouts=%d%n",
+            pm.active(), pm.idle(), pm.borrowedTotal(), pm.timeoutsTotal());
+}</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust">use std::time::Duration;
+use zettuce::{Client, Pool, RdmaOptions};
+
+// Pool is Send + Sync and can be wrapped in Arc&lt;Pool&gt; across threads
+let client = Client::with_options("10.99.99.41", 6379, RdmaOptions::auto(6380));
+let pool = Pool::with_timeouts(
+    client,
+    16,
+    Duration::from_millis(250),
+    Duration::from_secs(60),
+)?;
+
+let val = pool.execute(|conn| {
+    conn.set("k", "v")?;
+    conn.get("k")
+})?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python">from zettuce import ValkeyRdmaClient, ValkeyRdmaPool, RdmaOptions, AsyncValkeyRdmaPool
+
+# Synchronous multi-threaded pool (releases GIL on every Valkey I/O)
+client = ValkeyRdmaClient("10.99.99.41", 6379, RdmaOptions.auto(6380))
+with ValkeyRdmaPool(client, max_size=16, borrow_timeout_s=0.25, idle_timeout_s=60.0) as pool:
+    val = pool.execute(lambda c: (c.set("k", "v"), c.get("k"))[1])
+    print(pool.metrics())
+
+# Asyncio pool (runs C-engine calls off the event loop without holding the GIL)
+async def fetch_async():
+    async with AsyncValkeyRdmaPool("10.99.99.41", 6379, max_size=8) as apool:
+        await apool.set("k", "v")
+        return await apool.get("k")</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c">/* In C, keep one valkey_rdma_engine_t* per worker thread (thread-local or
+ * worker-owned) for zero-lock, zero-contention RDMA / io_uring execution. */
+static _Thread_local valkey_rdma_engine_t *tls_eng = NULL;
+
+valkey_rdma_engine_t *worker_conn(void) {
+    if (!tls_eng) {
+        char err[256] = {0};
+        tls_eng = valkey_rdma_engine_connect_ex(
+            "10.99.99.41", 6379, NULL, 1024 * 1024,
+            3000, 5000, 1, 50, VALKEY_TRANSPORT_AUTO, 6380, err, sizeof(err));
+    }
+    return tls_eng;
+}</code></pre>
+</div>
+</div>
+
+<h2 id="cluster">5. Valkey Cluster, scaling &amp; <code>ReadFrom</code> replicas</h2>
+<p>The cluster router computes CRC-16/XMODEM hash slots (honoring <code>{hash-tag}</code>), maintains <strong>per-node connection pools</strong> (<code>connectionsPerNode</code>, eliminating hot-shard single-socket contention), supports <strong>shard-grouped pipelined <code>cluster.batch()</code></strong> and cross-slot scatter-gather (<code>mget</code> / <code>mset</code> / <code>del</code> in Java, <code>del_multi</code> in Rust, <code>delete_multi</code> in Python), optional <strong>background topology refresh</strong>, and <strong><code>ReadFrom</code></strong> replica routing (<code>MASTER</code>, <code>MASTER_PREFERRED</code>, <code>REPLICA_PREFERRED</code>, <code>REPLICA</code>, <code>ANY</code>, <code>LOWEST_LATENCY</code> with automatic <code>READONLY</code> negotiation). It also supports comma-separated multi-seed failover, automatic <code>MOVED</code>/<code>ASK</code>/<code>TRYAGAIN</code>/<code>CLUSTERDOWN</code> handling, and <code>rdmaPortOffset</code>.</p>
+
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="c">C</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java">RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+        .transport(RdmaConnectionOptions.Transport.AUTO)
+        .auth("cluster-pass")
+        .readFrom(ReadFrom.REPLICA_PREFERRED)
+        .connectionsPerNode(4)
+        .topologyRefreshInterval(Duration.ofSeconds(30))
+        .build();
+
+try (ValkeyRdmaClusterClient cluster = Zettuce.clusterSeeds(
+        "10.99.99.41:7000,10.99.99.42:7000,10.99.99.43:7000", opts)) {
+    cluster.mset(Map.of("user:{1}:name", "Alice", "user:{2}:name", "Bob"));
+    List&lt;String&gt; names = cluster.mget(List.of("user:{1}:name", "user:{2}:name")); // scatter-gather across shards
+
+    // Shard-grouped pipelined cluster batch
+    var replies = cluster.batch().get("user:{1}:name").get("user:{2}:name").execute();
+}</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust">use zettuce::{ClusterClient, RdmaOptions, ReadFrom};
+
+let opts = RdmaOptions::auto(7000)
+    .with_password("cluster-pass")
+    .read_from(ReadFrom::ReplicaPreferred)
+    .connections_per_node(4)
+    .topology_refresh_ms(30_000);
+let cluster = ClusterClient::connect_seeds(
+    "10.99.99.41:7000,10.99.99.42:7000,10.99.99.43:7000",
+    opts,
+)?;
+cluster.mset(&amp;[("user:{1}:name", "Alice"), ("user:{2}:name", "Bob")])?;
+let names = cluster.mget(&amp;["user:{1}:name", "user:{2}:name"])?;
+let mut batch = cluster.batch()?;
+batch.get("user:{1}:name")?;
+batch.get("user:{2}:name")?;
+let replies = batch.execute()?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python">from zettuce import ValkeyRdmaClusterClient, RdmaOptions, READ_FROM_REPLICA_PREFERRED
+
+opts = RdmaOptions(
+    password="cluster-pass",
+    read_from=READ_FROM_REPLICA_PREFERRED,
+    connections_per_node=4,
+    topology_refresh_ms=30_000,
+)
+with ValkeyRdmaClusterClient.from_seeds(
+    "10.99.99.41:7000,10.99.99.42:7000,10.99.99.43:7000", opts
+) as cluster:
+    cluster.mset({"user:{1}:name": "Alice", "user:{2}:name": "Bob"})
+    names = cluster.mget(["user:{1}:name", "user:{2}:name"])
+    replies = cluster.batch().get("user:{1}:name").get("user:{2}:name").execute()</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c">#include "valkey_rdma_cluster.h"
+
+char err[256] = {0};
+valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+    "198.51.100.11:7000,198.51.100.12:7000",
+    1024 * 1024, 3000, 5000, 0, 50,
+    VALKEY_TRANSPORT_AUTO, /* rdma_port_offset= */ 0,
+    NULL, "cluster-pass", err, sizeof(err));
+
+valkey_rdma_cluster_set_read_from(cl, VK_READ_FROM_REPLICA_PREFERRED);
+valkey_rdma_cluster_set_connections_per_node(cl, 4);
+valkey_rdma_cluster_set_topology_refresh_ms(cl, 30000);
+valkey_rdma_cluster_set(cl, "user:{42}:name", 14, "Alice", 5, 0, VK_SET_FLAG_NONE);
+valkey_rdma_cluster_close(cl);</code></pre>
+</div>
+</div>
+
+<h2 id="pubsub">6. Pub/Sub, Sharded Pub/Sub &amp; live Sentinel failover</h2>
+<p>Supports classic <code>SUBSCRIBE</code>/<code>PUBLISH</code>, pattern <code>PSUBSCRIBE</code>, Valkey 7+/8+/9+ Sharded Pub/Sub (<code>SSUBSCRIBE</code>/<code>SPUBLISH</code>/<code>smessage</code>), automatic subscription replay via <code>reconnectAndResubscribe()</code>, standalone <code>MasterReplicaPool</code> (auto-discovering replicas via <code>INFO REPLICATION</code>), and <strong>live <code>SentinelPool</code></strong> (subscribing to <code>+switch-master</code> across a Sentinel quorum, transparently swapping master/replica pools on failover, and falling back to periodic polling if ACLs deny <code>SUBSCRIBE</code>).</p>
+
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="c">C</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java">// Sharded Pub/Sub
+try (ValkeyRdmaPubSub sub = ValkeyRdmaPubSub.connect("10.99.99.41", 6379);
+     ValkeyRdmaPubSub pub = ValkeyRdmaPubSub.connect("10.99.99.41", 6379)) {
+    sub.ssubscribe("events:{orders}");
+    pub.spublish("events:{orders}", "order-created");
+    ValkeyRdmaPubSub.PubSubMessage msg = sub.poll(2000);
+    System.out.println(msg.channel() + " -&gt; " + msg.payload());
+}
+
+// Sentinel master discovery (AUTO works with standard TCP Sentinels)
+var master = Zettuce.resolveMaster("10.99.99.41", 26379, "mymaster", Duration.ofSeconds(3));
+try (ValkeyRdmaConnection conn = Zettuce.connectAuto(master.host(), master.port(), master.port())) {
+    conn.ping();
+}</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust">use zettuce::{PubSub, RdmaOptions, Sentinel};
+
+// Sharded Pub/Sub
+let mut sub = PubSub::connect("10.99.99.41", 6379, RdmaOptions::defaults())?;
+let mut pubc = PubSub::connect("10.99.99.41", 6379, RdmaOptions::defaults())?;
+sub.ssubscribe("events:{orders}")?;
+pubc.spublish("events:{orders}", "order-created")?;
+if let Some(msg) = sub.poll(2000)? {
+    println!("{} -&gt; {}", msg.channel, msg.payload);
+}
+
+// Sentinel master discovery (AUTO TCP/RDMA)
+let master = Sentinel::resolve_master("10.99.99.41", 26379, "mymaster", 3000)?;
+println!("active master: {}:{}", master.host, master.port);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python">from zettuce import ValkeyRdmaPubSub, ValkeyRdmaSentinel, RdmaOptions
+
+# Sharded Pub/Sub
+with ValkeyRdmaPubSub("10.99.99.41", 6379) as sub, ValkeyRdmaPubSub("10.99.99.41", 6379) as pub:
+    sub.ssubscribe("events:{orders}")
+    pub.spublish("events:{orders}", "order-created")
+    msg = sub.poll(2000)
+    print(msg.channel, "-&gt;", msg.payload)
+
+# Sentinel master discovery (AUTO TCP/RDMA)
+host, port = ValkeyRdmaSentinel.resolve_master("10.99.99.41", 26379, "mymaster", timeout_ms=3000)
+print("active master:", host, port)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c">#include "valkey_rdma_pubsub.h"
+
+/* Sharded Pub/Sub */
+valkey_rdma_pubsub_ssubscribe(sub_eng, "events:{orders}", 15);
+int64_t receivers = 0;
+valkey_rdma_pubsub_spublish(pub_eng, "events:{orders}", 15, "order-created", 13, &amp;receivers);
+valkey_rdma_pubsub_msg_t msg;
+if (valkey_rdma_pubsub_poll(sub_eng, 2000, &amp;msg) == 1) {
+    printf("%.*s -&gt; %.*s\n", (int)msg.channel_len, (const char *)msg.channel_ptr,
+           (int)msg.payload_len, (const char *)msg.payload_ptr);
+}
+
+/* Sentinel discovery (AUTO TCP/RDMA) */
+char mhost[128], err[256];
+int32_t mport = 0;
+valkey_rdma_sentinel_get_master("10.99.99.41", 26379, "mymaster", 3000,
+                                mhost, sizeof(mhost), &amp;mport, err, sizeof(err));</code></pre>
+</div>
+</div>
+
+<h2 id="client-cache">7. RESP3 Client-Side Caching &amp; Latency Histograms</h2>
+<p>Zettuce ships a lock-free log-linear <code>LatencyHistogram</code> (p50/p95/p99/p999) and a RESP3 <code>CLIENT TRACKING ON BCAST</code> client-side cache (<code>ZettuceClientCache</code> in Java, <code>ClientCache</code> in Rust and Python) backed by a dedicated invalidation socket with periodic <code>PING</code> heartbeats and an immediate disconnect-flush invariant so stale values are never served after missed invalidations.</p>
+
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="c">C</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java">// RESP3 broadcast client-side cache + built-in CommandListener.LatencyRecorder
+CommandListener.LatencyRecorder recorder = new CommandListener.LatencyRecorder();
+RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+        .transport(RdmaConnectionOptions.Transport.AUTO)
+        .commandListener(recorder)
+        .build();
+
+ZettuceClientCache.Config cacheCfg = ZettuceClientCache.Config.builder()
+        .maxEntries(10_000)
+        .prefixes("app:")
+        .ttl(Duration.ofMinutes(5))
+        .build();
+
+try (ValkeyRdmaPool pool = Zettuce.boundedPool(
+        "198.51.100.11", 6379, 16, 16, Duration.ofSeconds(2), Duration.ofMinutes(5), opts);
+     ZettuceClientCache&lt;String, String&gt; cache =
+             ZettuceClientCache.forStrings(pool, "198.51.100.11", 6379, opts, cacheCfg)) {
+    String val = cache.get("app:config:42"); // Miss -&gt; Valkey; subsequent reads served from local RAM
+    System.out.println("cache=" + cache.stats() + " p99=" + recorder.globalHistogram().snapshot().p99Nanos() + "ns");
+}</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust">use std::sync::Arc;
+use std::time::Instant;
+use zettuce::{Client, ClientCache, ClientCacheConfig, LatencyHistogram, Pool, RdmaOptions};
+
+let hist = LatencyHistogram::new();
+let pool = Arc::new(Pool::new(Client::with_options("198.51.100.11", 6379, RdmaOptions::tcp()), 8)?);
+let cfg = ClientCacheConfig {
+    max_entries: 10_000,
+    prefixes: vec!["app:".into()],
+    ..ClientCacheConfig::default()
+};
+let cache = ClientCache::connect(pool, "198.51.100.11", 6379, RdmaOptions::tcp(), cfg)?;
+let t0 = Instant::now();
+let val = cache.get("app:config:42")?;
+hist.record_nanos(t0.elapsed().as_nanos() as u64);
+println!("val={val:?} stats={:?} p99={}ns", cache.stats(), hist.snapshot().p99_nanos);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python">import time
+from zettuce import ValkeyRdmaClient, ClientCache, LatencyHistogram, RdmaOptions
+
+hist = LatencyHistogram()
+opts = RdmaOptions.tcp()
+with ValkeyRdmaClient("198.51.100.11", 6379, opts).create_pool(max_size=8) as pool, \
+     ClientCache(pool, "198.51.100.11", 6379, opts, max_entries=10_000, prefixes=["app:"]) as cache:
+    t0 = time.perf_counter_ns()
+    val = cache.get("app:config:42")
+    hist.record_nanos(time.perf_counter_ns() - t0)
+    print("val=", val, "stats=", cache.stats(), "p99_ns=", hist.snapshot().p99_nanos)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c">#include "valkey_rdma_resp.h"
+
+/* RESP3 push reader for building custom invalidation listeners in C */
+valkey_rdma_reply_t push;
+int rc = valkey_rdma_engine_poll_push(trk_eng, /* timeout_ms= */ 500, &amp;push);
+if (rc == 1 &amp;&amp; push.type == VK_REPLY_PUSH) {
+    /* push.ptr holds ["invalidate", [key1, key2, ...]] or ["invalidate", nil] */
+}</code></pre>
+</div>
+</div>
+
+<h2 id="metrics">8. Observability metrics &amp; retry safety</h2>
+<p>Every connection exposes a zero-allocation 80-byte metrics snapshot (<code>tx_bytes</code>, <code>rx_bytes</code>, <code>tx_ops</code>, <code>rx_wraps</code>, <code>cq_errors</code>, <code>commands_total</code>, <code>commands_failed</code>, <code>reconnects</code>, <code>retries</code>, and <code>active_transport</code>) preserved cumulatively across reconnects.</p>
+<div class="note">
+<p><strong>Retry safety &amp; transaction guarantee:</strong> Under the default <code>SAFE_ONLY</code> policy, Zettuce reconnects before sending on a dropped connection (outside transactions) and retries read-only idempotent operations (<code>PING</code>, <code>GET</code>, <code>HGET</code>, <code>MGET</code>, <code>ZSCORE</code>, etc., including through <code>execute</code>/<code>executeRaw</code> and Spring/Micronaut templates) if a transport drops mid-flight. Writes (<code>SET</code>, <code>INCR</code>, <code>LPUSH</code>, <code>EVAL</code>) are <strong>never</strong> silently retried mid-flight. On a drop inside <code>MULTI</code> or after <code>WATCH</code>, Zettuce never silently reconnects—every command fails until <code>EXEC</code>/<code>DISCARD</code> (which returns an error and clears transaction state) or explicit <code>reconnect()</code>. Always run <code>MULTI</code>/<code>WATCH</code> on a dedicated connection.</p>
+</div>
+
+<nav class="pager" aria-label="Previous and next page">
+<a href="index.html"><span>Previous</span>Overview</a>
+<a class="next" href="java-frameworks.html"><span>Next</span>Spring Boot, Micronaut &amp; Quarkus</a>
+</nav>
+</main>
+</div>
+
+<footer class="site">
+<div class="footer-in">
+<p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> Zettuce</p>
+<p>Open source under the <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>. Source code, issues, and releases on <a href="https://github.com/IntelliStream-DataHub/zettuce">GitHub</a>.</p>
+</div>
+</footer>
+</body>
+</html>

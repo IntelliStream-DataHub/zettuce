@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>What Zettuce is — Zettuce Docs</title>
+<meta name="description" content="Zettuce overview: a zero-copy alternative to Java Lettuce for Valkey and Redis with RDMA, Linux io_uring TCP, AUTO fallback, and C/Java/Rust/Python clients.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/site.css?v=ecf6795">
+<script src="../assets/site.js?v=ecf6795"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>Zettuce</span></a>
+<nav class="topnav" id="topnav" aria-label="Main">
+<a href="../index.html">Home</a>
+<a href="index.html" aria-current="page">Docs</a>
+<a href="clients.html">Clients</a>
+<a href="benchmarks.html">Benchmarks</a>
+<a href="production.html">Production</a>
+<a class="gh" href="https://github.com/IntelliStream-DataHub/zettuce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a>
+</nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar">
+<nav aria-label="Documentation">
+<h2>Start</h2>
+<ul>
+<li><a href="index.html" aria-current="page">Overview</a></li>
+<li><a href="clients.html">Clients (Java, Rust, Python, C)</a></li>
+<li><a href="java-frameworks.html">Spring Boot, Micronaut &amp; Quarkus</a></li>
+</ul>
+<h2>Performance &amp; Ops</h2>
+<ul>
+<li><a href="benchmarks.html">Benchmarks vs Lettuce</a></li>
+<li><a href="production.html">Production &amp; Security</a></li>
+</ul>
+</nav>
+</aside>
+
+<main id="main" class="doc">
+<h1>What Zettuce is</h1>
+<p class="lead">Zettuce ("Zero-Copy Lettuce") is a fast, zero-dependency alternative to the Java Lettuce client for Valkey and Redis-compatible servers—backed by one C11 networking engine shared across Java 22+ FFM, Rust, Python, and C.</p>
+
+<h2 id="why">Why replace Lettuce?</h2>
+<p>Lettuce is built on Netty and Project Reactor. Even for a simple synchronous <code>GET</code> or <code>SET</code>, a Lettuce request hops from your application thread onto a Netty event-loop thread, allocates command and <code>ByteBuf</code> wrappers, copies buffers through the OS kernel TCP stack, waits for an epoll wakeup, decodes RESP objects on the JVM heap, and signals back to the caller thread.</p>
+<p>Zettuce removes every one of those hops:</p>
+<ul>
+<li><strong>Zero-copy RDMA data path:</strong> Writes RESP frames straight into registered NIC memory (<code>IBV_WR_RDMA_WRITE_WITH_IMM</code> with <code>IBV_SEND_INLINE</code>) and polls completions in userspace—bypassing both the OS kernel and CPU copies for <strong>7.98 µs p50</strong> latency.</li>
+<li><strong>Single-syscall Linux <code>io_uring</code> TCP:</strong> When running over ordinary TCP, Zettuce links <code>IORING_OP_SEND</code> + <code>IORING_OP_RECV</code> with a registered fixed socket fd into a single <code>io_uring_enter()</code> syscall, beating Lettuce 7.9.0 (Netty Epoll) by <strong>1.67×–2.62×</strong>.</li>
+<li><strong>Zero JVM dependencies:</strong> The Java module uses Java 22+ Panama Foreign Function &amp; Memory (FFM) directly with zero Netty or Reactor JARs.</li>
+<li><strong>Pointer-stable C11 RESP2/3 arena:</strong> Parses replies directly out of RX memory into a slab-based bump arena with zero per-command <code>malloc</code>/<code>free</code> or JVM garbage.</li>
+</ul>
+
+<h2 id="transports">Four transport modes</h2>
+<dl class="terms">
+<dt><code>RDMA</code> (default — Valkey)</dt>
+<dd>Uses Valkey's native RDMA module (<code>valkey-rdma.so</code>) over RoCE or InfiniBand. Loads <code>libibverbs.so.1</code> and <code>librdmacm.so.1</code> dynamically at runtime via <code>dlopen</code>. Requires Valkey (Redis does not support RDMA).</dd>
+<dt><code>TCP</code> (Valkey &amp; Redis)</dt>
+<dd>Works with any standard <strong>Valkey</strong> or <strong>Redis</strong> server—no RDMA NIC required. Automatically uses Linux <code>io_uring</code> on Linux 5.6+ and falls back silently to optimized <code>epoll</code> when blocked by container seccomp profiles or when <code>ZETTUCE_TCP_NO_IOURING=1</code> is set.</dd>
+<dt><code>UNIX</code> (Unix Domain Sockets — Valkey &amp; Redis)</dt>
+<dd>Connects to a local Valkey or Redis socket path (e.g., <code>/var/run/valkey/valkey.sock</code>, <code>/var/run/redis/redis.sock</code>, or <code>unix:///tmp/valkey.sock</code>) over <code>AF_UNIX</code> using the same single-syscall <code>io_uring</code> / <code>epoll</code> engine—ideal for co-located sidecars and single-host deployments.</dd>
+<dt><code>AUTO</code></dt>
+<dd>Attempts RDMA on the primary port first; if RDMA hardware, the RDMA listener, or RDMA support (such as on Redis) is unavailable, transparently connects over TCP on <code>tcpFallbackPort</code> (or the same port). Ideal for running one codebase across CI, cloud VMs, Redis, and RDMA Valkey racks.</dd>
+</dl>
+
+<div class="note">
+<p><strong>Platform support (Linux native engine + pure-Java dev fallback):</strong> Zettuce's native C11 engine targets <strong>Linux <code>x86_64</code> and <code>aarch64</code></strong> (RDMA verbs, Linux <code>io_uring</code>, <code>epoll</code>, and <code>AF_UNIX</code>). On <strong>macOS/Windows</strong> developer workstations or older-glibc Linux hosts, <code>zettuce-java</code> automatically falls back to a zero-dependency pure-Java TCP/Unix RESP2/RESP3 backend for <code>TCP</code>, <code>AUTO</code>, and <code>UNIX</code> transports. For production non-Linux servers (Windows/FreeBSD), use <strong>Lettuce</strong>.</p>
+</div>
+
+<h2 id="architecture">Shared C11 architecture</h2>
+<figure class="fig">
+<svg viewBox="0 0 640 250" role="img" aria-label="Architecture stack: Java 22 FFM (via bundled libvalkey_rdma_ffm.so), Rust FFI (statically linked), Python METH_FASTCALL (statically linked), and C11 applications all share the zettuce-c engine over RDMA verbs or Linux io_uring/epoll TCP to Valkey">
+<rect x="16" y="14" width="142" height="48" rx="10" fill="#161e3d" stroke="#36e2ff" stroke-width="1.3"/>
+<text x="87" y="36" text-anchor="middle" fill="#e9ecff" font-size="12.5" font-weight="700" font-family="system-ui,sans-serif">Java 22+ FFM</text>
+<text x="87" y="52" text-anchor="middle" fill="#7fe6ff" font-size="10" font-family="ui-monospace,monospace">zettuce-java</text>
+
+<rect x="172" y="14" width="142" height="48" rx="10" fill="#161e3d" stroke="#8f80ff" stroke-width="1.3"/>
+<text x="243" y="36" text-anchor="middle" fill="#e9ecff" font-size="12.5" font-weight="700" font-family="system-ui,sans-serif">Rust FFI</text>
+<text x="243" y="52" text-anchor="middle" fill="#d2a8ff" font-size="10" font-family="ui-monospace,monospace">zettuce-rs</text>
+
+<rect x="328" y="14" width="142" height="48" rx="10" fill="#161e3d" stroke="#ff5ad9" stroke-width="1.3"/>
+<text x="399" y="36" text-anchor="middle" fill="#e9ecff" font-size="12.5" font-weight="700" font-family="system-ui,sans-serif">Python C-Ext</text>
+<text x="399" y="52" text-anchor="middle" fill="#ff9be3" font-size="10" font-family="ui-monospace,monospace">py-zettuce</text>
+
+<rect x="484" y="14" width="140" height="48" rx="10" fill="#161e3d" stroke="#6ff2b0" stroke-width="1.3"/>
+<text x="554" y="36" text-anchor="middle" fill="#e9ecff" font-size="12.5" font-weight="700" font-family="system-ui,sans-serif">Native C11</text>
+<text x="554" y="52" text-anchor="middle" fill="#6ff2b0" font-size="10" font-family="ui-monospace,monospace">zettuce-c</text>
+
+<path d="M87 62v22M243 62v22M399 62v22M554 62v22" stroke="rgba(150,165,255,0.45)" stroke-width="1.5"/>
+
+<rect x="16" y="84" width="608" height="62" rx="12" fill="rgba(54,226,255,0.1)" stroke="#36e2ff" stroke-width="1.5"/>
+<text x="320" y="109" text-anchor="middle" fill="#e9ecff" font-size="13" font-weight="800" font-family="system-ui,sans-serif">zettuce-c (Shared C11 Engine — .so for Java, static in Rust &amp; Python)</text>
+<text x="320" y="131" text-anchor="middle" fill="#c5cbe8" font-size="11" font-family="ui-monospace,monospace">RESP2/3 Slab Arena · Batching · Session Replay · Cluster CRC16 · Pub/Sub · Sentinel · Metrics</text>
+
+<path d="M180 146v24M460 146v24" stroke="rgba(150,165,255,0.45)" stroke-width="1.5"/>
+
+<rect x="16" y="170" width="296" height="62" rx="12" fill="#141c3c" stroke="#36e2ff" stroke-width="1.4"/>
+<text x="164" y="196" text-anchor="middle" fill="#36e2ff" font-size="12.5" font-weight="800" font-family="system-ui,sans-serif">RDMA Kernel-Bypass Transport</text>
+<text x="164" y="216" text-anchor="middle" fill="#c5cbe8" font-size="10.5" font-family="ui-monospace,monospace">IBV_WR_RDMA_WRITE_WITH_IMM · 0 syscalls</text>
+
+<rect x="328" y="170" width="296" height="62" rx="12" fill="#141c3c" stroke="#8f80ff" stroke-width="1.4"/>
+<text x="476" y="196" text-anchor="middle" fill="#d2a8ff" font-size="12.5" font-weight="800" font-family="system-ui,sans-serif">TCP Transport (io_uring + epoll)</text>
+<text x="476" y="216" text-anchor="middle" fill="#c5cbe8" font-size="10.5" font-family="ui-monospace,monospace">Linked SEND+RECV (1 syscall) · AUTO fallback</text>
+</svg>
+<figcaption>All four language bindings share one language-neutral C11 core, ensuring identical protocol semantics, reconnect replay, and observability everywhere.</figcaption>
+</figure>
+
+<h2 id="features">Full feature coverage</h2>
+<ul>
+<li><strong>TLS 1.2/1.3, mTLS &amp; dynamic credential rotation:</strong> OpenSSL (dynamically loaded in C/Java/Rust/Python) + JSSE fallback with SNI/IP-SAN verification, mTLS, explicit refusal to downgrade to cleartext RDMA, and dynamic <code>CredentialsProvider</code> rotation on every connect/reconnect.</li>
+<li><strong>Read-from-replicas &amp; live Sentinel failover:</strong> <code>ReadFrom</code> (<code>MASTER</code>, <code>MASTER_PREFERRED</code>, <code>REPLICA_PREFERRED</code>, <code>REPLICA</code>, <code>ANY</code>, <code>LOWEST_LATENCY</code>) across Cluster, <code>MasterReplicaPool</code>, and live <code>SentinelPool</code> (<code>+switch-master</code> subscription + polling fallback + <code>READONLY</code> auto-recovery).</li>
+<li><strong>Cluster scaling:</strong> Per-node connection pooling (<code>connectionsPerNode</code>), shard-grouped pipelined <code>cluster.batch()</code>, cross-slot scatter-gather (<code>mget</code> / <code>mset</code> / <code>del</code>, Rust <code>del_multi</code>, Python <code>delete_multi</code>), background topology refresh, and automatic <code>MOVED</code> / <code>ASK</code> / <code>TRYAGAIN</code> / <code>CLUSTERDOWN</code> handling.</li>
+<li><strong>RESP3 Client-Side Caching &amp; Observability:</strong> Built-in <code>LatencyHistogram</code>, <code>CommandListener</code> SPI, <code>ZettuceClientCache</code> / <code>ClientCache</code> (<code>CLIENT TRACKING ON BCAST</code> with heartbeat + disconnect-flush safety), and optional <code>zettuce-observability</code> (Micrometer &amp; OpenTelemetry).</li>
+<li><strong>Full commands &amp; codecs:</strong> Strings, Hashes (incl. <code>HEXPIRE</code>/<code>HTTL</code>), Lists, Sets, Sorted Sets, Geo, HyperLogLog, Bitmaps, Lua/Valkey Functions, Streams consumer groups, typed <code>SCAN</code>/<code>HSCAN</code>/<code>SSCAN</code>/<code>ZSCAN</code>, ACL, single-doorbell batching, Sharded Pub/Sub, and pluggable <code>ZettuceCodec&lt;K, V&gt;</code>.</li>
+<li><strong>Java ecosystem &amp; GraalVM 25 Native Image:</strong> Zero-dependency core <code>zettuce-java</code> plus optional first-class <a href="java-frameworks.html#spring-boot"><code>zettuce-spring</code></a> (Spring Data Redis <code>RedisTemplate</code> &amp; <code>@Cacheable</code>), <a href="java-frameworks.html#micronaut"><code>zettuce-micronaut</code></a> (<code>@Cacheable</code> &amp; <code>ZettuceTemplate</code>), <a href="java-frameworks.html#observability"><code>zettuce-observability</code></a>, and built-in GraalVM 25+ Native Image FFM metadata.</li>
+</ul>
+
+<h2 id="license">License</h2>
+<p>Zettuce — including the C11 engine, Java FFM client, Rust crate, Python C-extension, and test suites — is open source under the <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>.</p>
+
+<nav class="pager" aria-label="Previous and next page">
+<a class="next" href="clients.html"><span>Next</span>Clients (Java, Rust, Python, C)</a>
+</nav>
+</main>
+</div>
+
+<footer class="site">
+<div class="footer-in">
+<p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> Zettuce</p>
+<p>Open source under the <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>. Source code, issues, and releases on <a href="https://github.com/IntelliStream-DataHub/zettuce">GitHub</a>.</p>
+</div>
+</footer>
+</body>
+</html>
