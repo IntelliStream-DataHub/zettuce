@@ -1642,5 +1642,128 @@ class TestPhase5ExpandedCommands(unittest.TestCase):
                 self.assertEqual(rc.function_delete("rawlib"), "OK")
 
 
+class TestServerOperationalErrors(unittest.TestCase):
+    def test_operational_errors_clusterdown_resp3_push_and_tls_timeout(self) -> None:
+        import shutil
+        import tempfile
+        from fake_resp_server import FakeRespServer, FaultRule
+        from gen_test_certs import generate_certs
+
+        # 1. Standalone operational server errors (OOM, MISCONF, BUSY, MAXCLIENTS, MASTERDOWN, CROSSSLOT)
+        #    raise ValkeyCommandError while keeping the connection synchronized without reconnect.
+        with FakeRespServer() as srv:
+            opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, io_timeout_ms=2000)
+            with zt.ValkeyRdmaClient("127.0.0.1", srv.port, opts).connect() as conn:
+                self.assertTrue(conn.set("pyerr:k", "steady"))
+                cases = [
+                    ("OOM command not allowed when used memory > 'maxmemory'.", "SET", "OOM"),
+                    ("MISCONF Redis is configured to save RDB snapshots, but it is currently not able to persist on disk.", "SET", "MISCONF"),
+                    ("BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.", "GET", "BUSY"),
+                    ("ERR max number of clients reached", "GET", "max number of clients"),
+                    ("MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.", "GET", "MASTERDOWN"),
+                    ("CROSSSLOT Keys in request don't hash to the same slot", "MGET", "CROSSSLOT"),
+                ]
+                for err_msg, cmd, needle in cases:
+                    srv.add_fault(FaultRule(kind="redirect", cmd=cmd, remaining=1, extra={"err": err_msg}))
+                    with self.assertRaises(zt.ValkeyCommandError) as ctx:
+                        if cmd == "SET":
+                            conn.set("pyerr:tmp", "v")
+                        elif cmd == "MGET":
+                            conn.execute("MGET", "a", "b")
+                        else:
+                            conn.get("pyerr:k")
+                    self.assertIn(needle, str(ctx.exception))
+                    self.assertEqual(conn.get("pyerr:k"), "steady")
+
+                # 2. Unsolicited RESP3 push (invalidate) interleaved during a pipelined batch on a data connection
+                r3_opts = zt.RdmaOptions(transport=zt.TRANSPORT_TCP, resp_version=3, io_timeout_ms=2000)
+                with zt.ValkeyRdmaClient("127.0.0.1", srv.port, r3_opts).connect() as r3:
+                    self.assertEqual(r3.execute("CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "pypush:"), "OK")
+                    self.assertTrue(r3.set("pypush:a", "va"))
+                    self.assertTrue(r3.set("pypush:b", "vb"))
+                    # Mutate from separate control connection to enqueue RESP3 invalidate push frames on r3
+                    self.assertTrue(conn.set("pypush:a", "va2"))
+                    self.assertTrue(conn.set("pypush:b", "vb2"))
+                    time.sleep(0.03)
+                    breps = r3.batch().get("pypush:a").ping().get("pypush:b").execute()
+                    self.assertEqual(breps, ["va2", "PONG", "vb2"])
+                    self.assertEqual(r3.get("pypush:a"), "va2")
+
+            # 3. CLUSTERDOWN transient recovery and permanent exhaustion on ValkeyRdmaClusterClient
+            srv.set_cluster_slots([(0, 16383, b"127.0.0.1", srv.port)])
+            with zt.ValkeyRdmaClusterClient("127.0.0.1", srv.port, opts) as cl:
+                self.assertTrue(cl.set("pycd:k", "ok-cd"))
+                srv.add_fault(FaultRule(kind="redirect", cmd="GET", remaining=2, extra={"err": "CLUSTERDOWN The cluster is down"}))
+                self.assertEqual(cl.get("pycd:k"), "ok-cd")
+
+                srv.add_fault(FaultRule(kind="redirect", cmd="GET", remaining=20, extra={"err": "CLUSTERDOWN Hash slot not served"}))
+                with self.assertRaises(zt.ValkeyCommandError) as ctx:
+                    cl.get("pycd:k")
+                self.assertIn("CLUSTERDOWN", str(ctx.exception))
+                srv.faults.clear()
+                self.assertEqual(cl.get("pycd:k"), "ok-cd")
+
+        # 4. TLS mid-stream stall (DELAY_REPLY > io_timeout_ms) + clean TLS reconnect & APPLY_AND_DROP retry safety
+        cert_dir = tempfile.mkdtemp(prefix="zettuce_py_tls_fault_")
+        try:
+            certs = generate_certs(cert_dir)
+            with FakeRespServer(tls_cert=certs["server_cert"], tls_key=certs["server_key"]) as tls_srv:
+                tls_opts = zt.TlsOptions(ca_cert_file=certs["ca_cert"], verify_mode=zt.TLS_VERIFY_FULL)
+                ropts = zt.RdmaOptions(
+                    transport=zt.TRANSPORT_TCP,
+                    tls=tls_opts,
+                    io_timeout_ms=150,
+                    auto_reconnect=True,
+                )
+                with zt.ValkeyRdmaConnection("127.0.0.1", tls_srv.port, ropts) as tc:
+                    self.assertTrue(tc.set("pytlsf:k", "alive"))
+                    # Single transient TLS stall on idempotent GET recovers transparently via auto-reconnect
+                    tls_srv.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=450, remaining=1))
+                    self.assertEqual(tc.get("pytlsf:k"), "alive")
+
+                    # Persistent TLS stall exceeding retry budget fails cleanly within bounded time, then recovers
+                    tls_srv.add_fault(FaultRule(kind="delay_reply", cmd="GET", delay_ms=1000, remaining=10))
+                    t0 = time.monotonic()
+                    with self.assertRaises(zt.RdmaError):
+                        tc.get("pytlsf:k")
+                    self.assertLess(time.monotonic() - t0, 2.0)
+                    tls_srv.faults.clear()
+                    self.assertEqual(tc.get("pytlsf:k"), "alive")
+
+                    # Non-idempotent INCR over TLS with APPLY_AND_DROP must NOT replay under default SAFE_ONLY
+                    tls_srv.add_fault(FaultRule(kind="apply_and_drop", cmd="INCR", remaining=1))
+                    with self.assertRaises(zt.RdmaError):
+                        tc.incr("pytlsf:cnt")
+                    self.assertEqual(tc.get("pytlsf:cnt"), "1")
+
+                    # Read-only execute("MGET", ...) recovers under SAFE_ONLY, fails under NONE & after WATCH,
+                    # and write execute("INCR", ...) applies strictly once on APPLY_AND_DROP
+                    tc.set("pyro:k1", "v1")
+                    tc.set("pyro:k2", "v2")
+                    tls_srv.add_fault(FaultRule(kind="drop_next", cmd="MGET", remaining=1))
+                    self.assertEqual(tc.execute("MGET", "pyro:k1", "pyro:k2"), ["v1", "v2"])
+
+                    none_opts = zt.RdmaOptions(
+                        transport=zt.TRANSPORT_TCP, tls=tls_opts, io_timeout_ms=1000, retry_policy=zt.RETRY_NONE
+                    )
+                    with zt.ValkeyRdmaConnection("127.0.0.1", tls_srv.port, none_opts) as tc_none:
+                        tls_srv.add_fault(FaultRule(kind="drop_next", cmd="MGET", remaining=1))
+                        with self.assertRaises(zt.RdmaError):
+                            tc_none.execute("MGET", "pyro:k1", "pyro:k2")
+
+                    tc.execute("WATCH", "pyro:k1")
+                    tls_srv.add_fault(FaultRule(kind="drop_next", cmd="MGET", remaining=1))
+                    with self.assertRaises(zt.RdmaError):
+                        tc.execute("MGET", "pyro:k1", "pyro:k2")
+                    tc.reconnect()
+
+                    tls_srv.add_fault(FaultRule(kind="apply_and_drop", cmd="INCR", remaining=1))
+                    with self.assertRaises(zt.RdmaError):
+                        tc.execute("INCR", "pyro:cnt")
+                    self.assertEqual(tc.get("pyro:cnt"), "1")
+        finally:
+            shutil.rmtree(cert_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

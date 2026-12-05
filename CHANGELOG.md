@@ -13,6 +13,7 @@
   - `zettuce-spring`: `ZettuceConnectionFactory` & `ZettuceRedisConnection` (`RedisTemplate`, `StringRedisTemplate`, `@Cacheable`/`RedisCacheManager`), Spring Boot AutoConfiguration, and Actuator `ZettuceHealthIndicator`.
   - `zettuce-micronaut`: `ZettuceSyncCache`, `ZettuceAsyncCache`, `ZettuceCacheManager` & `ZettuceCacheConfiguration` (`@Cacheable`/`@CachePut`/`@CacheInvalidate`), `ZettuceTemplate<K, V>`, and Management `ZettuceHealthIndicator`.
 - **GraalVM 25+ Native Image Support**: Added deterministic FFM metadata generator/checker (`scripts/gen_graalvm_metadata.py`), bundled `reachability-metadata.json` and `native-image.properties` (including `-H:+ForeignAPISupport -H:+SharedArenaSupport`), smoke test (`tests/test_graalvm_native.sh`), and `graalvm-native` CI job.
+- **Read-Only Command Classification for `execute`/`executeRaw` & Server-Fault Suite**: Extended `SAFE_ONLY` mid-flight retry classification across Java, Rust, and Python so read-only commands sent through generic `execute`/`executeRaw` (including Spring Data Redis `RedisTemplate` and typed read commands) retry safely outside `MULTI`/`WATCH` while mutating commands never replay; disabled per-node connection-level mid-flight retry in `JavaClusterBackend` so replica drops always restore `READONLY` via the cluster failover loop; and added a cross-language server operational-error and TLS/pipeline fault test suite.
 
 ## 0.9.3 — Hardening, Performance & Packaging Release
 

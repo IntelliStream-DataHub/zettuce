@@ -427,6 +427,24 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         }
     }
 
+    /** Pure read-only commands safe for replica routing (shared with {@link JavaClusterBackend}). */
+    static final java.util.Set<String> REPLICA_ROUTABLE_CMDS = java.util.Set.of(
+            "PING", "ECHO", "GET", "MGET", "STRLEN", "EXISTS", "TTL", "PTTL",
+            "TYPE", "HGET", "HMGET", "HGETALL", "HEXISTS", "HLEN", "HKEYS", "HVALS",
+            "LLEN", "LRANGE", "LINDEX", "SCARD", "SMEMBERS", "SISMEMBER",
+            "ZCARD", "ZSCORE", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZRANK",
+            "ZREVRANK", "ZCOUNT", "GETRANGE", "BITCOUNT", "GETBIT", "BITPOS",
+            "PFCOUNT", "GEOPOS", "GEODIST", "GEOSEARCH", "XRANGE", "XREVRANGE",
+            "XLEN", "DBSIZE", "FCALL_RO", "EVAL_RO", "EVALSHA_RO");
+
+    private static final java.util.Set<String> EXTRA_IDEMPOTENT_READ_CMDS = java.util.Set.of(
+            "HTTL", "HPTTL", "XPENDING", "INFO", "TIME", "SCAN", "HSCAN", "SSCAN", "ZSCAN");
+
+    static boolean isSafeIdempotentCommand(String cmdUpper) {
+        return cmdUpper != null
+                && (REPLICA_ROUTABLE_CMDS.contains(cmdUpper) || EXTRA_IDEMPOTENT_READ_CMDS.contains(cmdUpper));
+    }
+
     private boolean canRetryMidFlight(boolean idempotent) {
         if (closed || !autoReconnect || inTransactionOrWatch()) {
             return false;
@@ -1760,10 +1778,11 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         try {
             String cmdUpper = args[0] != null ? args[0].toUpperCase(Locale.ROOT) : "";
             ensureConnectedForCommand(cmdUpper);
-            if (javaBackend != null) {
-                return javaBackend.executeStrings(autoReconnect, false, args);
-            }
             boolean wasInTx = inTransactionOrWatch();
+            boolean idempotent = !wasInTx && isSafeIdempotentCommand(cmdUpper);
+            if (javaBackend != null) {
+                return javaBackend.executeStrings(autoReconnect, idempotent, args);
+            }
             boolean isTxEnd = "EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper);
             checkTotalStringArgBytes(args);
             ensureArgvCapacity(args.length);
@@ -1777,7 +1796,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             }
 
             int rc = RdmaEngineNative.cmdExec(engHandle, args.length, argvPtrs, argvLens, replySlot);
-            if (rc != RdmaNative.OK && !wasInTx && !isTxEnd && canRetryMidFlight(false)
+            if (rc != RdmaNative.OK && !wasInTx && !isTxEnd && canRetryMidFlight(idempotent)
                     && !RdmaEngineNative.engineIsConnected(engHandle)) {
                 reconnect();
                 rc = RdmaEngineNative.cmdExec(engHandle, args.length, argvPtrs, argvLens, replySlot);
@@ -1817,10 +1836,11 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
         try {
             String cmdUpper = args[0] != null ? new String(args[0], StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT) : "";
             ensureConnectedForCommand(cmdUpper);
-            if (javaBackend != null) {
-                return javaBackend.executeBytes(autoReconnect, false, true, args);
-            }
             boolean wasInTx = inTransactionOrWatch();
+            boolean idempotent = !wasInTx && isSafeIdempotentCommand(cmdUpper);
+            if (javaBackend != null) {
+                return javaBackend.executeBytes(autoReconnect, idempotent, true, args);
+            }
             boolean isTxEnd = "EXEC".equals(cmdUpper) || "DISCARD".equals(cmdUpper);
             checkTotalRawArgBytes(args);
             ensureArgvCapacity(args.length);
@@ -1834,7 +1854,7 @@ public final class ValkeyRdmaConnection implements AutoCloseable {
             }
 
             int rc = RdmaEngineNative.cmdExec(engHandle, args.length, argvPtrs, argvLens, replySlot);
-            if (rc != RdmaNative.OK && !wasInTx && !isTxEnd && canRetryMidFlight(false)
+            if (rc != RdmaNative.OK && !wasInTx && !isTxEnd && canRetryMidFlight(idempotent)
                     && !RdmaEngineNative.engineIsConnected(engHandle)) {
                 reconnect();
                 rc = RdmaEngineNative.cmdExec(engHandle, args.length, argvPtrs, argvLens, replySlot);

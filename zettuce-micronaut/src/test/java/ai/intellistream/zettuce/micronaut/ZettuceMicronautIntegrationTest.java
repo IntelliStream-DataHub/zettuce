@@ -331,4 +331,63 @@ class ZettuceMicronautIntegrationTest {
         }
     }
 
+    @Test
+    void serverOperationalErrorsAndReconnectRecovery() {
+        Map<String, Object> props = Map.of(
+                "zettuce.host", "127.0.0.1",
+                "zettuce.port", port,
+                "zettuce.transport", "TCP",
+                "zettuce.pool-max-size", 2);
+
+        try (ApplicationContext ctx = ApplicationContext.run(props)) {
+            @SuppressWarnings("unchecked")
+            ZettuceTemplate<String, String> tpl = ctx.getBean(ZettuceTemplate.class);
+            CachedCatalogService catalog = ctx.getBean(CachedCatalogService.class);
+            ai.intellistream.zettuce.ValkeyRdmaPool pool = ctx.getBean(ai.intellistream.zettuce.ValkeyRdmaPool.class);
+
+            tpl.set("mn:err:steady", "ok");
+
+            // 1. Operational server errors (OOM, MISCONF, BUSY, MASTERDOWN) surface cleanly
+            //    as ValkeyCommandException without poisoning the shared ValkeyRdmaPool
+            String[][] errCases = {
+                {"OOM command not allowed when used memory > 'maxmemory'.", "SET", "OOM"},
+                {"MISCONF Redis is configured to save RDB snapshots, but it is currently not able to persist on disk.", "SET", "MISCONF"},
+                {"BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.", "GET", "BUSY"},
+                {"MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.", "GET", "MASTERDOWN"},
+            };
+            for (String[] tc : errCases) {
+                try (var conn = pool.borrow()) {
+                    conn.execute("FAKE", "REDIRECT", tc[0], tc[1], "1");
+                }
+                var ex = org.junit.jupiter.api.Assertions.assertThrows(
+                        ai.intellistream.zettuce.ValkeyCommandException.class,
+                        () -> {
+                            if ("SET".equals(tc[1])) {
+                                tpl.set("mn:err:tmp", "v");
+                            } else {
+                                tpl.get("mn:err:steady");
+                            }
+                        });
+                assertTrue(ex.getMessage() != null && ex.getMessage().contains(tc[2]),
+                        "Expected " + tc[2] + " in: " + ex.getMessage());
+                assertEquals("ok", tpl.get("mn:err:steady"));
+            }
+
+            // 2. Abrupt server drop on idempotent GET recovers transparently on both ZettuceTemplate and @Cacheable
+            assertEquals("item-drop-v1", catalog.lookupItem("drop"));
+            assertEquals(1, catalog.callCount());
+
+            try (var conn = pool.borrow()) {
+                conn.execute("FAKE", "DROP_NEXT", "GET", "1");
+            }
+            assertEquals("ok", tpl.get("mn:err:steady"));
+
+            try (var conn = pool.borrow()) {
+                conn.execute("FAKE", "DROP_NEXT", "GET", "1");
+            }
+            assertEquals("item-drop-v1", catalog.lookupItem("drop"));
+            assertEquals(1, catalog.callCount());
+        }
+    }
+
 }

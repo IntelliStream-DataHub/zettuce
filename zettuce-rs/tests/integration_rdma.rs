@@ -1733,3 +1733,111 @@ fn phase5_expanded_commands() {
     assert!(matches!(c.get_ex("rs5:st", Some(10), None, true), Err(zettuce::Error::InvalidArg(_))));
     assert!(matches!(c.get_ex("rs5:st", Some(10), Some(1000), false), Err(zettuce::Error::InvalidArg(_))));
 }
+
+#[test]
+fn server_operational_errors_and_tls_faults() {
+    let (_srv, port) = start_fake_resp_server();
+    let opts = RdmaOptions::tcp().io_timeout_ms(2000);
+    let mut c = Client::with_options("127.0.0.1", port, opts.clone()).connect().unwrap();
+    let mut ctl = Client::with_options("127.0.0.1", port, opts.clone()).connect().unwrap();
+
+    // 1. Typical operational Valkey/Redis server errors surface as Error::Server and keep connection synchronized
+    let cases = [
+        ("OOM command not allowed when used memory > 'maxmemory'.", "OOM"),
+        ("MISCONF Valkey is configured to save RDB snapshots, but cannot persist.", "MISCONF"),
+        ("BUSY Valkey is busy running a script.", "BUSY"),
+        ("ERR max number of clients reached", "max number of clients"),
+        ("MASTERDOWN Link with MASTER is down.", "MASTERDOWN"),
+        ("CROSSSLOT Keys in request don't hash to the same slot", "CROSSSLOT"),
+    ];
+    for (err_msg, tok) in cases {
+        ctl.execute(&["FAKE", "REDIRECT", err_msg, "SET", "1"]).unwrap();
+        let res = c.set("rsop:k", "v");
+        match res {
+            Err(zettuce::Error::Server(msg)) => assert!(msg.contains(tok), "expected {tok} in {msg}"),
+            other => panic!("expected Error::Server containing {tok}, got {other:?}"),
+        }
+        assert!(c.is_connected());
+        c.ping().unwrap();
+    }
+
+    // 2. CLUSTERDOWN transient recovery and permanent exhaustion on ClusterClient
+    let port_s = port.to_string();
+    ctl.execute(&["FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", &port_s]).unwrap();
+    ctl.set("rscd:k", "ok-cd").unwrap();
+    let cl_opts = RdmaOptions::tcp()
+        .io_timeout_ms(2000)
+        .retry_policy(zettuce::RetryPolicy::SafeOnly);
+    let cl = ClusterClient::connect_with_options("127.0.0.1", port, cl_opts).unwrap();
+    ctl.execute(&["FAKE", "REDIRECT", "CLUSTERDOWN The cluster is down", "GET", "2"]).unwrap();
+    assert_eq!(cl.get("rscd:k").unwrap().as_deref(), Some("ok-cd"));
+    ctl.execute(&["FAKE", "REDIRECT", "CLUSTERDOWN Hash slot not served", "GET", "20"]).unwrap();
+    assert!(cl.get("rscd:k").is_err());
+    ctl.execute(&["FAKE", "CLEAR_FAULTS"]).unwrap();
+    drop(cl);
+
+    // 3. TLS mid-stream delay timeout + clean reconnect
+    let cert_dir = std::env::temp_dir().join(format!("zettuce_rs_tlsfault_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cert_dir);
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let status = Command::new("python3")
+        .arg(manifest.join("../tests/gen_test_certs.py"))
+        .arg(&cert_dir)
+        .status()
+        .expect("run gen_test_certs.py");
+    assert!(status.success());
+    let ca_crt = cert_dir.join("ca.crt").to_string_lossy().into_owned();
+    let srv_crt = cert_dir.join("server.crt").to_string_lossy().into_owned();
+    let srv_key = cert_dir.join("server.key").to_string_lossy().into_owned();
+    let (_tls_srv, tls_port) = start_fake_resp_server_tls(Some(&srv_crt), Some(&srv_key), None, None);
+
+    let tls = TlsOptions::defaults()
+        .ca_cert_file(&ca_crt)
+        .verify_mode(TlsVerifyMode::Full);
+    let fast_opts = RdmaOptions::tcp()
+        .tls(tls.clone())
+        .io_timeout_ms(180);
+    let ctl_opts = RdmaOptions::tcp()
+        .tls(tls)
+        .io_timeout_ms(2000);
+    let mut tc = Client::with_options("127.0.0.1", tls_port, fast_opts).connect().unwrap();
+    let mut tctl = Client::with_options("127.0.0.1", tls_port, ctl_opts).connect().unwrap();
+    tctl.set("rstls:k", "v-tls").unwrap();
+    tctl.execute(&["FAKE", "DELAY_REPLY", "1500", "GET", "5"]).unwrap();
+    let t0 = std::time::Instant::now();
+    assert!(tc.get("rstls:k").is_err());
+    assert!(t0.elapsed() < Duration::from_millis(1200));
+    tctl.execute(&["FAKE", "CLEAR_FAULTS"]).unwrap();
+    tc.reconnect().unwrap();
+    assert_eq!(tc.get("rstls:k").unwrap().as_deref(), Some("v-tls"));
+    // 4. Generic execute() read-only SAFE_ONLY classification vs NONE / WATCH / write guards
+    ctl.set("rsro:k1", "v1").unwrap();
+    ctl.set("rsro:k2", "v2").unwrap();
+    let safe_opts = RdmaOptions::tcp()
+        .io_timeout_ms(2000)
+        .retry_policy(zettuce::RetryPolicy::SafeOnly);
+    let none_opts = RdmaOptions::tcp()
+        .io_timeout_ms(2000)
+        .retry_policy(zettuce::RetryPolicy::None);
+    let mut c_safe = Client::with_options("127.0.0.1", port, safe_opts).connect().unwrap();
+    let mut c_none = Client::with_options("127.0.0.1", port, none_opts).connect().unwrap();
+    ctl.execute(&["FAKE", "DROP_NEXT", "MGET", "1"]).unwrap();
+    let mres = c_safe.execute(&["MGET", "rsro:k1", "rsro:k2"]).unwrap().into_array().unwrap();
+    assert_eq!(mres[0].as_str(), Some("v1"));
+    assert_eq!(mres[1].as_str(), Some("v2"));
+
+    ctl.execute(&["FAKE", "DROP_NEXT", "MGET", "1"]).unwrap();
+    assert!(c_none.execute(&["MGET", "rsro:k1", "rsro:k2"]).is_err());
+
+    c_safe.execute(&["WATCH", "rsro:k1"]).unwrap();
+    ctl.execute(&["FAKE", "DROP_NEXT", "MGET", "1"]).unwrap();
+    assert!(c_safe.execute(&["MGET", "rsro:k1", "rsro:k2"]).is_err());
+    c_safe.reconnect().unwrap();
+
+    ctl.execute(&["FAKE", "APPLY_AND_DROP", "INCR", "1"]).unwrap();
+    assert!(c_safe.execute(&["INCR", "rsro:cnt"]).is_err());
+    assert_eq!(ctl.get("rsro:cnt").unwrap().as_deref(), Some("1"));
+
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}

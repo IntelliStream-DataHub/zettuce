@@ -56,6 +56,7 @@ public class ZettuceAccuracyTests {
         testPhase3ClusterScaling();
         testPhase4ObservabilityAndClientCache();
         testPhase5CommandsAndCodecs();
+        testServerOperationalErrorsAndFaultResilience();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -2918,6 +2919,283 @@ public class ZettuceAccuracyTests {
             stopServer(srv);
         }
         System.out.println("  [PASS] testPhase5CommandsAndCodecs (Geo, HLL, Bitmaps, Functions, Streams, ACL, ZettuceCodec + TypedPool + TypedCache)");
+    }
+
+    private static void testServerOperationalErrorsAndFaultResilience() throws Exception {
+        int[] portBox = new int[1];
+        Process srv = startFakeRespServer(portBox);
+        int port = portBox[0];
+
+        Path certDir = Files.createTempDirectory("zettuce_java_operr_tls_");
+        Path genScript = Path.of("tests/gen_test_certs.py");
+        if (!Files.exists(genScript)) {
+            genScript = Path.of("../tests/gen_test_certs.py");
+        }
+        Process genProc = new ProcessBuilder("python3", genScript.toAbsolutePath().toString(), certDir.toString())
+                .redirectErrorStream(true).start();
+        String genOut = new String(genProc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        check("gen_test_certs.py exited 0: " + genOut, genProc.waitFor() == 0);
+        String caCrt = certDir.resolve("ca.crt").toString();
+        String srvCrt = certDir.resolve("server.crt").toString();
+        String srvKey = certDir.resolve("server.key").toString();
+        int[] tlsPortBox = new int[1];
+        Process tlsSrv = startFakeRespServerTls(tlsPortBox, srvCrt, srvKey, null, null);
+        int tlsPort = tlsPortBox[0];
+
+        String prevFallback = System.getProperty("zettuce.force.java.fallback");
+        boolean[] modes = RdmaNative.isNativeAvailable() ? new boolean[] { false, true } : new boolean[] { true };
+        try {
+            for (boolean forceJava : modes) {
+                if (forceJava) {
+                    System.setProperty("zettuce.force.java.fallback", "true");
+                } else {
+                    System.clearProperty("zettuce.force.java.fallback");
+                }
+                String tag = forceJava ? "java-fallback" : "native-c";
+                RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .build();
+
+                try (ValkeyRdmaConnection c = ValkeyRdmaClient.create("127.0.0.1", port, opts).connect();
+                        ValkeyRdmaConnection ctl = ValkeyRdmaClient.create("127.0.0.1", port, opts).connect()) {
+                    ctl.execute("FAKE", "RESET");
+
+                    // 1. Operational server errors: OOM, MISCONF, BUSY, MAXCLIENTS, MASTERDOWN, CROSSSLOT
+                    String[][] cases = new String[][] {
+                        { "OOM command not allowed when used memory > 'maxmemory'.", "OOM" },
+                        { "MISCONF Valkey is configured to save RDB snapshots, but cannot persist.", "MISCONF" },
+                        { "BUSY Valkey is busy running a script.", "BUSY" },
+                        { "ERR max number of clients reached", "max number of clients" },
+                        { "MASTERDOWN Link with MASTER is down.", "MASTERDOWN" },
+                        { "CROSSSLOT Keys in request don't hash to the same slot", "CROSSSLOT" },
+                    };
+                    for (String[] tc : cases) {
+                        ctl.execute("FAKE", "REDIRECT", tc[0], "SET", "1");
+                        long reconnectsBefore = c.metrics().reconnects();
+                        boolean sawServerErr = false;
+                        try {
+                            c.set("operr:k", "v");
+                        } catch (ValkeyCommandException expected) {
+                            sawServerErr = expected.getMessage() != null && expected.getMessage().contains(tc[1]);
+                        }
+                        check("[" + tag + "] " + tc[1] + " surfaced as ValkeyCommandException", sawServerErr);
+                        check("[" + tag + "] " + tc[1] + " did not disconnect or reconnect",
+                                c.isOpen() && c.metrics().reconnects() == reconnectsBefore && "PONG".equals(c.ping()));
+                    }
+
+                    // 2. CLUSTERDOWN transient recovery and exhaustion on ValkeyRdmaClusterClient
+                    ctl.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", Integer.toString(port));
+                    ctl.set("cd:k", "recovered");
+                    RdmaConnectionOptions clOpts = RdmaConnectionOptions.builder()
+                            .transport(RdmaConnectionOptions.Transport.TCP)
+                            .ioTimeout(Duration.ofSeconds(2))
+                            .maxRetries(4)
+                            .retryBackoff(Duration.ofMillis(15))
+                            .build();
+                    try (ValkeyRdmaClusterClient cl = ValkeyRdmaClusterClient.connect("127.0.0.1", port, clOpts)) {
+                        ctl.execute("FAKE", "REDIRECT", "CLUSTERDOWN The cluster is down", "GET", "2");
+                        check("[" + tag + "] cluster recovered after transient CLUSTERDOWN",
+                                "recovered".equals(cl.get("cd:k")));
+
+                        ctl.execute("FAKE", "REDIRECT", "CLUSTERDOWN Hash slot not served", "GET", "20");
+                        boolean failed = false;
+                        try {
+                            cl.get("cd:k");
+                        } catch (RuntimeException expected) {
+                            failed = true;
+                        }
+                        check("[" + tag + "] permanent CLUSTERDOWN fails cleanly", failed);
+                        ctl.execute("FAKE", "CLEAR_FAULTS");
+                    }
+
+                    // 3. Interleaved unsolicited RESP3 invalidate push during pipelined batch on a data connection
+                    RdmaConnectionOptions r3Opts = RdmaConnectionOptions.builder()
+                            .transport(RdmaConnectionOptions.Transport.TCP)
+                            .respVersion(3)
+                            .ioTimeout(Duration.ofSeconds(2))
+                            .build();
+                    try (ValkeyRdmaConnection r3 = ValkeyRdmaClient.create("127.0.0.1", port, r3Opts).connect()) {
+                        r3.execute("CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "pushmix:");
+                        ctl.set("pushmix:k1", "after-push");
+                        Thread.sleep(30);
+                        ValkeyRdmaBatch b = r3.batch();
+                        b.ping();
+                        b.get("pushmix:k1");
+                        b.set("pushmix:k2", "v2");
+                        List<Object> breps = b.execute();
+                        check("[" + tag + "] pipelined batch survived interleaved RESP3 push: " + breps,
+                                List.of("PONG", "after-push", "OK").equals(breps));
+                    }
+                }
+
+                // 4. TLS mid-stream stall timeout + APPLY_AND_DROP retry safety (Native OpenSSL & pure-Java JSSE)
+                TlsOptions tlsCfg = TlsOptions.builder()
+                        .enabled(true)
+                        .caCertFile(caCrt)
+                        .verifyMode(TlsOptions.VerifyMode.FULL)
+                        .build();
+                RdmaConnectionOptions tlsFastOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .tls(tlsCfg)
+                        .ioTimeout(Duration.ofMillis(180))
+                        .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY)
+                        .maxRetries(2)
+                        .retryBackoff(Duration.ofMillis(10))
+                        .build();
+                RdmaConnectionOptions tlsCtlOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .tls(tlsCfg)
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .build();
+                try (ValkeyRdmaConnection tc = ValkeyRdmaClient.create("127.0.0.1", tlsPort, tlsFastOpts).connect();
+                        ValkeyRdmaConnection tctl = ValkeyRdmaClient.create("127.0.0.1", tlsPort, tlsCtlOpts).connect()) {
+                    tctl.execute("FAKE", "RESET");
+                    tctl.set("tlsf:k", "v-tls");
+                    tctl.execute("FAKE", "DELAY_REPLY", "1500", "GET", "5");
+                    long t0 = System.currentTimeMillis();
+                    boolean timedOut = false;
+                    try {
+                        tc.get("tlsf:k");
+                    } catch (RdmaException expected) {
+                        timedOut = true;
+                    }
+                    long dt = System.currentTimeMillis() - t0;
+                    check("[" + tag + "] TLS delayed reply timed out (dt=" + dt + "ms)", timedOut && dt < 2000);
+                    tctl.execute("FAKE", "CLEAR_FAULTS");
+                    tc.reconnect();
+                    check("[" + tag + "] TLS recovered after timeout + reconnect", "v-tls".equals(tc.get("tlsf:k")));
+
+                    tctl.execute("FAKE", "APPLY_AND_DROP", "INCRBY", "1");
+                    boolean writeFailed = false;
+                    try {
+                        tc.incrBy("tlsf:cnt", 5L);
+                    } catch (RdmaException expected) {
+                        writeFailed = true;
+                    }
+                    check("[" + tag + "] TLS APPLY_AND_DROP on INCRBY fails without duplicate retry",
+                            writeFailed && "5".equals(tctl.get("tlsf:cnt")));
+                }
+
+                // 5. Generic execute/executeRaw read-only SAFE_ONLY classification + NONE/WATCH/MULTI/write guards
+                RdmaConnectionOptions safeOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY)
+                        .build();
+                RdmaConnectionOptions noneOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .retryPolicy(RdmaConnectionOptions.RetryPolicy.NONE)
+                        .build();
+                try (ValkeyRdmaConnection cSafe = ValkeyRdmaClient.create("127.0.0.1", port, safeOpts).connect();
+                        ValkeyRdmaConnection cNone = ValkeyRdmaClient.create("127.0.0.1", port, noneOpts).connect();
+                        ValkeyRdmaConnection ctl2 = ValkeyRdmaClient.create("127.0.0.1", port, safeOpts).connect()) {
+                    ctl2.execute("FAKE", "RESET");
+                    ctl2.set("ro:k1", "v1");
+                    ctl2.set("ro:k2", "v2");
+
+                    // SAFE_ONLY retries read-only MGET via execute() and executeRaw()
+                    ctl2.execute("FAKE", "DROP_NEXT", "MGET", "1");
+                    check("[" + tag + "] execute(MGET) recovers under SAFE_ONLY",
+                            List.of("v1", "v2").equals(cSafe.execute("MGET", "ro:k1", "ro:k2")));
+
+                    ctl2.execute("FAKE", "DROP_NEXT", "MGET", "1");
+                    @SuppressWarnings("unchecked")
+                    List<Object> rawMget = (List<Object>) cSafe.executeRaw(
+                            "MGET".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                            "ro:k1".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                            "ro:k2".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    check("[" + tag + "] executeRaw(MGET) recovers under SAFE_ONLY",
+                            rawMget != null && rawMget.size() == 2
+                                    && "v1".equals(new String((byte[]) rawMget.get(0), java.nio.charset.StandardCharsets.UTF_8))
+                                    && "v2".equals(new String((byte[]) rawMget.get(1), java.nio.charset.StandardCharsets.UTF_8)));
+
+                    // NONE never retries MGET
+                    ctl2.execute("FAKE", "DROP_NEXT", "MGET", "1");
+                    boolean noneFailed = false;
+                    try {
+                        cNone.execute("MGET", "ro:k1", "ro:k2");
+                    } catch (RdmaException expected) {
+                        noneFailed = true;
+                    }
+                    check("[" + tag + "] execute(MGET) fails under NONE", noneFailed);
+
+                    // WATCH / MULTI guards prevent retrying read-only MGET
+                    cSafe.execute("WATCH", "ro:k1");
+                    ctl2.execute("FAKE", "DROP_NEXT", "MGET", "1");
+                    boolean watchFailed = false;
+                    try {
+                        cSafe.execute("MGET", "ro:k1", "ro:k2");
+                    } catch (RdmaException expected) {
+                        watchFailed = true;
+                    }
+                    check("[" + tag + "] execute(MGET) fails after WATCH drop", watchFailed);
+                    cSafe.reconnect();
+
+                    // Generic write execute("INCR", ...) with APPLY_AND_DROP applies strictly once
+                    ctl2.execute("FAKE", "APPLY_AND_DROP", "INCR", "1");
+                    boolean rawIncrFailed = false;
+                    try {
+                        cSafe.execute("INCR", "ro:cnt");
+                    } catch (RdmaException expected) {
+                        rawIncrFailed = true;
+                    }
+                    check("[" + tag + "] execute(INCR) APPLY_AND_DROP fails & applies exactly once",
+                            rawIncrFailed && "1".equals(ctl2.get("ro:cnt")));
+                }
+
+                // 6. Cluster ReadFrom.REPLICA mid-flight drop preserves READONLY and never routes to master
+                int[] repPortBox = new int[1];
+                Process repSrv = startFakeRespServer(repPortBox);
+                try {
+                    int repPort = repPortBox[0];
+                    try (ValkeyRdmaConnection mCtl = ValkeyRdmaClient.create("127.0.0.1", port, safeOpts).connect();
+                            ValkeyRdmaConnection rCtl = ValkeyRdmaClient.create("127.0.0.1", repPort, safeOpts).connect()) {
+                        mCtl.execute("FAKE", "RESET");
+                        rCtl.execute("FAKE", "RESET");
+                        mCtl.set("repdrop:k", "from-master");
+                        rCtl.set("repdrop:k", "from-replica");
+                        mCtl.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", String.valueOf(port));
+                        mCtl.execute("FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383", "127.0.0.1", String.valueOf(repPort));
+                        rCtl.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", String.valueOf(port));
+                        rCtl.execute("FAKE", "SET_CLUSTER_SLOT_REPLICAS", "0", "16383", "127.0.0.1", String.valueOf(repPort));
+                        rCtl.execute("FAKE", "SET_REPLICA", "127.0.0.1", String.valueOf(port));
+
+                        RdmaConnectionOptions repClusterOpts = RdmaConnectionOptions.builder()
+                                .transport(RdmaConnectionOptions.Transport.TCP)
+                                .ioTimeout(Duration.ofSeconds(2))
+                                .readFrom(ReadFrom.REPLICA)
+                                .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY)
+                                .build();
+                        try (ValkeyRdmaClusterClient rcl = ValkeyRdmaClusterClient.connect("127.0.0.1", port, repClusterOpts)) {
+                            check("[" + tag + "] strict REPLICA initial read hits replica",
+                                    "from-replica".equals(rcl.get("repdrop:k")));
+                            rCtl.execute("FAKE", "DROP_NEXT", "GET", "1");
+                            check("[" + tag + "] strict REPLICA mid-flight drop keeps READONLY and stays on replica",
+                                    "from-replica".equals(rcl.get("repdrop:k")));
+                        }
+                        mCtl.execute("FAKE", "RESET");
+                    }
+                } finally {
+                    stopServer(repSrv);
+                }
+            }
+        } finally {
+            if (prevFallback == null) {
+                System.clearProperty("zettuce.force.java.fallback");
+            } else {
+                System.setProperty("zettuce.force.java.fallback", prevFallback);
+            }
+            stopServer(srv);
+            stopServer(tlsSrv);
+            try (var walk = Files.walk(certDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+        System.out.println("  [PASS] testServerOperationalErrorsAndFaultResilience (OOM/MISCONF/BUSY/MAXCLIENTS/MASTERDOWN/CROSSSLOT, CLUSTERDOWN, RESP3 push-interleave, TLS stall/drop)");
     }
 
     private static void check(String name, boolean cond) {

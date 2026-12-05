@@ -429,4 +429,80 @@ class ZettuceSpringIntegrationTest {
                 });
     }
 
+    @Test
+    void serverOperationalErrorsNoscriptFallbackAndMidPipelineDrop() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(ZettuceAutoConfiguration.class))
+                .withPropertyValues(
+                        "zettuce.host=127.0.0.1",
+                        "zettuce.port=" + port,
+                        "zettuce.transport=TCP",
+                        "zettuce.pool-max-size=2")
+                .run(ctx -> {
+                    StringRedisTemplate strTpl = ctx.getBean(StringRedisTemplate.class);
+                    strTpl.opsForValue().set("spring:err:steady", "ok");
+
+                    // 1. DefaultRedisScript NOSCRIPT -> automatic EVAL fallback via DefaultScriptExecutor
+                    var script = new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                            "return KEYS[1] -- spring-noscript-fallback", String.class);
+                    assertEquals("spring:noscript:key", strTpl.execute(script, List.of("spring:noscript:key")));
+
+                    // 2. Operational server errors (OOM, MISCONF, BUSY, MASTERDOWN, CROSSSLOT) surface as
+                    //    RedisSystemException while keeping pooled connections healthy
+                    String[][] errCases = {
+                        {"OOM command not allowed when used memory > 'maxmemory'.", "SET", "OOM"},
+                        {"MISCONF Redis is configured to save RDB snapshots, but it is currently not able to persist on disk.", "SET", "MISCONF"},
+                        {"BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.", "GET", "BUSY"},
+                        {"MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.", "GET", "MASTERDOWN"},
+                        {"CROSSSLOT Keys in request don't hash to the same slot", "MGET", "CROSSSLOT"},
+                    };
+                    for (String[] tc : errCases) {
+                        strTpl.execute((org.springframework.data.redis.core.RedisCallback<Object>) conn -> {
+                            conn.execute("FAKE", "REDIRECT".getBytes(), tc[0].getBytes(), tc[1].getBytes(), "1".getBytes());
+                            return null;
+                        });
+                        var ex = org.junit.jupiter.api.Assertions.assertThrows(
+                                org.springframework.data.redis.RedisSystemException.class,
+                                () -> {
+                                    if ("SET".equals(tc[1])) {
+                                        strTpl.opsForValue().set("spring:err:tmp", "v");
+                                    } else if ("MGET".equals(tc[1])) {
+                                        strTpl.opsForValue().multiGet(List.of("a", "b"));
+                                    } else {
+                                        strTpl.opsForValue().get("spring:err:steady");
+                                    }
+                                });
+                        assertTrue(ex.getMessage() != null && ex.getMessage().contains(tc[2]),
+                                "Expected " + tc[2] + " in: " + ex.getMessage());
+                        assertEquals("ok", strTpl.opsForValue().get("spring:err:steady"));
+                    }
+
+                    // 3. Abrupt mid-flight connection drop on idempotent GET recovers transparently
+                    strTpl.execute((org.springframework.data.redis.core.RedisCallback<Object>) conn -> {
+                        conn.execute("FAKE", "DROP_NEXT".getBytes(), "GET".getBytes(), "1".getBytes());
+                        return null;
+                    });
+                    assertEquals("ok", strTpl.opsForValue().get("spring:err:steady"));
+
+                    // 4. Mid-pipeline transport drop aborts remaining commands cleanly with RedisPipelineException
+                    //    and the pool recovers on subsequent operations
+                    strTpl.execute((org.springframework.data.redis.core.RedisCallback<Object>) conn -> {
+                        conn.execute("FAKE", "DROP_NEXT".getBytes(), "SET".getBytes(), "1".getBytes());
+                        return null;
+                    });
+                    var pipeDropEx = org.junit.jupiter.api.Assertions.assertThrows(
+                            org.springframework.data.redis.connection.RedisPipelineException.class,
+                            () -> strTpl.execute((org.springframework.data.redis.core.RedisCallback<Object>) conn -> {
+                                conn.openPipeline();
+                                conn.stringCommands().get("spring:err:steady".getBytes());
+                                conn.stringCommands().set("spring:err:pdrop".getBytes(), "v".getBytes());
+                                conn.stringCommands().get("spring:err:steady".getBytes());
+                                return conn.closePipeline();
+                            }));
+                    assertTrue(pipeDropEx.getPipelineResult().size() >= 2,
+                            "Expected partial results + error in pipeline result");
+                    assertEquals("ok", strTpl.opsForValue().get("spring:err:steady"));
+                });
+    }
+
 }

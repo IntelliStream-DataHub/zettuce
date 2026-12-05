@@ -13,6 +13,74 @@ use crate::options::{
 };
 use crate::value::{decode_reply, decode_reply_value, Value};
 
+/// Pure read-only commands safe to retry mid-flight under [`RetryPolicy::SafeOnly`].
+fn is_safe_idempotent_command(cmd: &[u8]) -> bool {
+    if cmd.is_empty() || cmd.len() > 16 {
+        return false;
+    }
+    let mut upper = [0u8; 16];
+    for (i, &b) in cmd.iter().enumerate() {
+        upper[i] = b.to_ascii_uppercase();
+    }
+    matches!(
+        &upper[..cmd.len()],
+        b"PING"
+            | b"ECHO"
+            | b"GET"
+            | b"MGET"
+            | b"STRLEN"
+            | b"EXISTS"
+            | b"TTL"
+            | b"PTTL"
+            | b"TYPE"
+            | b"HGET"
+            | b"HMGET"
+            | b"HGETALL"
+            | b"HEXISTS"
+            | b"HLEN"
+            | b"HKEYS"
+            | b"HVALS"
+            | b"HTTL"
+            | b"HPTTL"
+            | b"LLEN"
+            | b"LRANGE"
+            | b"LINDEX"
+            | b"SCARD"
+            | b"SMEMBERS"
+            | b"SISMEMBER"
+            | b"ZCARD"
+            | b"ZSCORE"
+            | b"ZRANGE"
+            | b"ZREVRANGE"
+            | b"ZRANGEBYSCORE"
+            | b"ZRANK"
+            | b"ZREVRANK"
+            | b"ZCOUNT"
+            | b"GETRANGE"
+            | b"BITCOUNT"
+            | b"GETBIT"
+            | b"BITPOS"
+            | b"PFCOUNT"
+            | b"GEOPOS"
+            | b"GEODIST"
+            | b"GEOSEARCH"
+            | b"XRANGE"
+            | b"XREVRANGE"
+            | b"XLEN"
+            | b"XPENDING"
+            | b"DBSIZE"
+            | b"INFO"
+            | b"TIME"
+            | b"SCAN"
+            | b"HSCAN"
+            | b"SSCAN"
+            | b"ZSCAN"
+            | b"FCALL_RO"
+            | b"EVAL_RO"
+            | b"EVALSHA_RO"
+    )
+}
+
 /// Observability metrics snapshot for a [`Connection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metrics {
@@ -1419,10 +1487,11 @@ impl Connection {
                 &mut reply,
             )
         };
+        let is_idempotent = !was_in_tx && is_safe_idempotent_command(args[0]);
         if rc != ffi::VALKEY_RDMA_FFM_OK
             && !was_in_tx
             && !is_tx_end
-            && self.can_retry_mid_flight(false)
+            && self.can_retry_mid_flight(is_idempotent)
             && !self.is_connected()
         {
             self.reconnect()?;

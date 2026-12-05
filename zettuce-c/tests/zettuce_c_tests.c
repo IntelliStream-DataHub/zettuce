@@ -3450,6 +3450,196 @@ static void test_phase4_resp3_poll_push(void) {
     printf("  [PASS] test_phase4_resp3_poll_push (RESP3 CLIENT TRACKING invalidate, FLUSHDB nil push, disconnect signal)\n");
 }
 
+static void test_server_operational_errors_and_tls_faults(void) {
+    int port = 0;
+    pid_t srv = spawn_fake_resp_server(&port);
+    char err[256] = {0};
+
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 1000, 0, 0, VALKEY_TRANSPORT_TCP, port, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    valkey_rdma_engine_t *ctl = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 65536, 2000, 1000, 0, 0, VALKEY_TRANSPORT_TCP, port, err, sizeof(err));
+    CHECK(ctl != NULL, err);
+
+    /* 1. Typical operational Valkey/Redis server errors return SERVER_ERR and keep connection alive & synchronized */
+    const char *op_errors[] = {
+        "OOM command not allowed when used memory > 'maxmemory'.",
+        "MISCONF Valkey is configured to save RDB snapshots, but it's currently unable to persist to disk.",
+        "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+        "ERR max number of clients reached",
+        "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.",
+        "CROSSSLOT Keys in request don't hash to the same slot",
+    };
+    const char *op_tokens[] = {"OOM", "MISCONF", "BUSY", "max number of clients", "MASTERDOWN", "CROSSSLOT"};
+    for (size_t i = 0; i < sizeof(op_errors) / sizeof(op_errors[0]); i++) {
+        const char *inj[] = {"FAKE", "REDIRECT", op_errors[i], "SET", "1"};
+        fake_cmd(ctl, 5, inj);
+        const void *argv[3] = {"SET", "operr:k", "v"};
+        uint32_t lens[3] = {3, 7, 1};
+        valkey_rdma_reply_t rep;
+        int rc = valkey_rdma_cmd_exec(eng, 3, argv, lens, &rep);
+        CHECK(rc == VALKEY_RDMA_FFM_OK, "cmd_exec returns OK for server error reply");
+        CHECK(rep.type == VK_REPLY_ERROR && rep.ptr != NULL && strstr((const char *)rep.ptr, op_tokens[i]) != NULL,
+              "operational server error preserves server message");
+        CHECK(valkey_rdma_engine_is_connected(eng) == 1, "operational server error must keep connection connected");
+        CHECK(valkey_rdma_cmd_ping(eng) == VALKEY_RDMA_FFM_OK, "connection remains synchronized after server error");
+    }
+    /* Typed helper also maps OOM/MISCONF to VALKEY_RDMA_FFM_SERVER_ERR */
+    {
+        const char *inj_oom[] = {"FAKE", "REDIRECT", "OOM command not allowed when used memory > 'maxmemory'.", "SET", "1"};
+        fake_cmd(ctl, 5, inj_oom);
+        CHECK(valkey_rdma_cmd_set(eng, "operr:typed", 11, "v", 1, 0, VK_SET_FLAG_NONE) == VALKEY_RDMA_FFM_SERVER_ERR,
+              "typed cmd_set maps OOM to VALKEY_RDMA_FFM_SERVER_ERR");
+        CHECK(strstr(valkey_rdma_engine_last_error(eng), "OOM") != NULL, "last_error preserves OOM message");
+        CHECK(valkey_rdma_cmd_ping(eng) == VALKEY_RDMA_FFM_OK, "connection healthy after typed SERVER_ERR");
+    }
+
+    /* 2. CLUSTERDOWN transient recovery and permanent exhaustion on Valkey Cluster */
+    char port_s[16], seed_ep[64];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+    snprintf(seed_ep, sizeof(seed_ep), "127.0.0.1:%d", port);
+    const char *set_slots[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", port_s};
+    fake_cmd(ctl, 6, set_slots);
+
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed_ep, 65536, 2000, 1000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    {
+        const char *cd2[] = {"FAKE", "REDIRECT", "CLUSTERDOWN The cluster is down", "GET", "2"};
+        fake_cmd(ctl, 5, cd2);
+        const char *s1[] = {"SET", "cd:k", "alive"};
+        fake_cmd(ctl, 3, s1);
+        const void *vp = NULL;
+        uint32_t vl = 0;
+        int rc = valkey_rdma_cluster_get(cl, "cd:k", 4, &vp, &vl);
+        CHECK(rc == 1 && vp != NULL && vl == 5 && memcmp(vp, "alive", 5) == 0,
+              "Cluster recovered after transient CLUSTERDOWN");
+        valkey_rdma_buffer_free((void *)vp);
+
+        const char *cd_perm[] = {"FAKE", "REDIRECT", "CLUSTERDOWN Hash slot not served", "GET", "20"};
+        fake_cmd(ctl, 5, cd_perm);
+        vp = NULL;
+        vl = 0;
+        rc = valkey_rdma_cluster_get(cl, "cd:k", 4, &vp, &vl);
+        CHECK(rc < 0, "Permanent CLUSTERDOWN fails cleanly after retry budget");
+        valkey_rdma_buffer_free((void *)vp);
+        const char *clr[] = {"FAKE", "CLEAR_FAULTS"};
+        fake_cmd(ctl, 2, clr);
+    }
+    valkey_rdma_cluster_close(cl);
+
+    /* 3. Unsolicited RESP3 invalidate push interleaved with pipelined batch on a regular data connection */
+    {
+        const void *h3[2] = {"HELLO", "3"};
+        uint32_t h3l[2] = {5, 1};
+        valkey_rdma_reply_t rep;
+        CHECK(valkey_rdma_cmd_exec(eng, 2, h3, h3l, &rep) == VALKEY_RDMA_FFM_OK, "HELLO 3 on data conn");
+        const void *trk[6] = {"CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "inter:"};
+        uint32_t trkl[6] = {6, 8, 2, 5, 6, 6};
+        CHECK(valkey_rdma_cmd_exec(eng, 6, trk, trkl, &rep) == VALKEY_RDMA_FFM_OK, "CLIENT TRACKING BCAST on data conn");
+        /* Trigger unsolicited invalidation push into eng's RX stream before eng executes a pipelined batch */
+        const char *mut[] = {"SET", "inter:k1", "v-new"};
+        fake_cmd(ctl, 3, mut);
+        usleep(30000);
+        valkey_rdma_batch_reset(eng);
+        CHECK(valkey_rdma_batch_add_ping(eng) == VALKEY_RDMA_FFM_OK, "batch ping");
+        CHECK(valkey_rdma_batch_add_get(eng, "inter:k1", 8) == VALKEY_RDMA_FFM_OK, "batch get");
+        CHECK(valkey_rdma_batch_add_set(eng, "inter:k2", 8, "v2", 2) == VALKEY_RDMA_FFM_OK, "batch set");
+        valkey_rdma_reply_t breps[3];
+        CHECK(valkey_rdma_batch_exec(eng, breps, 3) == 3, "batch with interleaved RESP3 push returned 3 replies");
+        CHECK(breps[0].type == VK_REPLY_STRING && breps[0].str_len == 4 && memcmp(breps[0].ptr, "PONG", 4) == 0,
+              "batch[0] == PONG despite interleaved push");
+        CHECK(breps[1].type == VK_REPLY_STRING && breps[1].str_len == 5 && memcmp(breps[1].ptr, "v-new", 5) == 0,
+              "batch[1] == v-new despite interleaved push");
+        CHECK(breps[2].type == VK_REPLY_STRING && breps[2].str_len == 2 && memcmp(breps[2].ptr, "OK", 2) == 0,
+              "batch[2] == OK despite interleaved push");
+    }
+
+    valkey_rdma_engine_close(eng);
+    valkey_rdma_engine_close(ctl);
+    kill(srv, SIGTERM);
+    waitpid(srv, NULL, 0);
+
+    /* 4. TLS mid-stream stall hitting io_timeout + TLS APPLY_AND_DROP retry safety */
+    if (valkey_rdma_tls_is_available()) {
+        char cert_dir[] = "/tmp/zettuce_c_tlsfault_XXXXXX";
+        CHECK(mkdtemp(cert_dir) != NULL, "mkdtemp tlsfault");
+        pid_t gen_pid = fork();
+        CHECK(gen_pid >= 0, "fork gen_test_certs");
+        if (gen_pid == 0) {
+            const char *gen = access("../tests/gen_test_certs.py", R_OK) == 0
+                                  ? "../tests/gen_test_certs.py"
+                                  : "./tests/gen_test_certs.py";
+            execlp("python3", "python3", gen, cert_dir, (char *)NULL);
+            _exit(127);
+        }
+        int ws = 0;
+        CHECK(waitpid(gen_pid, &ws, 0) == gen_pid && WIFEXITED(ws) && WEXITSTATUS(ws) == 0, "gen_test_certs");
+
+        char ca_crt[256], srv_crt[256], srv_key[256];
+        snprintf(ca_crt, sizeof(ca_crt), "%s/ca.crt", cert_dir);
+        snprintf(srv_crt, sizeof(srv_crt), "%s/server.crt", cert_dir);
+        snprintf(srv_key, sizeof(srv_key), "%s/server.key", cert_dir);
+
+        int tls_port = 0;
+        pid_t tls_srv = spawn_fake_resp_server_tls(&tls_port, srv_crt, srv_key, NULL, NULL);
+
+        valkey_rdma_tls_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.enabled = 1;
+        cfg.verify_mode = VK_TLS_VERIFY_FULL;
+        cfg.min_version = VK_TLS_VERSION_1_2;
+        cfg.ca_cert_file = ca_crt;
+
+        valkey_rdma_engine_t *teng = valkey_rdma_engine_connect_tls(
+            "127.0.0.1", tls_port, NULL, 65536, 2000, 180, 0, 0, VALKEY_TRANSPORT_TCP, tls_port, &cfg, err, sizeof(err));
+        CHECK(teng != NULL, err);
+        valkey_rdma_engine_t *tctl = valkey_rdma_engine_connect_tls(
+            "127.0.0.1", tls_port, NULL, 65536, 2000, 1500, 0, 0, VALKEY_TRANSPORT_TCP, tls_port, &cfg, err, sizeof(err));
+        CHECK(tctl != NULL, err);
+        CHECK(valkey_rdma_cmd_set(tctl, "tlsf:k", 6, "ok", 2, 0, VK_SET_FLAG_NONE) == 1, "TLS seed");
+
+        /* Mid-stream TLS delay > io_timeout_ms (180ms) must fail cleanly without hanging and reconnect on next call */
+        const char *delay_get[] = {"FAKE", "DELAY_REPLY", "1500", "GET", "1"};
+        fake_cmd(tctl, 5, delay_get);
+        const void *vp = NULL;
+        uint32_t vl = 0;
+        int64_t t0 = test_now_ms();
+        int grc = valkey_rdma_cmd_get(teng, "tlsf:k", 6, &vp, &vl);
+        int64_t elapsed = test_now_ms() - t0;
+        CHECK(grc < 0, "TLS delayed reply timed out");
+        CHECK(elapsed < 1200, "TLS io_timeout respected (did not hang)");
+        const char *clr[] = {"FAKE", "CLEAR_FAULTS"};
+        fake_cmd(tctl, 2, clr);
+        CHECK(valkey_rdma_engine_reconnect(teng) == VALKEY_RDMA_FFM_OK, "TLS reconnect after timeout");
+        CHECK(valkey_rdma_cmd_get(teng, "tlsf:k", 6, &vp, &vl) == 1 && vl == 2 && memcmp(vp, "ok", 2) == 0,
+              "TLS GET recovered after timeout + reconnect");
+
+        /* TLS APPLY_AND_DROP on write must NOT double-apply under SAFE_ONLY */
+        CHECK(valkey_rdma_engine_set_retry_policy(teng, VK_RETRY_SAFE_ONLY, 2, 10) == VALKEY_RDMA_FFM_OK,
+              "set SAFE_ONLY on TLS engine");
+        const char *ad_incr[] = {"FAKE", "APPLY_AND_DROP", "INCR", "1"};
+        fake_cmd(tctl, 4, ad_incr);
+        int64_t newv = 0;
+        CHECK(valkey_rdma_cmd_incrby(teng, "tlsf:cnt", 8, 1, &newv) != VALKEY_RDMA_FFM_OK,
+              "TLS APPLY_AND_DROP on INCR fails under SAFE_ONLY");
+        CHECK(valkey_rdma_cmd_get(tctl, "tlsf:cnt", 8, &vp, &vl) == 1 && vl == 1 && memcmp(vp, "1", 1) == 0,
+              "TLS INCR applied exactly once (no duplicate retry)");
+
+        valkey_rdma_engine_close(teng);
+        valkey_rdma_engine_close(tctl);
+        kill(tls_srv, SIGTERM);
+        waitpid(tls_srv, NULL, 0);
+        char rm_cmd[320];
+        snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", cert_dir);
+        int rm_rc = system(rm_cmd);
+        (void)rm_rc;
+    }
+
+    printf("  [PASS] test_server_operational_errors_and_tls_faults (OOM/MISCONF/BUSY/MAXCLIENTS/MASTERDOWN/CROSSSLOT, CLUSTERDOWN, RESP3 push-interleave, TLS stall/drop)\n");
+}
+
 int main(void) {
     printf("=== Zettuce-C Accuracy & Fault-Injection Test Suite ===\n");
     test_abi_layouts();
@@ -3484,6 +3674,7 @@ int main(void) {
     test_sentinel_live_watcher_and_replicas();
     test_phase3_cluster_scaling();
     test_phase4_resp3_poll_push();
+    test_server_operational_errors_and_tls_faults();
 
     if (valkey_rdma_init() != VALKEY_RDMA_FFM_OK || !valkey_rdma_is_available()) {
         printf("  [SKIP] Live RDMA tests (RDMA runtime unavailable)\n");

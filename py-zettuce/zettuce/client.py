@@ -57,6 +57,20 @@ def key_slot(key: BytesOrStr) -> int:
 
 _MAX_INT64 = (1 << 63) - 1
 
+# Pure read-only commands safe to retry mid-flight under RETRY_SAFE_ONLY.
+_SAFE_IDEMPOTENT_CMDS = frozenset(
+    {
+        "PING", "ECHO", "GET", "MGET", "STRLEN", "EXISTS", "TTL", "PTTL",
+        "TYPE", "HGET", "HMGET", "HGETALL", "HEXISTS", "HLEN", "HKEYS", "HVALS",
+        "HTTL", "HPTTL", "LLEN", "LRANGE", "LINDEX", "SCARD", "SMEMBERS", "SISMEMBER",
+        "ZCARD", "ZSCORE", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZRANK",
+        "ZREVRANK", "ZCOUNT", "GETRANGE", "BITCOUNT", "GETBIT", "BITPOS",
+        "PFCOUNT", "GEOPOS", "GEODIST", "GEOSEARCH", "XRANGE", "XREVRANGE",
+        "XLEN", "XPENDING", "DBSIZE", "INFO", "TIME", "SCAN", "HSCAN", "SSCAN",
+        "ZSCAN", "FCALL_RO", "EVAL_RO", "EVALSHA_RO",
+    }
+)
+
 
 def _to_str(val: Any) -> str:
     """Decode bytes/bytearray replies cleanly as UTF-8 instead of Python's `b'...'` repr."""
@@ -895,7 +909,14 @@ class ValkeyRdmaConnection:
                 cmd_name = a0.upper()
             elif isinstance(a0, (bytes, bytearray)):
                 cmd_name = bytes(a0).decode("latin-1").upper()
-        return self._call_with_reconnect(lambda e: _ext.cmd_exec(e, args, dec), cmd_name=cmd_name)
+            elif isinstance(a0, memoryview):
+                cmd_name = bytes(a0).decode("latin-1").upper()
+        idempotent = (cmd_name is not None) and (cmd_name in _SAFE_IDEMPOTENT_CMDS)
+        return self._call_with_reconnect(
+            lambda e: _ext.cmd_exec(e, args, dec),
+            idempotent=idempotent,
+            cmd_name=cmd_name,
+        )
 
     # ------------------------------------------------------------------
     # C-Side Zero-Copy Pipelined Batching

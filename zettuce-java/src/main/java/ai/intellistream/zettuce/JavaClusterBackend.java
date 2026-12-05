@@ -32,14 +32,7 @@ final class JavaClusterBackend implements AutoCloseable {
 
     private static final int MAX_REDIRECTS = 6;
 
-    private static final Set<String> REPLICA_ROUTABLE_CMDS = Set.of(
-            "PING", "ECHO", "GET", "MGET", "STRLEN", "EXISTS", "TTL", "PTTL",
-            "TYPE", "HGET", "HMGET", "HGETALL", "HEXISTS", "HLEN", "HKEYS", "HVALS",
-            "LLEN", "LRANGE", "LINDEX", "SCARD", "SMEMBERS", "SISMEMBER",
-            "ZCARD", "ZSCORE", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZRANK",
-            "ZREVRANK", "ZCOUNT", "GETRANGE", "BITCOUNT", "GETBIT", "BITPOS",
-            "PFCOUNT", "GEOPOS", "GEODIST", "GEOSEARCH", "XRANGE", "XREVRANGE",
-            "XLEN", "DBSIZE", "FCALL_RO", "EVAL_RO", "EVALSHA_RO");
+    private static final Set<String> REPLICA_ROUTABLE_CMDS = ValkeyRdmaConnection.REPLICA_ROUTABLE_CMDS;
 
     private static final Set<String> SCAN_CMDS = Set.of("SCAN", "HSCAN", "SSCAN", "ZSCAN");
 
@@ -158,7 +151,12 @@ final class JavaClusterBackend implements AutoCloseable {
 
     private ValkeyRdmaPool createNodePool(ValkeyRdmaSentinel.HostPort ep) {
         int maxConns = connectionsPerNode.get();
-        return new ValkeyRdmaPool(ValkeyRdmaClient.create(ep.host(), ep.port(), options),
+        // Disable connection-level mid-flight retries on per-node pools: JavaClusterBackend owns
+        // RetryPolicy enforcement, replica failover, and READONLY restoration after any socket drop.
+        RdmaConnectionOptions nodeOptions = options.toBuilder()
+                .retryPolicy(RdmaConnectionOptions.RetryPolicy.NONE)
+                .build();
+        return new ValkeyRdmaPool(ValkeyRdmaClient.create(ep.host(), ep.port(), nodeOptions),
                 maxConns, maxConns, Duration.ofSeconds(5), Duration.ofSeconds(60));
     }
 

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Production &amp; Security — Zettuce Docs</title>
-<meta name="description" content="Production deployment, RDMA HCA sizing, Linux io_uring/epoll tuning, authentication, network security, ASan/UBSan fuzzing, and Jepsen linearizability verification for Zettuce.">
+<meta name="description" content="Production deployment, RDMA HCA sizing, Linux io_uring/epoll tuning, TLS 1.2/1.3 &amp; mTLS, credential rotation, ReadFrom, Sentinel failover, Cluster scaling, ClientCache, Micronaut/Spring hardening, GraalVM 25 Native Image, and Jepsen verification.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070a17">
 <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
@@ -58,9 +58,10 @@
 <li><strong>Busy-poll vs hybrid spin:</strong> Use <code>lowLatency()</code> (<code>busyPoll=true</code>) only when you have dedicated cores for ultra-low latency (&lt; 10 µs). For dense multi-tenant microservices, keep the default hybrid mode (<code>busyPoll=false, spinMicros=50</code>) so idle connections sleep in <code>epoll_wait</code> at 0% CPU.</li>
 </ul>
 
-<h2 id="tcp-tuning">TCP <code>io_uring</code> &amp; container seccomp</h2>
+<h2 id="tcp-tuning">TCP <code>io_uring</code>, keepalive &amp; container seccomp</h2>
 <ul>
 <li><strong>Automatic <code>io_uring</code> → <code>epoll</code> fallback:</strong> On Linux 5.6+, TCP connections automatically initialize a tiny 8-entry <code>io_uring</code> ring (zero external library dependency). If Docker or Kubernetes seccomp denies <code>io_uring_setup</code> (<code>EPERM</code> / <code>ENOSYS</code>), Zettuce falls back transparently to its optimized 3-syscall <code>epoll</code> path with zero configuration changes.</li>
+<li><strong>Proactive TCP keepalive:</strong> TCP sockets automatically configure <code>SO_KEEPALIVE</code> with Linux probes <code>TCP_KEEPIDLE=30s</code>, <code>TCP_KEEPINTVL=10s</code>, <code>TCP_KEEPCNT=3</code> (~60 s dead-peer detection on idle pooled or tracking sockets).</li>
 <li><strong>Environment overrides:</strong>
   <ul>
     <li><code>ZETTUCE_TCP_NO_IOURING=1</code> — Force the <code>epoll</code> TCP path (useful when a very small shared pool migrates connections aggressively across many CPU cores).</li>
@@ -69,31 +70,38 @@
 </li>
 </ul>
 
-<h2 id="reliability">Reliability, thread safety &amp; session replay</h2>
+<h2 id="reliability">Reliability, failover, Cluster scaling &amp; ClientCache</h2>
 <ul>
 <li><strong>Reconnect replay order:</strong> On reconnect, Zettuce automatically replays <code>AUTH</code> → <code>HELLO 3</code> → <code>SELECT</code> → <code>CLIENT SETNAME</code> with exponential backoff and full jitter to prevent thundering herds. Session mutations queued inside <code>MULTI</code> are deferred until <code>EXEC</code> commits.</li>
-<li><strong>Retry policy &amp; transaction guard:</strong> Keep the default <code>SAFE_ONLY</code> policy so only idempotent read operations (<code>PING</code>, <code>GET</code>, <code>HGET</code>) retry mid-flight; writes and generic <code>execute</code> surface transport errors cleanly. Always run <code>MULTI</code>/<code>WATCH</code> on a dedicated connection—if it drops inside <code>MULTI</code> or after <code>WATCH</code>, Zettuce never silently reconnects; every command fails until <code>EXEC</code>/<code>DISCARD</code> (which returns an error and clears transaction state) or explicit <code>reconnect()</code>.</li>
-<li><strong>Batch &amp; <code>EXEC</code> error values:</strong> A failed command inside a pipelined batch or <code>MULTI</code>/<code>EXEC</code> is returned as a per-element error value (Java <code>ValkeyCommandException</code>, Rust <code>Value::Error(String)</code>, Python <code>ValkeyCommandError</code>) rather than hiding sibling results.</li>
-<li><strong>Thread-safety model:</strong> Individual connections are single-owner; use bounded pools for multi-threaded standalone servers and <code>ClusterClient</code> (which uses per-node I/O locks and caller-owned replies) for Valkey/Redis Cluster.</li>
-<li><strong>Observability:</strong> Scrape <code>conn.metrics()</code> and <code>pool.metrics()</code> into Prometheus/OpenTelemetry to watch <code>reconnects</code>, <code>commands_failed</code>, <code>cq_errors</code>, <code>rx_wraps</code>, and pool <code>timeouts_total</code>.</li>
+<li><strong>Retry policy &amp; transaction guard:</strong> Keep the default <code>SAFE_ONLY</code> policy so only read-only idempotent operations (<code>PING</code>, <code>GET</code>, <code>HGET</code>, <code>MGET</code>, <code>ZSCORE</code>, etc., including through <code>execute</code>/<code>executeRaw</code> and Spring/Micronaut templates) retry mid-flight; writes (<code>SET</code>, <code>INCR</code>, <code>LPUSH</code>, <code>EVAL</code>) are <strong>never</strong> replayed mid-flight. Always run <code>MULTI</code>/<code>WATCH</code> on a dedicated connection—if it drops inside <code>MULTI</code> or after <code>WATCH</code>, Zettuce never silently reconnects; every command fails until <code>EXEC</code>/<code>DISCARD</code> or explicit <code>reconnect()</code>.</li>
+<li><strong><code>ReadFrom</code> &amp; live Sentinel failover:</strong> Use <code>ReadFrom</code> (<code>MASTER</code>, <code>MASTER_PREFERRED</code>, <code>REPLICA_PREFERRED</code>, <code>REPLICA</code>, <code>ANY</code>, <code>LOWEST_LATENCY</code>) across <code>ValkeyRdmaClusterClient</code>, <code>ValkeyRdmaMasterReplicaPool</code>, and <code>ValkeyRdmaSentinelPool</code>. <code>ValkeyRdmaSentinelPool</code> subscribes to <code>+switch-master</code> across a Sentinel quorum (with periodic polling fallback when ACLs block <code>SUBSCRIBE</code>), swaps the master pool live, and refreshes automatically on <code>READONLY</code> errors.</li>
+<li><strong>Cluster scaling:</strong> Set <code>connectionsPerNode</code> (typically 2–8) to avoid single-socket bottlenecks on hot shards, use <code>cluster.batch()</code> / scatter-gather (<code>mget</code> / <code>mset</code> / <code>del</code>, Rust <code>del_multi</code>, Python <code>delete_multi</code>) for multi-shard fan-out, and enable periodic background topology refresh (<code>topologyRefreshInterval</code>) to absorb slot migrations without waiting for <code>MOVED</code> redirects.</li>
+<li><strong>RESP3 client-side caching invariant:</strong> <code>ZettuceClientCache</code> / <code>ClientCache</code> maintains a dedicated RESP3 <code>CLIENT TRACKING ON BCAST</code> invalidation socket with periodic <code>PING</code> heartbeats (detecting silent blackholed peers) and <strong>flushes the entire local cache immediately on any tracking disconnect</strong> so stale entries are never served after missed invalidations.</li>
+<li><strong>Observability:</strong> Use built-in <code>LatencyHistogram</code> (p50/p95/p99/p999, lock-free), <code>CommandListener</code> SPI, <code>conn.metrics()</code>, and <code>pool.metrics()</code>—or drop in <code>zettuce-observability</code> for Micrometer timers/gauges and OpenTelemetry <code>CLIENT</code> spans (keys and values are never recorded in span attributes).</li>
 </ul>
 
-<h2 id="security">Security &amp; encryption</h2>
+<h2 id="security">Security, TLS 1.2/1.3 &amp; framework hardening</h2>
 <ul>
-<li><strong>Authentication:</strong> Configure Valkey ACL credentials (<code>auth(username, password)</code>) or legacy <code>requirepass</code> (<code>auth(password)</code>) on every client and Cluster/Sentinel endpoint.</li>
-<li><strong>Network isolation &amp; no built-in TLS yet:</strong> <strong>Both</strong> Valkey-over-RDMA (RoCEv2 / InfiniBand) and Zettuce's TCP transport send passwords (<code>AUTH</code>) and data in <strong>cleartext</strong> — native TLS over TCP is not yet implemented. Run RDMA and TCP traffic on an isolated private VLAN/VPC or link/tunnel-encrypted network (IPsec, WireGuard, MACsec). For co-located single-host services, Unix domain sockets (<code>AF_UNIX</code>) support filesystem permissions. On untrusted TCP networks, terminate TLS via a local sidecar proxy (<code>stunnel</code> / Envoy / service mesh).</li>
+<li><strong>Native TLS 1.2/1.3 &amp; mTLS over TCP:</strong> Configure <code>TlsOptions</code> (OpenSSL dynamically loaded via <code>dlopen</code> in C/Java/Rust/Python, plus JSSE in the pure-Java fallback) with <code>verifyMode = FULL</code> (CA chain + SNI/IP-SAN hostname verification, default), <code>minVersion = TLS_1_2</code> or <code>TLS_1_3</code>, and optional client certificate/key for mTLS. Zettuce explicitly <strong>refuses cleartext RDMA</strong> when TLS is enabled (<code>AUTO</code> falls back straight to TLS-over-TCP rather than silently downgrading to cleartext RDMA).</li>
+<li><strong>Dynamic credential rotation:</strong> Supply a <code>CredentialsProvider</code> (Java), <code>cred_cb</code> (C), closure (Rust), or callable (Python) to fetch fresh IAM / Vault / Workload-Identity tokens on every connect and reconnect without restarting the process.</li>
+<li><strong>RDMA fabric isolation:</strong> Valkey-over-RDMA (RoCEv2 / InfiniBand) itself is cleartext at the RDMA layer; run RDMA traffic on an isolated private VLAN/VPC or link-encrypted fabric (MACsec/IPsec). Co-located single-host services can also use Unix domain sockets (<code>AF_UNIX</code>) with filesystem permissions.</li>
+<li><strong>Micronaut cache deserialization safety:</strong> <code>zettuce-micronaut</code> enforces a conservative JEP 290 <code>ObjectInputFilter</code> by default (allowing primitives, wrappers, <code>String</code>, <code>UUID</code>, <code>java.time.*</code>, and enums; rejecting all other classes with <code>!*</code> and failing fast on <code>put()</code>). Configure <code>zettuce.cache-deserialization-filter</code> with your explicit DTO packages—never set an unrestricted wildcard on shared caches.</li>
+<li><strong>GraalVM 25+ Native Image:</strong> <code>zettuce-java</code> ships verified <code>META-INF/native-image/.../reachability-metadata.json</code> and <code>native-image.properties</code> for GraalVM 25+ FFM native images (<code>-H:+ForeignAPISupport -H:+SharedArenaSupport</code>).</li>
 </ul>
 
 <h2 id="verification">Verification &amp; quality gates</h2>
-<p>Zettuce ships with strict continuous verification covering memory safety, parser fuzzing, and distributed linearizability:</p>
-<pre><code class="language-sh"># 1. Full C, Java, Rust, Python, and 5-scenario Jepsen linearizability suite
+<p>Zettuce ships with strict continuous verification covering memory safety, operational server errors, parser fuzzing, GraalVM native images, and distributed linearizability:</p>
+<pre><code class="language-sh"># 1. Full C, Java (native + fallback + Spring + Micronaut + Observability), Rust, Python, and Jepsen suite
 make test
 
 # 2. AddressSanitizer + strict UndefinedBehaviorSanitizer + LeakSanitizer
-#    (runs 100,000 mutated RESP2/3 fuzz frames + TCP io_uring + epoll tests)
+#    (100,000 mutated RESP2/3 fuzz frames + TCP io_uring + epoll + TLS + Cluster + Sentinel + operational errors)
 make -C zettuce-c check-asan
 
-# 3. Out-of-repo static-linking package verification (Rust .crate + Python sdist & wheel)
+# 3. GraalVM 25+ Native Image end-to-end smoke test
+bash tests/test_graalvm_native.sh
+
+# 4. Out-of-repo static-linking package verification (Rust .crate + Python sdist &amp; wheel)
 bash tests/test_packaging.sh</code></pre>
 <p>See <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/PRODUCTION.md">PRODUCTION.md</a> in the repository for the complete operations checklist.</p>
 
