@@ -107,7 +107,7 @@ extern "C" {
 
 /*
  * Flat 56-byte TLS/mTLS configuration descriptor for TCP connections.
- * OpenSSL (libssl.so.3 / libcrypto.so.3) is loaded dynamically via dlopen()
+ * OpenSSL (libssl/libcrypto .so.4, .so.3, or .so.1.1) is loaded dynamically via dlopen()
  * only when enabled != 0, keeping zero link-time OpenSSL dependency.
  *
  * Byte layout (x86_64 / aarch64 LP64):

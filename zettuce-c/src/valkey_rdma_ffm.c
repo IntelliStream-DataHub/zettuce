@@ -279,8 +279,8 @@ int32_t valkey_rdma_is_available(void) {
 /*-------------------------------------------------------------------------
  * Runtime OpenSSL dlopen Loader for TCP TLS/mTLS (TLS-1)
  *
- * Loads libssl.so.3 / libcrypto.so.3 (falling back to .so.1.1) lazily only
- * when TLS is requested, keeping zero link-time OpenSSL dependency.
+ * Loads libssl.so.4 / libcrypto.so.4 (falling back to .so.3, .so.1.1, and .so)
+ * lazily only when TLS is requested, keeping zero link-time OpenSSL dependency.
  *-------------------------------------------------------------------------
  */
 
@@ -363,6 +363,7 @@ static int32_t load_tls_libs_locked(void) {
         const char *ssl;
         const char *crypto;
     } pairs[] = {
+        { "libssl.so.4", "libcrypto.so.4" },
         { "libssl.so.3", "libcrypto.so.3" },
         { "libssl.so.1.1", "libcrypto.so.1.1" },
         { "libssl.so", "libcrypto.so" },
@@ -1635,7 +1636,7 @@ static int32_t tls_setup_and_handshake(valkey_rdma_conn_t *conn,
                                        const valkey_rdma_tls_config_t *tls_cfg,
                                        int64_t deadline) {
     if (ensure_tls_loaded() != VALKEY_RDMA_FFM_OK) {
-        conn_set_error(conn, "TLS: OpenSSL runtime (libssl.so.3 / libcrypto.so.3) not available");
+        conn_set_error(conn, "TLS: OpenSSL runtime (libssl/libcrypto .so.4, .so.3, or .so.1.1) not available");
         return VALKEY_RDMA_FFM_UNAVAIL;
     }
 

@@ -47,7 +47,7 @@ pub fn is_available() -> bool {
     }
 }
 
-/// Probe whether OpenSSL (`libssl.so.3` / `libssl.so.1.1`) is available at runtime for TLS/mTLS.
+/// Probe whether OpenSSL (`libssl.so.4` / `libssl.so.3` / `libssl.so.1.1`) is available at runtime for TLS/mTLS.
 pub fn is_tls_available() -> bool {
     unsafe { ffi::valkey_rdma_tls_is_available() != 0 }
 }
