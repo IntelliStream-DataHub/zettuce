@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Production &amp; Security — Zettuce Docs</title>
+<meta name="description" content="Production deployment, RDMA HCA sizing, Linux io_uring/epoll tuning, TLS 1.2/1.3 &amp; mTLS, credential rotation, ReadFrom, Sentinel failover, Cluster scaling, ClientCache, Micronaut/Spring hardening, GraalVM 25 Native Image, and Jepsen verification.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/site.css?v=f7c23cd">
+<script src="../assets/site.js?v=f7c23cd"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>Zettuce</span></a>
+<nav class="topnav" id="topnav" aria-label="Main">
+<a href="../index.html">Home</a>
+<a href="index.html">Docs</a>
+<a href="clients.html">Clients</a>
+<a href="benchmarks.html">Benchmarks</a>
+<a href="production.html" aria-current="page">Production</a>
+<a class="gh" href="https://github.com/IntelliStream-DataHub/zettuce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a>
+</nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar">
+<nav aria-label="Documentation">
+<h2>Start</h2>
+<ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="clients.html">Clients (Java, Rust, Python, C)</a></li>
+<li><a href="java-frameworks.html">Spring Boot, Micronaut &amp; Quarkus</a></li>
+</ul>
+<h2>Performance &amp; Ops</h2>
+<ul>
+<li><a href="benchmarks.html">Benchmarks vs Lettuce</a></li>
+<li><a href="production.html" aria-current="page">Production &amp; Security</a></li>
+</ul>
+</nav>
+</aside>
+
+<main id="main" class="doc">
+<h1>Production &amp; Security</h1>
+<p class="lead">Guidelines for deploying Zettuce safely in production across RDMA fabrics, Kubernetes/Docker containers, and standard TCP networks.</p>
+
+<h2 id="rdma-sizing">RDMA host &amp; HCA sizing</h2>
+<ul>
+<li><strong>Locked memory limit:</strong> Each RDMA connection registers pinned Memory Regions (1 MiB RX + TX + command ring ≈ 2.2 MiB per QP). Set <code>LimitMEMLOCK=infinity</code> in systemd units or <code>ulimit -l unlimited</code>.</li>
+<li><strong>Bound your pool:</strong> Always use a bounded pool (<code>ValkeyRdmaPool</code> / <code>Pool</code>) with <code>maxTotal</code> sized to your HCA QP budget and a short <code>borrowTimeout</code> (e.g., 100–500 ms) to apply clean backpressure during spikes. Pools automatically close and evict connections whose session state changed (<code>SELECT</code>, <code>AUTH</code>, <code>HELLO</code>, <code>CLIENT SETNAME</code>) or that were left in <code>MULTI</code>/<code>WATCH</code> on release; in Java, <code>pool.borrow()</code> returns a single-use lease and <code>pool.async()</code> defaults to a bounded platform-thread pool so native FFM I/O never pins virtual-thread carriers.</li>
+<li><strong>Busy-poll vs hybrid spin:</strong> Use <code>lowLatency()</code> (<code>busyPoll=true</code>) only when you have dedicated cores for ultra-low latency (&lt; 10 µs). For dense multi-tenant microservices, keep the default hybrid mode (<code>busyPoll=false, spinMicros=50</code>) so idle connections sleep in <code>epoll_wait</code> at 0% CPU.</li>
+</ul>
+
+<h2 id="tcp-tuning">TCP <code>io_uring</code>, keepalive &amp; container seccomp</h2>
+<ul>
+<li><strong>Automatic <code>io_uring</code> → <code>epoll</code> fallback:</strong> On Linux 5.6+, TCP connections automatically initialize a tiny 8-entry <code>io_uring</code> ring (zero external library dependency). If Docker or Kubernetes seccomp denies <code>io_uring_setup</code> (<code>EPERM</code> / <code>ENOSYS</code>), Zettuce falls back transparently to its optimized 3-syscall <code>epoll</code> path with zero configuration changes.</li>
+<li><strong>Proactive TCP keepalive:</strong> TCP sockets automatically configure <code>SO_KEEPALIVE</code> with Linux probes <code>TCP_KEEPIDLE=30s</code>, <code>TCP_KEEPINTVL=10s</code>, <code>TCP_KEEPCNT=3</code> (~60 s dead-peer detection on idle pooled or tracking sockets).</li>
+<li><strong>Environment overrides:</strong>
+  <ul>
+    <li><code>ZETTUCE_TCP_NO_IOURING=1</code> — Force the <code>epoll</code> TCP path (useful when a very small shared pool migrates connections aggressively across many CPU cores).</li>
+    <li><code>ZETTUCE_TCP_BUSY_POLL=&lt;us&gt;</code> — Opt-in socket <code>SO_BUSY_POLL</code> when <code>busyPoll=true</code> on hosts tuned with <code>sysctl net.core.busy_poll</code>.</li>
+  </ul>
+</li>
+</ul>
+
+<h2 id="reliability">Reliability, failover, Cluster scaling &amp; ClientCache</h2>
+<ul>
+<li><strong>Reconnect replay order:</strong> On reconnect, Zettuce automatically replays <code>AUTH</code> → <code>HELLO 3</code> → <code>SELECT</code> → <code>CLIENT SETNAME</code> with exponential backoff and full jitter to prevent thundering herds. Session mutations queued inside <code>MULTI</code> are deferred until <code>EXEC</code> commits.</li>
+<li><strong>Retry policy &amp; transaction guard:</strong> Keep the default <code>SAFE_ONLY</code> policy so only read-only idempotent operations (<code>PING</code>, <code>GET</code>, <code>HGET</code>, <code>MGET</code>, <code>ZSCORE</code>, etc., including through <code>execute</code>/<code>executeRaw</code> and Spring/Micronaut templates) retry mid-flight; writes (<code>SET</code>, <code>INCR</code>, <code>LPUSH</code>, <code>EVAL</code>) are <strong>never</strong> replayed mid-flight. Always run <code>MULTI</code>/<code>WATCH</code> on a dedicated connection—if it drops inside <code>MULTI</code> or after <code>WATCH</code>, Zettuce never silently reconnects; every command fails until <code>EXEC</code>/<code>DISCARD</code> or explicit <code>reconnect()</code>.</li>
+<li><strong><code>ReadFrom</code> &amp; live Sentinel failover:</strong> Use <code>ReadFrom</code> (<code>MASTER</code>, <code>MASTER_PREFERRED</code>, <code>REPLICA_PREFERRED</code>, <code>REPLICA</code>, <code>ANY</code>, <code>LOWEST_LATENCY</code>) across <code>ValkeyRdmaClusterClient</code>, <code>ValkeyRdmaMasterReplicaPool</code>, and <code>ValkeyRdmaSentinelPool</code>. <code>ValkeyRdmaSentinelPool</code> subscribes to <code>+switch-master</code> across a Sentinel quorum (with periodic polling fallback when ACLs block <code>SUBSCRIBE</code>), swaps the master pool live, and refreshes automatically on <code>READONLY</code> errors.</li>
+<li><strong>Cluster scaling:</strong> Set <code>connectionsPerNode</code> (typically 2–8) to avoid single-socket bottlenecks on hot shards, use <code>cluster.batch()</code> / scatter-gather (<code>mget</code> / <code>mset</code> / <code>del</code>, Rust <code>del_multi</code>, Python <code>delete_multi</code>) for multi-shard fan-out, and enable periodic background topology refresh (<code>topologyRefreshInterval</code>) to absorb slot migrations without waiting for <code>MOVED</code> redirects.</li>
+<li><strong>RESP3 client-side caching invariant:</strong> <code>ZettuceClientCache</code> / <code>ClientCache</code> maintains a dedicated RESP3 <code>CLIENT TRACKING ON BCAST</code> invalidation socket with periodic <code>PING</code> heartbeats (detecting silent blackholed peers) and <strong>flushes the entire local cache immediately on any tracking disconnect</strong> so stale entries are never served after missed invalidations.</li>
+<li><strong>Observability:</strong> Use built-in <code>LatencyHistogram</code> (p50/p95/p99/p999, lock-free), <code>CommandListener</code> SPI, <code>conn.metrics()</code>, and <code>pool.metrics()</code>—or drop in <code>zettuce-observability</code> for Micrometer timers/gauges and OpenTelemetry <code>CLIENT</code> spans (keys and values are never recorded in span attributes).</li>
+</ul>
+
+<h2 id="security">Security, TLS 1.2/1.3 &amp; framework hardening</h2>
+<ul>
+<li><strong>Native TLS 1.2/1.3 &amp; mTLS over TCP:</strong> Configure <code>TlsOptions</code> (OpenSSL dynamically loaded via <code>dlopen</code> in C/Java/Rust/Python, plus JSSE in the pure-Java fallback) with <code>verifyMode = FULL</code> (CA chain + SNI/IP-SAN hostname verification, default), <code>minVersion = TLS_1_2</code> or <code>TLS_1_3</code>, and optional client certificate/key for mTLS. Zettuce explicitly <strong>refuses cleartext RDMA</strong> when TLS is enabled (<code>AUTO</code> falls back straight to TLS-over-TCP rather than silently downgrading to cleartext RDMA).</li>
+<li><strong>Dynamic credential rotation:</strong> Supply a <code>CredentialsProvider</code> (Java), <code>cred_cb</code> (C), closure (Rust), or callable (Python) to fetch fresh IAM / Vault / Workload-Identity tokens on every connect and reconnect without restarting the process.</li>
+<li><strong>RDMA fabric isolation:</strong> Valkey-over-RDMA (RoCEv2 / InfiniBand) itself is cleartext at the RDMA layer; run RDMA traffic on an isolated private VLAN/VPC or link-encrypted fabric (MACsec/IPsec). Co-located single-host services can also use Unix domain sockets (<code>AF_UNIX</code>) with filesystem permissions.</li>
+<li><strong>Micronaut cache deserialization safety:</strong> <code>zettuce-micronaut</code> enforces a conservative JEP 290 <code>ObjectInputFilter</code> by default (allowing primitives, wrappers, <code>String</code>, <code>UUID</code>, <code>java.time.*</code>, and enums; rejecting all other classes with <code>!*</code> and failing fast on <code>put()</code>). Configure <code>zettuce.cache-deserialization-filter</code> with your explicit DTO packages—never set an unrestricted wildcard on shared caches.</li>
+<li><strong>GraalVM 25+ Native Image:</strong> <code>zettuce-java</code> ships verified <code>META-INF/native-image/.../reachability-metadata.json</code> and <code>native-image.properties</code> for GraalVM 25+ FFM native images (<code>-H:+ForeignAPISupport -H:+SharedArenaSupport</code>).</li>
+</ul>
+
+<h2 id="verification">Verification &amp; quality gates</h2>
+<p>Zettuce ships with strict continuous verification covering memory safety, operational server errors, parser fuzzing, GraalVM native images, and distributed linearizability:</p>
+<pre><code class="language-sh"># 1. Full C, Java (native + fallback + Spring + Micronaut + Observability), Rust, Python, and Jepsen suite
+make test
+
+# 2. AddressSanitizer + strict UndefinedBehaviorSanitizer + LeakSanitizer
+#    (100,000 mutated RESP2/3 fuzz frames + TCP io_uring + epoll + TLS + Cluster + Sentinel + operational errors)
+make -C zettuce-c check-asan
+
+# 3. GraalVM 25+ Native Image end-to-end smoke test
+bash tests/test_graalvm_native.sh
+
+# 4. Out-of-repo static-linking package verification (Rust .crate + Python sdist &amp; wheel)
+bash tests/test_packaging.sh</code></pre>
+<p>See <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/PRODUCTION.md">PRODUCTION.md</a> in the repository for the complete operations checklist.</p>
+
+<nav class="pager" aria-label="Previous and next page">
+<a href="benchmarks.html"><span>Previous</span>Benchmarks vs Lettuce</a>
+<a class="next" href="index.html"><span>Back to start</span>Overview</a>
+</nav>
+</main>
+</div>
+
+<footer class="site">
+<div class="footer-in">
+<p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> Zettuce</p>
+<p>Open source under the <a href="https://github.com/IntelliStream-DataHub/zettuce/blob/main/LICENSE">Apache License, Version 2.0</a>. Source code, issues, and releases on <a href="https://github.com/IntelliStream-DataHub/zettuce">GitHub</a>.</p>
+</div>
+</footer>
+</body>
+</html>
