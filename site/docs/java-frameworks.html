@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Spring Boot, Micronaut &amp; Quarkus — Zettuce Docs</title>
-<meta name="description" content="First-class Spring Boot (zettuce-spring), Micronaut (zettuce-micronaut), Micrometer/OpenTelemetry (zettuce-observability), and Quarkus integrations for Zettuce, plus GraalVM 25 Native Image and NUMA tuning.">
+<meta name="description" content="Step-by-step Spring Boot (zettuce-spring) and Micronaut (zettuce-micronaut) getting started tutorials, Micrometer/OpenTelemetry (zettuce-observability), Quarkus, GraalVM 25 Native Image, and NUMA tuning.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070a17">
 <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
@@ -49,7 +49,398 @@
 
 <main id="main" class="doc">
 <h1>Spring Boot, Micronaut &amp; Quarkus</h1>
-<p class="lead">First-class integrations for <strong>Spring Boot / Spring Data Redis</strong> (<code>zettuce-spring</code>), <strong>Micronaut Cache &amp; Template</strong> (<code>zettuce-micronaut</code>), <strong>Micrometer &amp; OpenTelemetry</strong> (<code>zettuce-observability</code>), and <strong>Quarkus</strong>—all built on zero-dependency <code>zettuce-java</code> (Java 22+ FFM).</p>
+<p class="lead">Step-by-step getting started tutorials and production tuning for <strong>Spring Boot / Spring Data Redis</strong> (<code>zettuce-spring</code>), <strong>Micronaut Cache &amp; Template</strong> (<code>zettuce-micronaut</code>), <strong>Micrometer &amp; OpenTelemetry</strong> (<code>zettuce-observability</code>), and <strong>Quarkus</strong>—all built on zero-dependency <code>zettuce-java</code> (Java 22+ FFM).</p>
+<p><strong>Jump to:</strong> <a href="#spring-boot">Spring Boot tutorial</a> · <a href="#micronaut">Micronaut tutorial</a> · <a href="#observability">Micrometer &amp; OpenTelemetry</a> · <a href="#quarkus">Quarkus</a> · <a href="#prod-tuning">Production tuning</a></p>
+
+<h2 id="spring-boot">Spring Boot Getting Started (<code>zettuce-spring</code>)</h2>
+<p>Go from zero to a working Spring Boot 3.x app with <code>StringRedisTemplate</code>, <code>RedisTemplate</code>, <code>@Cacheable</code> (backed by <code>RedisCacheManager</code>), and Actuator <code>ZettuceHealthIndicator</code> in five minutes. Works with both <strong>Valkey</strong> (RDMA or TCP) and <strong>Redis</strong> (TCP), with automatic pure-Java fallback on macOS/Windows laptops.</p>
+
+<h3>Step 1 — Start a local Valkey (or Redis) server</h3>
+<pre><code class="language-sh">podman run -d --name valkey -p 6379:6379 docker.io/valkey/valkey:8</code></pre>
+
+<h3>Step 2 — Add <code>zettuce-spring</code> to your build</h3>
+<p>Start from a Spring Boot 3.x project (e.g., generated at <code>start.spring.io</code> with Java 22+ and Maven/Gradle). <code>zettuce-spring</code> pulls in <code>zettuce-java</code> and <code>spring-data-redis</code> automatically—no Netty or Lettuce JARs required. If you are migrating an existing app from <code>spring-boot-starter-data-redis</code>, simply replace it with <code>zettuce-spring</code>. To export Micrometer timers or OpenTelemetry spans, also add <code>zettuce-observability</code> and register a <code>CommandListener</code> bean (see <a href="#observability">Micrometer &amp; OpenTelemetry</a>).</p>
+<pre><code class="language-xml">&lt;!-- Maven (pom.xml) --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
+  &lt;artifactId&gt;zettuce-spring&lt;/artifactId&gt;
+  &lt;version&gt;0.9.4&lt;/version&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-cache&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;!-- For /actuator/health in Step 5 --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-actuator&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;!-- Optional: Micrometer + OpenTelemetry (register a CommandListener bean) --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
+  &lt;artifactId&gt;zettuce-observability&lt;/artifactId&gt;
+  &lt;version&gt;0.9.4&lt;/version&gt;
+&lt;/dependency&gt;</code></pre>
+
+<pre><code class="language-kotlin">// Gradle (build.gradle.kts)
+dependencies {
+    implementation("ai.intellistream.zettuce:zettuce-spring:0.9.4")
+    implementation("org.springframework.boot:spring-boot-starter-web")
+    implementation("org.springframework.boot:spring-boot-starter-cache")
+    implementation("org.springframework.boot:spring-boot-starter-actuator")
+    // Optional: Micrometer + OpenTelemetry (register a CommandListener bean)
+    implementation("ai.intellistream.zettuce:zettuce-observability:0.9.4")
+}</code></pre>
+
+<h3>Step 3 — Configure <code>application.yml</code></h3>
+<p>For local development, a few lines are enough. <code>transport: AUTO</code> tries RDMA first and falls back transparently to Linux <code>io_uring</code> TCP (or pure-Java TCP on macOS/Windows):</p>
+<pre><code class="language-yaml"># src/main/resources/application.yml (minimal local quickstart)
+zettuce:
+  host: 127.0.0.1
+  port: 6379
+  transport: AUTO     # RDMA | TCP | UNIX | AUTO
+  cache-ttl: 10m      # Default TTL for @Cacheable entries
+
+management:
+  endpoint:
+    health:
+      show-details: always   # Show zettuce component details on /actuator/health
+  health:
+    redis:
+      enabled: false         # Avoid a duplicate default Redis health probe alongside zettuce</code></pre>
+
+<p>For production (TLS 1.2/1.3, ACL auth, RESP3, sized pool, and dedicated RDMA + TCP fallback ports):</p>
+<pre><code class="language-yaml"># src/main/resources/application.yml (production options)
+# Keep standard platform servlet worker threads (do NOT enable virtual threads for
+# blocking native FFM I/O, which can pin virtual-thread carriers under slow replies).
+zettuce:
+  host: 198.51.100.11
+  port: 6379
+  tcp-fallback-port: 6380
+  transport: AUTO
+  username: app-user
+  password: ${VALKEY_PASSWORD:}
+  database: 0
+  resp-version: 3
+  client-name: ${spring.application.name:orders-svc}
+  pool-max-size: 32   # ~2x vCPU
+  connect-timeout: 3s
+  io-timeout: 2s
+  cache-ttl: 15m
+  tls:
+    enabled: false    # Set true for TLS 1.2/1.3 or mTLS over TCP
+    ca-cert-file: /etc/certs/ca.crt
+    verify-mode: FULL # FULL | CA_ONLY | NONE
+    min-version: TLS_1_2</code></pre>
+
+<h3>Step 4 — Enable caching and use <code>@Cacheable</code>, <code>StringRedisTemplate</code> &amp; zero-copy batching</h3>
+<p>Spring Boot AutoConfiguration automatically wires <code>ZettuceConnectionFactory</code>, <code>StringRedisTemplate</code>, <code>RedisTemplate</code>, <code>RedisCacheManager</code>, and Actuator's <code>ZettuceHealthIndicator</code>. When you want direct zero-copy pipelining, call <code>connectionFactory.getPool()</code> to access the underlying <code>ValkeyRdmaPool</code>. Any <code>CommandListener</code> beans are auto-registered, and your own custom beans take precedence via <code>@ConditionalOnMissingBean</code>.</p>
+<pre><code class="language-java">// src/main/java/com/example/demo/DemoApplication.java
+package com.example.demo;
+
+import ai.intellistream.zettuce.spring.ZettuceConnectionFactory;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.CachePut;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.cache.annotation.EnableCaching;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.web.bind.annotation.*;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+@SpringBootApplication
+@EnableCaching
+public class DemoApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(DemoApplication.class, args);
+    }
+}
+
+@Service
+class OrderCacheService {
+    private final StringRedisTemplate redis;
+    private final ZettuceConnectionFactory connectionFactory;
+    private final AtomicInteger dbCalls = new AtomicInteger();
+
+    OrderCacheService(StringRedisTemplate redis, ZettuceConnectionFactory connectionFactory) {
+        this.redis = redis;
+        this.connectionFactory = connectionFactory;
+    }
+
+    @Cacheable(cacheNames = "orders", key = "#orderId")
+    public String loadOrder(String orderId) {
+        return "order-" + orderId + "-from-db#" + dbCalls.incrementAndGet();
+    }
+
+    @CachePut(cacheNames = "orders", key = "#orderId")
+    public String saveOrder(String orderId, String payload) {
+        return payload;
+    }
+
+    @CacheEvict(cacheNames = "orders", key = "#orderId")
+    public void evictOrder(String orderId) {}
+
+    public void setStatus(String orderId, String status) {
+        redis.opsForValue().set("order:status:" + orderId, status, Duration.ofMinutes(15));
+    }
+
+    /** Ultra-low-latency path: send a pipelined batch in 1 RDMA doorbell or 1 io_uring syscall. */
+    public List&lt;Object&gt; loadOrderSnapshot(String orderId, String userId) {
+        return connectionFactory.getPool().execute(c -&gt; {
+            var batch = c.batch();
+            batch.get("order:status:" + orderId);
+            batch.get("user:" + userId);
+            return batch.execute();
+        });
+    }
+}
+
+@RestController
+@RequestMapping("/orders")
+class OrderController {
+    private final OrderCacheService orders;
+
+    OrderController(OrderCacheService orders) {
+        this.orders = orders;
+    }
+
+    @GetMapping("/{id}")
+    String get(@PathVariable String id) {
+        return orders.loadOrder(id);
+    }
+
+    @DeleteMapping("/{id}")
+    void evict(@PathVariable String id) {
+        orders.evictOrder(id);
+    }
+}</code></pre>
+
+<h3>Step 5 — Run and verify</h3>
+<pre><code class="language-sh"># Run with JDK 22+ native FFM access enabled
+mvn spring-boot:run -Dspring-boot.run.jvmArguments="--enable-native-access=ALL-UNNAMED"
+
+# First request computes &amp; caches in Valkey ("order-42-from-db#1");
+# second request returns the cached value without calling loadOrder() again:
+curl http://localhost:8080/orders/42
+curl http://localhost:8080/orders/42
+
+# Evict and reload ("order-42-from-db#2"):
+curl -X DELETE http://localhost:8080/orders/42
+curl http://localhost:8080/orders/42
+
+# Check Actuator health (shows zettuce: UP with ping: PONG)
+curl http://localhost:8080/actuator/health
+
+# Clean up the local container when finished
+podman rm -f valkey</code></pre>
+
+<p>To disable Zettuce's auto-configured <code>CacheManager</code> while keeping <code>RedisTemplate</code>, set <code>spring.cache.type=none</code> or declare your own <code>CacheManager</code> bean. For zero-latency startup on RDMA hosts, add an <code>ApplicationRunner</code> that borrows and pings <code>connectionFactory.getPool()</code> connections during boot.</p>
+
+<h2 id="micronaut">Micronaut Getting Started (<code>zettuce-micronaut</code>)</h2>
+<p>Get a Micronaut 4.x / 5.x service running with distributed <code>@Cacheable</code> / <code>@CachePut</code> / <code>@CacheInvalidate</code> (backed by <code>ZettuceCacheManager</code>, <code>SyncCache</code>, and <code>AsyncCache</code>), a typed <code>ZettuceTemplate&lt;K, V&gt;</code>, and a Micronaut Management <code>ZettuceHealthIndicator</code> in five minutes.</p>
+
+<h3>Step 1 — Start a local Valkey (or Redis) server</h3>
+<pre><code class="language-sh">podman run -d --name valkey -p 6379:6379 docker.io/valkey/valkey:8</code></pre>
+
+<h3>Step 2 — Add <code>zettuce-micronaut</code> to your build</h3>
+<p>Add <code>zettuce-micronaut</code> to an existing Micronaut app (keep Micronaut's standard <code>micronaut-inject-java</code> annotation processor configured). Include <code>micronaut-management</code> for the <code>/health</code> endpoint in Step 5, and optionally <code>zettuce-observability</code> + a <code>CommandListener</code> bean for Micrometer/OpenTelemetry (see <a href="#observability">Micrometer &amp; OpenTelemetry</a>):</p>
+<pre><code class="language-xml">&lt;!-- Maven (pom.xml) --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
+  &lt;artifactId&gt;zettuce-micronaut&lt;/artifactId&gt;
+  &lt;version&gt;0.9.4&lt;/version&gt;
+&lt;/dependency&gt;
+&lt;!-- For /health in Step 5 --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;io.micronaut&lt;/groupId&gt;
+  &lt;artifactId&gt;micronaut-management&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;!-- Optional: Micrometer + OpenTelemetry (register a CommandListener bean) --&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
+  &lt;artifactId&gt;zettuce-observability&lt;/artifactId&gt;
+  &lt;version&gt;0.9.4&lt;/version&gt;
+&lt;/dependency&gt;</code></pre>
+
+<pre><code class="language-kotlin">// Gradle (build.gradle.kts)
+dependencies {
+    implementation("ai.intellistream.zettuce:zettuce-micronaut:0.9.4")
+    // For /health in Step 5
+    implementation("io.micronaut:micronaut-management")
+    // Optional: Micrometer + OpenTelemetry (register a CommandListener bean)
+    implementation("ai.intellistream.zettuce:zettuce-observability:0.9.4")
+}</code></pre>
+
+<h3>Step 3 — Configure <code>application.yml</code></h3>
+<p>Start with minimal local settings and a fixed platform blocking executor so Netty HTTP event-loop threads are never blocked:</p>
+<pre><code class="language-yaml"># src/main/resources/application.yml (minimal local quickstart)
+zettuce:
+  host: 127.0.0.1
+  port: 6379
+  transport: AUTO
+  cache-ttl: 10m
+
+endpoints:
+  health:
+    details-visible: ANONYMOUS   # Show zettuce component details on /health
+
+micronaut:
+  executors:
+    blocking:
+      type: fixed     # Bounded platform worker threads (avoids pinning virtual-thread carriers on native FFM I/O)
+      nThreads: 16</code></pre>
+
+<p>For production (per-cache TTLs, custom Serializable DTO allow-list, ACL auth, RESP3, and TLS 1.2/1.3):</p>
+<pre><code class="language-yaml"># src/main/resources/application.yml (production options)
+zettuce:
+  enabled: true       # Set false to opt out cleanly without breaking @Cacheable beans
+  host: 198.51.100.11
+  port: 6379
+  tcp-fallback-port: 6380
+  transport: AUTO
+  password: ${VALKEY_PASSWORD:}
+  resp-version: 3
+  client-name: ${micronaut.application.name:orders-mn}
+  pool-max-size: 32
+  cache-key-prefix: "zettuce:cache"
+  cache-ttl: 15m
+  # Default conservative JEP 290 ObjectInputFilter allows primitives/wrappers/String/UUID/java.time/enums
+  # and rejects everything else (!*). Add your own Serializable DTO packages as needed:
+  cache-deserialization-filter: "com.example.dto.**;java.lang.*;java.util.UUID;java.time.*;!*"
+  tls:
+    enabled: false
+
+micronaut:
+  caches:
+    catalog:
+      expire-after-write: 5m   # Per-cache TTL override honored by ZettuceCacheManager
+  executors:
+    blocking:
+      type: fixed
+      nThreads: 32</code></pre>
+
+<h3>Step 4 — Add a <code>@Cacheable</code> service and controller with <code>ZettuceTemplate</code></h3>
+<p><code>zettuce-micronaut</code> automatically registers <code>ValkeyRdmaClient</code>, <code>ValkeyRdmaPool</code>, <code>ZettuceTemplate&lt;String, String&gt;</code>, <code>ZettuceCacheManager</code>, and <code>ZettuceHealthIndicator</code>. Annotate blocking controller endpoints with <code>@ExecuteOn(TaskExecutors.BLOCKING)</code>:</p>
+<pre><code class="language-java">// src/main/java/com/example/demo/CatalogService.java
+package com.example.demo;
+
+import io.micronaut.cache.annotation.CacheInvalidate;
+import io.micronaut.cache.annotation.CachePut;
+import io.micronaut.cache.annotation.Cacheable;
+import jakarta.inject.Singleton;
+
+import java.util.concurrent.atomic.AtomicInteger;
+
+@Singleton
+public class CatalogService {
+    private final AtomicInteger dbCalls = new AtomicInteger();
+
+    @Cacheable("catalog")
+    public String lookupItem(String id) {
+        return "item-" + id + "-v" + dbCalls.incrementAndGet();
+    }
+
+    @CachePut(value = "catalog", parameters = "id")
+    public String replaceItem(String id, String value) {
+        return value;
+    }
+
+    @CacheInvalidate("catalog")
+    public void evictItem(String id) {}
+}</code></pre>
+
+<pre><code class="language-java">// src/main/java/com/example/demo/CatalogController.java
+package com.example.demo;
+
+import ai.intellistream.zettuce.micronaut.ZettuceTemplate;
+import io.micronaut.http.annotation.*;
+import io.micronaut.scheduling.TaskExecutors;
+import io.micronaut.scheduling.annotation.ExecuteOn;
+
+import java.time.Duration;
+
+@Controller("/catalog")
+public class CatalogController {
+    private final ZettuceTemplate&lt;String, String&gt; template;
+    private final CatalogService catalog;
+
+    public CatalogController(ZettuceTemplate&lt;String, String&gt; template, CatalogService catalog) {
+        this.template = template;
+        this.catalog = catalog;
+    }
+
+    @Get("/{id}")
+    @ExecuteOn(TaskExecutors.BLOCKING)   // Fastest path: platform blocking executor (~2.8 us RDMA p50)
+    public String getItem(String id) {
+        template.set("catalog:last-read", id, Duration.ofMinutes(5));
+        return catalog.lookupItem(id);
+    }
+
+    @Delete("/{id}")
+    @ExecuteOn(TaskExecutors.BLOCKING)
+    public void evictItem(String id) {
+        catalog.evictItem(id);
+    }
+}</code></pre>
+
+<h3>Step 5 — Run and verify</h3>
+<pre><code class="language-sh"># Maven:
+mvn mn:run -Dmn.jvmArgs="--enable-native-access=ALL-UNNAMED"
+
+# Or Gradle (add `tasks.withType&lt;JavaExec&gt; { jvmArgs("--enable-native-access=ALL-UNNAMED") }`):
+./gradlew run
+
+# First request computes &amp; caches in Valkey ("item-sku1-v1");
+# second request serves straight from Valkey:
+curl http://localhost:8080/catalog/sku1
+curl http://localhost:8080/catalog/sku1
+
+# Evict and reload ("item-sku1-v2"):
+curl -X DELETE http://localhost:8080/catalog/sku1
+curl http://localhost:8080/catalog/sku1
+
+# Check Micronaut Management health (shows zettuce: UP)
+curl http://localhost:8080/health
+
+# Clean up the local container when finished
+podman rm -f valkey</code></pre>
+
+<p>Need custom binary/JSON serialization? Call <code>template.withCodec(myCodec)</code> for a zero-overhead typed view backed by the same <code>ValkeyRdmaPool</code>. Multiple <code>CommandListener</code> beans registered in Micronaut's context are automatically composed into a single listener chain.</p>
+
+<h2 id="observability">Micrometer &amp; OpenTelemetry — <code>zettuce-observability</code></h2>
+<p><code>zettuce-observability</code> plugs directly into Zettuce's zero-overhead <code>CommandListener</code> SPI (both in standalone Java apps and automatically when declared as beans in Spring Boot or Micronaut):</p>
+
+<pre><code class="language-java">import ai.intellistream.zettuce.*;
+import ai.intellistream.zettuce.observability.*;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.opentelemetry.api.OpenTelemetry;
+
+// 1. Micrometer: command latency timers, error counters, pool gauges &amp; client-cache hit/miss/invalidation gauges
+ZettuceMicrometerBinder micrometer = new ZettuceMicrometerBinder();
+
+// 2. OpenTelemetry: CLIENT spans with db.system=valkey, db.operation.name, server.address, server.port
+ZettuceOpenTelemetryListener otel = new ZettuceOpenTelemetryListener(openTelemetry);
+
+// 3. Compose both listeners on your connection/pool options (keys/values are never added to span attributes)
+RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+        .transport(RdmaConnectionOptions.Transport.AUTO)
+        .tcpFallbackPort(6380)
+        .commandListener(new CompositeCommandListener(micrometer, otel))
+        .build();
+
+ValkeyRdmaPool pool = Zettuce.boundedPool(
+        "198.51.100.11", 6379, 32, 32, Duration.ofSeconds(2), Duration.ofMinutes(5), opts);
+micrometer.bindPool("orders", pool);
+micrometer.bindTo(meterRegistry);</code></pre>
 
 <h2 id="prod-tuning">Production performance checklist</h2>
 <p>Unlike Lettuce (which multiplexes onto Netty event loops), each <code>ValkeyRdmaConnection</code> is a dedicated, single-owner native handle backed by an RDMA Queue Pair + pinned Memory Region (or a Linux <code>io_uring</code> ring). Follow five rules for peak throughput and minimal p99 tail latency:</p>
@@ -86,208 +477,6 @@
 <li><strong>Amortize multi-command flows into one handoff:</strong> Instead of chaining <code>async.get(k).thenCompose(v -&gt; async.expire(k, ttl))</code> (2 thread hops + 2 pool borrows), use <code>async.withConnection(c -&gt; { ... })</code> or <code>async.executeBatch(b -&gt; { ... })</code> so you pay only one dispatch and one borrow per logical operation.</li>
 <li><strong>No <code>librdmacm1</code>/<code>libibverbs1</code> required for TCP/Unix, plus automatic dev fallback:</strong> Linux containers without RDMA packages run natively on C11 <code>io_uring</code>/<code>epoll</code> (<code>Zettuce.isNativeAvailable() == true</code>, <code>Zettuce.isRdmaAvailable() == false</code>). On macOS/Windows developer workstations or older-glibc hosts, <code>zettuce-java</code> automatically falls back to a zero-dependency pure-Java TCP/Unix RESP2/RESP3 backend for <code>TCP</code>, <code>AUTO</code>, and <code>UNIX</code> transports.</li>
 </ul>
-
-<h2 id="spring-boot">Spring Boot (3.x / 4.x) — <code>zettuce-spring</code></h2>
-<p>Add <code>zettuce-spring</code> to get full Spring Data Redis (<code>RedisConnectionFactory</code>, <code>RedisTemplate</code>, <code>StringRedisTemplate</code>, pipelines, <code>MULTI</code>/<code>EXEC</code>, Lua scripting with <code>NOSCRIPT</code> → <code>EVAL</code> fallback, typed <code>SCAN</code>) plus Spring Cache (<code>@Cacheable</code> / <code>@CachePut</code> / <code>@CacheEvict</code> via <code>RedisCacheManager</code>) and Actuator <code>ZettuceHealthIndicator</code> via zero-config Spring Boot AutoConfiguration. Your existing beans automatically take precedence via <code>@ConditionalOnMissingBean</code>, and any registered <code>CommandListener</code> beans (such as Micrometer or OpenTelemetry from <code>zettuce-observability</code>) are auto-wired.</p>
-
-<pre><code class="language-xml">&lt;dependency&gt;
-  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
-  &lt;artifactId&gt;zettuce-spring&lt;/artifactId&gt;
-  &lt;version&gt;0.9.4&lt;/version&gt;
-&lt;/dependency&gt;
-&lt;!-- Optional: Micrometer metrics + OpenTelemetry tracing --&gt;
-&lt;dependency&gt;
-  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
-  &lt;artifactId&gt;zettuce-observability&lt;/artifactId&gt;
-  &lt;version&gt;0.9.4&lt;/version&gt;
-&lt;/dependency&gt;</code></pre>
-
-<pre><code class="language-yaml"># src/main/resources/application.yml
-# Keep standard platform servlet worker threads (do NOT enable virtual threads for
-# blocking native FFM I/O, which can pin virtual-thread carriers under slow replies).
-zettuce:
-  host: 10.99.99.41
-  port: 6379
-  tcp-fallback-port: 6380
-  transport: AUTO     # RDMA | TCP | UNIX | AUTO
-  username: app-user
-  password: ${VALKEY_PASSWORD:}
-  database: 0
-  resp-version: 3
-  client-name: ${spring.application.name:orders-svc}
-  pool-max-size: 32   # ~2x vCPU
-  connect-timeout: 3s
-  io-timeout: 2s
-  cache-ttl: 15m      # Default TTL for @Cacheable entries
-  tls:
-    enabled: false    # Set true for TLS 1.2/1.3 or mTLS over TCP
-    ca-cert-file: /etc/certs/ca.crt
-    verify-mode: FULL # FULL | CA_ONLY | NONE
-    min-version: TLS_1_2</code></pre>
-
-<pre><code class="language-java">import org.springframework.cache.annotation.CacheEvict;
-import org.springframework.cache.annotation.CachePut;
-import org.springframework.cache.annotation.Cacheable;
-import org.springframework.cache.annotation.EnableCaching;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.stereotype.Service;
-import ai.intellistream.zettuce.ValkeyRdmaPool;
-
-import java.time.Duration;
-import java.util.List;
-
-@Service
-public class OrderCacheService {
-    private final StringRedisTemplate redis;
-    private final ValkeyRdmaPool pool; // Also auto-configured for direct zero-copy batching
-
-    public OrderCacheService(StringRedisTemplate redis, ValkeyRdmaPool pool) {
-        this.redis = redis;
-        this.pool = pool;
-    }
-
-    @Cacheable(cacheNames = "orders", key = "#orderId")
-    public String loadOrder(String orderId) {
-        return fetchFromDatabase(orderId);
-    }
-
-    @CachePut(cacheNames = "orders", key = "#orderId")
-    public String saveOrder(String orderId, String payload) {
-        return payload;
-    }
-
-    @CacheEvict(cacheNames = "orders", key = "#orderId")
-    public void evictOrder(String orderId) {}
-
-    public void setStatus(String orderId, String status) {
-        redis.opsForValue().set("order:status:" + orderId, status, Duration.ofMinutes(15));
-    }
-
-    /** Ultra-low-latency path: bypass Spring serialization and send 1 RDMA doorbell / 1 io_uring syscall. */
-    public List&lt;Object&gt; loadOrderSnapshot(String orderId, String userId) {
-        return pool.execute(c -&gt; {
-            var batch = c.batch();
-            batch.get("order:status:" + orderId);
-            batch.get("user:" + userId);
-            return batch.execute();
-        });
-    }
-}</code></pre>
-
-<p>To disable Zettuce's auto-configured <code>CacheManager</code> while keeping <code>RedisTemplate</code>, set <code>spring.cache.type=none</code> or supply your own <code>CacheManager</code> bean. For zero-latency startup on RDMA hosts, add an <code>ApplicationRunner</code> that borrows and pings <code>pool</code> connections during boot.</p>
-
-<h2 id="micronaut">Micronaut (4.x / 5.x) — <code>zettuce-micronaut</code></h2>
-<p>Add <code>zettuce-micronaut</code> for first-class Micronaut <code>@Cacheable</code> / <code>@CachePut</code> / <code>@CacheInvalidate</code> (backed by <code>ZettuceCacheManager</code>, <code>SyncCache</code>, and <code>AsyncCache</code>), a generic <code>ZettuceTemplate&lt;K, V&gt;</code> with pluggable <code>ZettuceCodec</code>, and a Micronaut Management <code>ZettuceHealthIndicator</code>. Offload blocking calls off Netty's event loop with <code>@ExecuteOn(TaskExecutors.BLOCKING)</code> backed by a fixed platform-thread pool.</p>
-
-<pre><code class="language-xml">&lt;dependency&gt;
-  &lt;groupId&gt;ai.intellistream.zettuce&lt;/groupId&gt;
-  &lt;artifactId&gt;zettuce-micronaut&lt;/artifactId&gt;
-  &lt;version&gt;0.9.4&lt;/version&gt;
-&lt;/dependency&gt;</code></pre>
-
-<pre><code class="language-yaml"># src/main/resources/application.yml
-zettuce:
-  enabled: true       # Set false to opt out cleanly without breaking @Cacheable beans
-  host: 10.99.99.41
-  port: 6379
-  tcp-fallback-port: 6380
-  transport: AUTO
-  password: ${VALKEY_PASSWORD:}
-  resp-version: 3
-  client-name: ${micronaut.application.name:orders-mn}
-  pool-max-size: 32
-  cache-key-prefix: "zettuce:cache"
-  cache-ttl: 15m
-  # Default conservative JEP 290 ObjectInputFilter allows primitives/wrappers/String/UUID/java.time/enums
-  # and rejects everything else (!*). Add your own Serializable DTO packages as needed:
-  cache-deserialization-filter: "com.example.dto.**;java.lang.*;java.util.UUID;java.time.*;!*"
-  tls:
-    enabled: false
-
-micronaut:
-  caches:
-    catalog:
-      expire-after-write: 5m   # Per-cache TTL override honored by ZettuceCacheManager
-  executors:
-    blocking:
-      type: fixed     # Bounded platform worker threads (avoids pinning virtual-thread carriers on native FFM I/O)
-      nThreads: 32</code></pre>
-
-<pre><code class="language-java">import ai.intellistream.zettuce.ValkeyRdmaPool;
-import ai.intellistream.zettuce.ZettuceCodec;
-import ai.intellistream.zettuce.micronaut.ZettuceTemplate;
-import io.micronaut.cache.annotation.CacheInvalidate;
-import io.micronaut.cache.annotation.CachePut;
-import io.micronaut.cache.annotation.Cacheable;
-import io.micronaut.http.annotation.Controller;
-import io.micronaut.http.annotation.Get;
-import io.micronaut.scheduling.TaskExecutors;
-import io.micronaut.scheduling.annotation.ExecuteOn;
-import jakarta.inject.Singleton;
-
-import java.time.Duration;
-
-@Singleton
-public class CatalogService {
-    @Cacheable("catalog")
-    public String lookupItem(String id) {
-        return fetchItemFromDb(id);
-    }
-
-    @CachePut(value = "catalog", parameters = "id")
-    public String replaceItem(String id, String value) {
-        return value;
-    }
-
-    @CacheInvalidate("catalog")
-    public void evictItem(String id) {}
-}
-
-@Controller("/orders")
-public class OrderController {
-    private final ZettuceTemplate&lt;String, String&gt; template;
-    private final CatalogService catalog;
-
-    public OrderController(ZettuceTemplate&lt;String, String&gt; template, CatalogService catalog) {
-        this.template = template;
-        this.catalog = catalog;
-    }
-
-    @Get("/{id}")
-    @ExecuteOn(TaskExecutors.BLOCKING)   // Fastest path: platform blocking executor (~2.8 us RDMA p50)
-    public String getOrder(String id) {
-        template.set("order:last-read", id, Duration.ofMinutes(5));
-        return catalog.lookupItem(id);
-    }
-}</code></pre>
-
-<p>Need custom binary/JSON serialization? Call <code>template.withCodec(myCodec)</code> for a zero-overhead typed view backed by the same <code>ValkeyRdmaPool</code>. Multiple <code>CommandListener</code> beans registered in Micronaut's context are automatically composed into a single listener chain.</p>
-
-<h2 id="observability">Micrometer &amp; OpenTelemetry — <code>zettuce-observability</code></h2>
-<p><code>zettuce-observability</code> plugs directly into Zettuce's zero-overhead <code>CommandListener</code> SPI (both in standalone Java apps and automatically when declared as beans in Spring Boot or Micronaut):</p>
-
-<pre><code class="language-java">import ai.intellistream.zettuce.*;
-import ai.intellistream.zettuce.observability.*;
-import io.micrometer.core.instrument.MeterRegistry;
-import io.opentelemetry.api.OpenTelemetry;
-
-// 1. Micrometer: command latency timers, error counters, pool gauges &amp; client-cache hit/miss/invalidation gauges
-ZettuceMicrometerBinder micrometer = new ZettuceMicrometerBinder();
-
-// 2. OpenTelemetry: CLIENT spans with db.system=valkey, db.operation.name, server.address, server.port
-ZettuceOpenTelemetryListener otel = new ZettuceOpenTelemetryListener(openTelemetry);
-
-// 3. Compose both listeners on your connection/pool options (keys/values are never added to span attributes)
-RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
-        .transport(RdmaConnectionOptions.Transport.AUTO)
-        .tcpFallbackPort(6380)
-        .commandListener(new CompositeCommandListener(micrometer, otel))
-        .build();
-
-ValkeyRdmaPool pool = Zettuce.boundedPool(
-        "198.51.100.11", 6379, 32, 32, Duration.ofSeconds(2), Duration.ofMinutes(5), opts);
-micrometer.bindPool("orders", pool);
-micrometer.bindTo(meterRegistry);</code></pre>
 
 <h2 id="quarkus">Quarkus (3.x)</h2>
 <p>Use SmallRye <code>@ConfigMapping</code>, an <code>@ApplicationScoped</code> CDI producer with <code>@Disposes</code> for deterministic QP/MR cleanup, <code>@Startup</code> pre-warming, SmallRye <code>@Readiness</code> health checks, and <code>@Blocking</code> on REST endpoints so Quarkus executes synchronous FFM I/O on platform worker threads without blocking Vert.x event loops or pinning virtual-thread carriers.</p>
