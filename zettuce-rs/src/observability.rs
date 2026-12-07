@@ -226,7 +226,7 @@ pub struct ClientCacheStats {
 }
 
 struct CacheEntry {
-    value: Option<String>,
+    value: Option<Arc<str>>,
     expires_at: Option<Instant>,
     seq: u64,
 }
@@ -518,11 +518,50 @@ impl ClientCache {
         })
     }
 
+    #[inline]
     pub fn get(&self, key: &str) -> Result<Option<String>> {
-        self.get_with_loader(key, || {
-            let mut conn = self.pool.get()?;
-            conn.get(key)
-        })
+        self.get_with_loader(key, || self.pool.execute(|conn| conn.get(key)))
+    }
+
+    /// Zero-allocation cache read: clones a reference-counted `Arc<str>` under the read lock,
+    /// releases the lock before invoking `f`, and passes the borrowed `&str` to `f` without
+    /// allocating a `String` or risking deadlock / delaying disconnect flushes.
+    #[inline]
+    pub fn get_with<F, R>(&self, key: &str, f: F) -> Result<Option<R>>
+    where
+        F: FnOnce(&str) -> R,
+    {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(Error::Rdma("ClientCache is closed".into()));
+        }
+        let eligible =
+            self.shared.tracking_active.load(Ordering::Acquire) && self.shared.matches_prefix(key);
+        if eligible {
+            let hit: Option<Option<Arc<str>>> = {
+                let guard = self
+                    .shared
+                    .table
+                    .read()
+                    .map_err(|_| Error::Rdma("ClientCache lock poisoned".into()))?;
+                if let Some(entry) = guard.entries.get(key) {
+                    if entry.expires_at.map_or(true, |exp| Instant::now() < exp) {
+                        self.shared.hits.fetch_add(1, Ordering::Relaxed);
+                        Some(entry.value.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(val) = hit {
+                return Ok(val.as_deref().map(f));
+            }
+        }
+        match self.get(key)? {
+            Some(s) => Ok(Some(f(&s))),
+            None => Ok(None),
+        }
     }
 
     /// Fetch `key` from cache or populate via custom `loader` on miss (used for custom transforms and tests).
@@ -546,7 +585,7 @@ impl ClientCache {
                 if let Some(entry) = guard.entries.get(key) {
                     if entry.expires_at.map_or(true, |exp| Instant::now() < exp) {
                         self.shared.hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok(entry.value.clone());
+                        return Ok(entry.value.as_deref().map(str::to_owned));
                     }
                     expired = true;
                 }
@@ -595,7 +634,7 @@ impl ClientCache {
                     w.entries.insert(
                         key.to_string(),
                         CacheEntry {
-                            value: loaded.clone(),
+                            value: loaded.as_deref().map(Arc::<str>::from),
                             expires_at,
                             seq,
                         },

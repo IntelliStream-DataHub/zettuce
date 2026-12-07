@@ -19,6 +19,7 @@ pub enum Value {
 }
 
 impl Value {
+    #[inline]
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Bytes(b) => Some(b.as_slice()),
@@ -26,6 +27,7 @@ impl Value {
         }
     }
 
+    #[inline]
     pub fn as_str(&self) -> Option<&str> {
         self.as_bytes().and_then(|b| std::str::from_utf8(b).ok())
     }
@@ -39,6 +41,7 @@ impl Value {
         }
     }
 
+    #[inline]
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(n) => Some(*n),
@@ -46,6 +49,7 @@ impl Value {
         }
     }
 
+    #[inline]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Float(v) => Some(*v),
@@ -55,6 +59,7 @@ impl Value {
         }
     }
 
+    #[inline]
     pub fn as_error(&self) -> Option<&str> {
         match self {
             Value::Error(s) => Some(s.as_str()),
@@ -66,6 +71,165 @@ impl Value {
         match self {
             Value::Array(items) | Value::Push(items) => Ok(items),
             other => Err(Error::InvalidArg(format!("expected array reply, got {other:?}"))),
+        }
+    }
+}
+
+/// Zero-copy borrowed view over a C RESP2/RESP3 reply slot.
+///
+/// Yielded by [`crate::Batch::execute_for_each`] and [`crate::ClusterBatch::execute_for_each`]
+/// with zero heap allocations and zero payload copies.
+#[derive(Clone, Copy)]
+pub struct ReplyRef<'a> {
+    raw: &'a ffi::ValkeyRdmaReply,
+}
+
+impl<'a> ReplyRef<'a> {
+    /// Wrap a valid C reply slot for the lifetime `'a`.
+    #[inline]
+    pub(crate) unsafe fn from_raw(raw: &'a ffi::ValkeyRdmaReply) -> Self {
+        Self { raw }
+    }
+
+    #[inline]
+    pub fn is_nil(&self) -> bool {
+        self.raw.r#type == ffi::VK_REPLY_NIL
+    }
+
+    #[inline]
+    pub fn is_error(&self) -> bool {
+        self.raw.r#type == ffi::VK_REPLY_ERROR
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> Option<&'a [u8]> {
+        if self.raw.r#type != ffi::VK_REPLY_STRING {
+            return None;
+        }
+        if self.raw.str_len == 0 || self.raw.ptr.is_null() {
+            Some(&[])
+        } else {
+            Some(unsafe {
+                std::slice::from_raw_parts(self.raw.ptr as *const u8, self.raw.str_len as usize)
+            })
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> Option<&'a str> {
+        self.as_bytes().and_then(|b| std::str::from_utf8(b).ok())
+    }
+
+    #[inline]
+    pub fn as_i64(&self) -> Option<i64> {
+        if self.raw.r#type == ffi::VK_REPLY_INTEGER {
+            Some(self.raw.integer)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn as_f64(&self) -> Option<f64> {
+        match self.raw.r#type {
+            ffi::VK_REPLY_DOUBLE => Some(self.raw.dbl),
+            ffi::VK_REPLY_INTEGER => Some(self.raw.integer as f64),
+            ffi::VK_REPLY_STRING => self.as_str().and_then(|s| s.parse().ok()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_bool(&self) -> Option<bool> {
+        if self.raw.r#type == ffi::VK_REPLY_BOOL {
+            Some(self.raw.integer != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn as_error_bytes(&self) -> Option<&'a [u8]> {
+        if self.raw.r#type != ffi::VK_REPLY_ERROR {
+            return None;
+        }
+        if self.raw.str_len == 0 || self.raw.ptr.is_null() {
+            Some(&[])
+        } else {
+            Some(unsafe {
+                std::slice::from_raw_parts(self.raw.ptr as *const u8, self.raw.str_len as usize)
+            })
+        }
+    }
+
+    #[inline]
+    pub fn as_error(&self) -> Option<&'a str> {
+        self.as_error_bytes().and_then(|b| std::str::from_utf8(b).ok())
+    }
+
+    #[inline]
+    pub fn array_len(&self) -> Option<usize> {
+        match self.raw.r#type {
+            ffi::VK_REPLY_ARRAY | ffi::VK_REPLY_PUSH => Some(self.raw.str_len as usize),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn array_get(&self, index: usize) -> Option<ReplyRef<'a>> {
+        let len = self.array_len()?;
+        if index >= len || self.raw.ptr.is_null() {
+            return None;
+        }
+        let elems = unsafe {
+            std::slice::from_raw_parts(self.raw.ptr as *const ffi::ValkeyRdmaReply, len)
+        };
+        Some(ReplyRef { raw: &elems[index] })
+    }
+
+    #[inline]
+    pub fn map_len(&self) -> Option<usize> {
+        if self.raw.r#type == ffi::VK_REPLY_MAP {
+            Some(self.raw.str_len as usize)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn map_get(&self, pair_index: usize) -> Option<(ReplyRef<'a>, ReplyRef<'a>)> {
+        let pairs = self.map_len()?;
+        if pair_index >= pairs || self.raw.ptr.is_null() {
+            return None;
+        }
+        let elems = unsafe {
+            std::slice::from_raw_parts(self.raw.ptr as *const ffi::ValkeyRdmaReply, pairs * 2)
+        };
+        Some((
+            ReplyRef { raw: &elems[pair_index * 2] },
+            ReplyRef { raw: &elems[pair_index * 2 + 1] },
+        ))
+    }
+
+    /// Materialize this borrowed reply into an owned [`Value`].
+    pub fn to_owned_value(&self) -> Result<Value> {
+        unsafe { decode_reply_value(self.raw) }
+    }
+}
+
+impl std::fmt::Debug for ReplyRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.raw.r#type {
+            ffi::VK_REPLY_NIL => f.write_str("ReplyRef::Nil"),
+            ffi::VK_REPLY_STRING => f.debug_tuple("ReplyRef::Bytes").field(&self.as_bytes()).finish(),
+            ffi::VK_REPLY_INTEGER => f.debug_tuple("ReplyRef::Int").field(&self.raw.integer).finish(),
+            ffi::VK_REPLY_DOUBLE => f.debug_tuple("ReplyRef::Float").field(&self.raw.dbl).finish(),
+            ffi::VK_REPLY_BOOL => f.debug_tuple("ReplyRef::Bool").field(&(self.raw.integer != 0)).finish(),
+            ffi::VK_REPLY_ERROR => f.debug_tuple("ReplyRef::Error").field(&self.as_error()).finish(),
+            ffi::VK_REPLY_ARRAY => f.debug_tuple("ReplyRef::Array").field(&self.raw.str_len).finish(),
+            ffi::VK_REPLY_MAP => f.debug_tuple("ReplyRef::Map").field(&self.raw.str_len).finish(),
+            ffi::VK_REPLY_PUSH => f.debug_tuple("ReplyRef::Push").field(&self.raw.str_len).finish(),
+            other => f.debug_tuple("ReplyRef::Unknown").field(&other).finish(),
         }
     }
 }

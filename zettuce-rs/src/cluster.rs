@@ -1,15 +1,111 @@
 //! C-backed Valkey Cluster client over RDMA with CRC16 slot routing and automatic MOVED/ASK redirects.
 
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::ops::Deref;
 use std::ptr;
 use std::sync::Arc;
 
-use crate::error::{checked_arg_len, checked_argc, Error, Result};
+use crate::error::{checked_arg_len, Error, Result};
 use crate::ffi;
 use crate::options::{
     rust_cred_trampoline, CredentialsProvider, OwnedCTlsConfig, RdmaOptions, ReadFrom,
 };
-use crate::value::{decode_reply, Value};
+use crate::util::{with_byte_args, with_str_args, IntBuf};
+use crate::value::{decode_reply, ReplyRef, Value};
+
+const CLUSTER_BATCH_STACK_REPLIES: usize = 64;
+
+/// Zero-copy owned byte buffer returned by [`ClusterClient::get_raw`].
+///
+/// Wraps the single C allocation returned by `valkey_rdma_cluster_get` without
+/// copying into a Rust `Vec<u8>`, releasing it via `valkey_rdma_buffer_free` on drop.
+pub struct ClusterBytes {
+    ptr: *mut c_void,
+    len: usize,
+}
+
+// SAFETY: `ptr` is an immutable, uniquely owned heap buffer allocated by `zettuce-c`.
+unsafe impl Send for ClusterBytes {}
+unsafe impl Sync for ClusterBytes {}
+
+impl ClusterBytes {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 || self.ptr.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> std::result::Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(self.as_slice())
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Deref for ClusterBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for ClusterBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Drop for ClusterBytes {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::valkey_rdma_buffer_free(self.ptr) };
+            self.ptr = ptr::null_mut();
+            self.len = 0;
+        }
+    }
+}
+
+impl std::fmt::Debug for ClusterBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ClusterBytes").field(&self.as_slice()).finish()
+    }
+}
+
+impl PartialEq<[u8]> for ClusterBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for ClusterBytes {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq for ClusterBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for ClusterBytes {}
 
 /// Compute the Valkey Cluster CRC-16/XMODEM hash slot (0..16383), honoring `{hash-tag}` semantics.
 pub fn key_slot(key: &[u8]) -> u16 {
@@ -376,19 +472,27 @@ impl ClusterClient {
         }
     }
 
-    fn exec_reply(
+    #[cold]
+    #[inline(never)]
+    fn cluster_err(&self, rc: i32, op: &str) -> Error {
+        let msg = self.last_error();
+        if rc == ffi::VALKEY_RDMA_FFM_SERVER_ERR {
+            Error::Server(msg)
+        } else {
+            Error::Rdma(format!("{op}: {msg}"))
+        }
+    }
+
+    #[inline]
+    fn exec_raw_reply(
         &self,
         routing_key: &[u8],
-        args: &[&[u8]],
+        argc: i32,
+        ptrs: *const *const c_void,
+        lens: *const u32,
         err_prefix: &str,
     ) -> Result<ReplyGuard> {
         let rk_len = checked_arg_len(routing_key.len())?;
-        let argc = checked_argc(args.len())?;
-        let ptrs: Vec<*const c_void> = args.iter().map(|s| s.as_ptr() as *const c_void).collect();
-        let mut lens: Vec<u32> = Vec::with_capacity(args.len());
-        for s in args {
-            lens.push(checked_arg_len(s.len())?);
-        }
         let mut guard = ReplyGuard::new();
         let rc = unsafe {
             ffi::valkey_rdma_cluster_exec(
@@ -400,8 +504,8 @@ impl ClusterClient {
                 },
                 rk_len,
                 argc,
-                ptrs.as_ptr(),
-                lens.as_ptr(),
+                ptrs,
+                lens,
                 &mut guard.0,
             )
         };
@@ -415,90 +519,150 @@ impl ClusterClient {
         Ok(guard)
     }
 
+    /// Zero-extra-copy cluster `GET`: returns the single C-allocated buffer wrapped in
+    /// [`ClusterBytes`] without copying into a Rust `Vec<u8>`.
+    #[inline]
+    pub fn get_raw(&self, key: &[u8]) -> Result<Option<ClusterBytes>> {
+        let klen = checked_arg_len(key.len())?;
+        let mut out_ptr: *const c_void = ptr::null();
+        let mut out_len: u32 = 0;
+        let rc = unsafe {
+            ffi::valkey_rdma_cluster_get(
+                self.handle,
+                key.as_ptr() as *const c_void,
+                klen,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        if rc < 0 {
+            return Err(self.cluster_err(rc, "cluster GET failed"));
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        Ok(Some(ClusterBytes {
+            ptr: out_ptr as *mut c_void,
+            len: out_len as usize,
+        }))
+    }
+
+    /// Buffer-reusing cluster `GET`: clears `dst` and copies the value into it without allocating
+    /// on the Rust side once `dst` has sufficient capacity (the C cluster engine still allocates a
+    /// temporary reply buffer to preserve thread-safe isolation before releasing the shard lock).
+    /// Returns `Ok(true)` on hit, `Ok(false)` on nil.
+    #[inline]
+    pub fn get_into(&self, key: &[u8], dst: &mut Vec<u8>) -> Result<bool> {
+        dst.clear();
+        match self.get_raw(key)? {
+            None => Ok(false),
+            Some(buf) => {
+                dst.extend_from_slice(buf.as_slice());
+                Ok(true)
+            }
+        }
+    }
+
+    #[inline]
     pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let guard = self.exec_reply(key, &[b"GET", key], "cluster GET failed")?;
-        match guard.0.r#type {
-            ffi::VK_REPLY_NIL => Ok(None),
-            ffi::VK_REPLY_ERROR => {
-                let msg = guard.error_string().unwrap_or_default();
-                Err(Error::Server(msg))
-            }
-            ffi::VK_REPLY_STRING => {
-                let slice = if guard.0.str_len == 0 || guard.0.ptr.is_null() {
-                    &[]
-                } else {
-                    unsafe {
-                        std::slice::from_raw_parts(
-                            guard.0.ptr as *const u8,
-                            guard.0.str_len as usize,
-                        )
-                    }
-                };
-                Ok(Some(slice.to_vec()))
-            }
-            other => Err(Error::Rdma(format!(
-                "cluster GET failed: unexpected reply type {other}"
-            ))),
-        }
+        Ok(self.get_raw(key)?.map(|b| b.as_slice().to_vec()))
     }
 
+    #[inline]
     pub fn get(&self, key: &str) -> Result<Option<String>> {
-        match self.get_bytes(key.as_bytes())? {
+        match self.get_raw(key.as_bytes())? {
             None => Ok(None),
-            Some(b) => String::from_utf8(b)
-                .map(Some)
-                .map_err(|e| Error::InvalidArg(format!("invalid UTF-8: {e}"))),
+            Some(b) => match b.as_str() {
+                Ok(s) => Ok(Some(s.to_owned())),
+                Err(e) => Err(Error::InvalidArg(format!("invalid UTF-8: {e}"))),
+            },
         }
     }
 
-    pub fn set(&self, key: &str, val: &str) -> Result<()> {
-        let (kb, vb) = (key.as_bytes(), val.as_bytes());
-        let guard = self.exec_reply(kb, &[b"SET", kb, vb], "cluster SET failed")?;
-        if guard.0.r#type == ffi::VK_REPLY_ERROR {
-            let msg = guard.error_string().unwrap_or_default();
-            return Err(Error::Server(msg));
+    #[inline]
+    pub fn set_bytes(&self, key: &[u8], val: &[u8]) -> Result<()> {
+        let (klen, vlen) = (checked_arg_len(key.len())?, checked_arg_len(val.len())?);
+        let rc = unsafe {
+            ffi::valkey_rdma_cluster_set(
+                self.handle,
+                key.as_ptr() as *const c_void,
+                klen,
+                val.as_ptr() as *const c_void,
+                vlen,
+                0,
+                ffi::VK_SET_FLAG_NONE,
+            )
+        };
+        if rc < 0 {
+            return Err(self.cluster_err(rc, "cluster SET failed"));
         }
         Ok(())
     }
 
+    #[inline]
+    pub fn set(&self, key: &str, val: &str) -> Result<()> {
+        self.set_bytes(key.as_bytes(), val.as_bytes())
+    }
+
+    #[inline]
     pub fn del(&self, key: &str) -> Result<i64> {
         let kb = key.as_bytes();
-        let guard = self.exec_reply(kb, &[b"DEL", kb], "cluster DEL failed")?;
-        if guard.0.r#type == ffi::VK_REPLY_ERROR {
-            let msg = guard.error_string().unwrap_or_default();
-            return Err(Error::Server(msg));
+        let klen = checked_arg_len(kb.len())?;
+        let rc = unsafe {
+            ffi::valkey_rdma_cluster_del(self.handle, kb.as_ptr() as *const c_void, klen)
+        };
+        if rc < 0 {
+            return Err(self.cluster_err(rc, "cluster DEL failed"));
         }
-        Ok(guard.0.integer)
+        Ok(rc as i64)
     }
 
+    #[inline]
     pub fn incr_by(&self, key: &str, delta: i64) -> Result<i64> {
         let kb = key.as_bytes();
-        let delta_str = delta.to_string();
-        let guard = self.exec_reply(
-            kb,
-            &[b"INCRBY", kb, delta_str.as_bytes()],
-            "cluster INCRBY failed",
-        )?;
-        if guard.0.r#type == ffi::VK_REPLY_ERROR {
-            let msg = guard.error_string().unwrap_or_default();
-            return Err(Error::Server(msg));
+        let klen = checked_arg_len(kb.len())?;
+        let mut out_val: i64 = 0;
+        let rc = unsafe {
+            ffi::valkey_rdma_cluster_incrby(
+                self.handle,
+                kb.as_ptr() as *const c_void,
+                klen,
+                delta,
+                &mut out_val,
+            )
+        };
+        if rc != ffi::VALKEY_RDMA_FFM_OK {
+            return Err(self.cluster_err(rc, "cluster INCRBY failed"));
         }
-        Ok(guard.0.integer)
+        Ok(out_val)
     }
 
+    #[inline]
     pub fn execute(&self, routing_key: &str, args: &[&str]) -> Result<Value> {
         if args.is_empty() {
             return Err(Error::InvalidArg("args must not be empty".into()));
         }
-        let byte_args: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
-        let guard = self.exec_reply(routing_key.as_bytes(), &byte_args, "cluster exec failed")?;
+        let guard = with_str_args(args, |argc, ptrs, lens| {
+            self.exec_raw_reply(routing_key.as_bytes(), argc, ptrs, lens, "cluster exec failed")
+        })?;
+        unsafe { decode_reply(&guard.0) }
+    }
+
+    #[inline]
+    pub fn execute_bytes(&self, routing_key: &[u8], args: &[&[u8]]) -> Result<Value> {
+        if args.is_empty() {
+            return Err(Error::InvalidArg("args must not be empty".into()));
+        }
+        let guard = with_byte_args(args, |argc, ptrs, lens| {
+            self.exec_raw_reply(routing_key, argc, ptrs, lens, "cluster exec failed")
+        })?;
         unsafe { decode_reply(&guard.0) }
     }
 }
 
-struct BatchRepliesGuard(Vec<ffi::ValkeyRdmaReply>);
+struct BatchRepliesSliceGuard<'a>(&'a mut [ffi::ValkeyRdmaReply]);
 
-impl Drop for BatchRepliesGuard {
+impl Drop for BatchRepliesSliceGuard<'_> {
     fn drop(&mut self) {
         if !self.0.is_empty() {
             unsafe {
@@ -540,28 +704,20 @@ impl<'a> ClusterBatch<'a> {
         self
     }
 
+    #[inline]
     pub fn command(&mut self, routing_key: &[u8], args: &[&[u8]]) -> Result<&mut Self> {
         let rk_len = checked_arg_len(routing_key.len())?;
-        let argc = checked_argc(args.len())?;
-        let ptrs: Vec<*const c_void> = args.iter().map(|s| s.as_ptr() as *const c_void).collect();
-        let mut lens: Vec<u32> = Vec::with_capacity(args.len());
-        for s in args {
-            lens.push(checked_arg_len(s.len())?);
-        }
-        let rc = unsafe {
-            ffi::valkey_rdma_cluster_batch_add(
-                self.handle,
-                if routing_key.is_empty() {
-                    ptr::null()
-                } else {
-                    routing_key.as_ptr() as *const c_void
-                },
-                rk_len,
-                argc,
-                ptrs.as_ptr(),
-                lens.as_ptr(),
-            )
+        let rk_ptr = if routing_key.is_empty() {
+            ptr::null()
+        } else {
+            routing_key.as_ptr() as *const c_void
         };
+        let handle = self.handle;
+        let rc = with_byte_args(args, |argc, ptrs, lens| {
+            Ok(unsafe {
+                ffi::valkey_rdma_cluster_batch_add(handle, rk_ptr, rk_len, argc, ptrs, lens)
+            })
+        })?;
         if rc != ffi::VALKEY_RDMA_FFM_OK {
             return Err(Error::Rdma(format!(
                 "cluster batch add failed: {}",
@@ -571,85 +727,152 @@ impl<'a> ClusterBatch<'a> {
         Ok(self)
     }
 
+    #[inline]
+    pub fn get_bytes(&mut self, key: &[u8]) -> Result<&mut Self> {
+        self.command(key, &[b"GET", key])
+    }
+
+    #[inline]
     pub fn get(&mut self, key: &str) -> Result<&mut Self> {
-        let kb = key.as_bytes();
-        self.command(kb, &[b"GET", kb])
+        self.get_bytes(key.as_bytes())
     }
 
+    #[inline]
+    pub fn set_bytes(&mut self, key: &[u8], val: &[u8]) -> Result<&mut Self> {
+        self.command(key, &[b"SET", key, val])
+    }
+
+    #[inline]
     pub fn set(&mut self, key: &str, val: &str) -> Result<&mut Self> {
-        let (kb, vb) = (key.as_bytes(), val.as_bytes());
-        self.command(kb, &[b"SET", kb, vb])
+        self.set_bytes(key.as_bytes(), val.as_bytes())
     }
 
+    #[inline]
     pub fn del(&mut self, key: &str) -> Result<&mut Self> {
         let kb = key.as_bytes();
         self.command(kb, &[b"DEL", kb])
     }
 
+    #[inline]
     pub fn incr_by(&mut self, key: &str, delta: i64) -> Result<&mut Self> {
         let kb = key.as_bytes();
-        let d = delta.to_string();
+        let mut buf = IntBuf::new();
+        let d = buf.fmt_i64(delta);
         self.command(kb, &[b"INCRBY", kb, d.as_bytes()])
+    }
+
+    #[inline]
+    fn exec_with_replies<R, F>(&mut self, f: F) -> Result<R>
+    where
+        F: FnOnce(&[ffi::ValkeyRdmaReply]) -> Result<R>,
+    {
+        let n = self.len();
+        if n == 0 {
+            return f(&[]);
+        }
+        let mut stack_raw = [ffi::ValkeyRdmaReply::default(); CLUSTER_BATCH_STACK_REPLIES];
+        let mut heap_raw: Vec<ffi::ValkeyRdmaReply>;
+        let buf: &mut [ffi::ValkeyRdmaReply] = if n <= CLUSTER_BATCH_STACK_REPLIES {
+            &mut stack_raw[..n]
+        } else {
+            heap_raw = vec![ffi::ValkeyRdmaReply::default(); n];
+            &mut heap_raw[..]
+        };
+        let got = unsafe {
+            ffi::valkey_rdma_cluster_batch_exec(self.handle, buf.as_mut_ptr(), n as i32)
+        };
+        if got < 0 {
+            return Err(Error::Rdma(format!(
+                "cluster batch exec failed: {}",
+                self.cluster.last_error()
+            )));
+        }
+        let guard = BatchRepliesSliceGuard(&mut buf[..got as usize]);
+        f(&*guard.0)
+    }
+
+    /// Execute the batch and visit each reply via a zero-copy borrowed [`ReplyRef`].
+    ///
+    /// Returns `Err(Error::Rdma)` if any reply carries a shard transport failure (`rep.integer < 0`);
+    /// server-side command errors are delivered to `f` as `ReplyRef::is_error() == true`.
+    pub fn execute_for_each<F>(&mut self, mut f: F) -> Result<usize>
+    where
+        F: FnMut(ReplyRef<'_>),
+    {
+        self.exec_with_replies(|replies| {
+            for rep in replies {
+                if rep.r#type == ffi::VK_REPLY_ERROR && rep.integer < 0 {
+                    let bytes = if rep.str_len == 0 || rep.ptr.is_null() {
+                        &[]
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(rep.ptr as *const u8, rep.str_len as usize)
+                        }
+                    };
+                    return Err(Error::Rdma(String::from_utf8_lossy(bytes).into_owned()));
+                }
+            }
+            for rep in replies {
+                f(unsafe { ReplyRef::from_raw(rep) });
+            }
+            Ok(replies.len())
+        })
     }
 
     /// Execute the batch and return a per-command `Result<Value>`, preserving completed sibling
     /// results while cleanly distinguishing transport failures (`Err(Error::Rdma)`) from server
     /// rejections (`Err(Error::Server)`).
     pub fn execute_results(&mut self) -> Result<Vec<Result<Value>>> {
-        let n = self.len();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let mut guard = BatchRepliesGuard(vec![ffi::ValkeyRdmaReply::default(); n]);
-        let got = unsafe {
-            ffi::valkey_rdma_cluster_batch_exec(
-                self.handle,
-                guard.0.as_mut_ptr(),
-                n as i32,
-            )
-        };
-        if got < 0 {
-            guard.0.clear();
-            return Err(Error::Rdma(format!(
-                "cluster batch exec failed: {}",
-                self.cluster.last_error()
-            )));
-        }
-        guard.0.truncate(got as usize);
-        let mut out = Vec::with_capacity(guard.0.len());
-        for rep in &guard.0 {
-            if rep.r#type == ffi::VK_REPLY_ERROR {
-                let bytes = if rep.str_len == 0 || rep.ptr.is_null() {
-                    &[]
+        self.exec_with_replies(|replies| {
+            let mut out = Vec::with_capacity(replies.len());
+            for rep in replies {
+                if rep.r#type == ffi::VK_REPLY_ERROR {
+                    let bytes = if rep.str_len == 0 || rep.ptr.is_null() {
+                        &[]
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(rep.ptr as *const u8, rep.str_len as usize)
+                        }
+                    };
+                    let msg = String::from_utf8_lossy(bytes).into_owned();
+                    if rep.integer < 0 {
+                        out.push(Err(Error::Rdma(msg)));
+                    } else {
+                        out.push(Err(Error::Server(msg)));
+                    }
                 } else {
-                    unsafe { std::slice::from_raw_parts(rep.ptr as *const u8, rep.str_len as usize) }
-                };
-                let msg = String::from_utf8_lossy(bytes).into_owned();
-                if rep.integer < 0 {
-                    out.push(Err(Error::Rdma(msg)));
-                } else {
-                    out.push(Err(Error::Server(msg)));
+                    out.push(unsafe { decode_reply(rep) });
                 }
-            } else {
-                out.push(unsafe { decode_reply(rep) });
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Execute the batch, returning server rejections as `Value::Error` elements while surfacing
     /// any transport failure as `Err(Error::Rdma)` (never disguised as a server error).
     pub fn execute(&mut self) -> Result<Vec<Value>> {
-        let items = self.execute_results()?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                Ok(v) => out.push(v),
-                Err(Error::Server(msg)) => out.push(Value::Error(msg)),
-                Err(e) => return Err(e),
+        self.exec_with_replies(|replies| {
+            let mut out = Vec::with_capacity(replies.len());
+            for rep in replies {
+                if rep.r#type == ffi::VK_REPLY_ERROR {
+                    let bytes = if rep.str_len == 0 || rep.ptr.is_null() {
+                        &[]
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(rep.ptr as *const u8, rep.str_len as usize)
+                        }
+                    };
+                    let msg = String::from_utf8_lossy(bytes).into_owned();
+                    if rep.integer < 0 {
+                        return Err(Error::Rdma(msg));
+                    }
+                    out.push(Value::Error(msg));
+                } else {
+                    out.push(unsafe { decode_reply(rep)? });
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     fn execute_checked(&mut self) -> Result<Vec<Value>> {

@@ -3207,17 +3207,63 @@ int32_t valkey_rdma_batch_add_ping(valkey_rdma_engine_t *eng) {
     return valkey_rdma_batch_add(eng, 1, argv, lens);
 }
 
+/*
+ * valkey_rdma_batch_add_get
+ *      Fast-path pipelined GET encoder directly into the TX MR. GET is never
+ *      a session-tracking command, so bypassing is_session_tracking_cmd() and
+ *      generic argv encoding preserves session/MULTI invariants while falling
+ *      back to valkey_rdma_batch_add() when TX space must flush or stage.
+ */
 int32_t valkey_rdma_batch_add_get(valkey_rdma_engine_t *eng, const void *key, uint32_t key_len) {
+    if (UNLIKELY(!eng || (!key && key_len > 0))) {
+        eng_set_error(eng, "RESP: invalid command arguments");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    static const char get_hdr[] = "*2\r\n$3\r\nGET\r\n";
+    uint64_t total = 13ULL + bulk_encoded_len(key_len);
+    if (LIKELY(total <= MAX_CMD_BYTES)) {
+        uint8_t *dst = try_reserve_tx(eng, total);
+        if (LIKELY(dst != NULL)) {
+            memcpy(dst, get_hdr, 13);
+            write_bulk(dst + 13, key, key_len);
+            eng->batch_tx_bytes += (uint32_t)total;
+            eng->batch_count++;
+            return VALKEY_RDMA_FFM_OK;
+        }
+    }
     const void *argv[2] = {"GET", key};
     uint32_t lens[2] = {3, key_len};
     return valkey_rdma_batch_add(eng, 2, argv, lens);
 }
 
+/*
+ * valkey_rdma_batch_add_set
+ *      Fast-path pipelined SET encoder directly into the TX MR. SET is never
+ *      a session-tracking command; falls back to valkey_rdma_batch_add() when
+ *      TX space must flush or stage.
+ */
 int32_t valkey_rdma_batch_add_set(valkey_rdma_engine_t *eng,
                                   const void *key,
                                   uint32_t key_len,
                                   const void *val,
                                   uint32_t val_len) {
+    if (UNLIKELY(!eng || (!key && key_len > 0) || (!val && val_len > 0))) {
+        eng_set_error(eng, "RESP: invalid command arguments");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    static const char set_hdr[] = "*3\r\n$3\r\nSET\r\n";
+    uint64_t total = 13ULL + bulk_encoded_len(key_len) + bulk_encoded_len(val_len);
+    if (LIKELY(total <= MAX_CMD_BYTES)) {
+        uint8_t *dst = try_reserve_tx(eng, total);
+        if (LIKELY(dst != NULL)) {
+            memcpy(dst, set_hdr, 13);
+            uint8_t *p = write_bulk(dst + 13, key, key_len);
+            write_bulk(p, val, val_len);
+            eng->batch_tx_bytes += (uint32_t)total;
+            eng->batch_count++;
+            return VALKEY_RDMA_FFM_OK;
+        }
+    }
     const void *argv[3] = {"SET", key, val};
     uint32_t lens[3] = {3, key_len, val_len};
     return valkey_rdma_batch_add(eng, 3, argv, lens);
@@ -3310,9 +3356,26 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
     return (int32_t)count;
 }
 
+/*
+ * valkey_rdma_batch_ping_exec
+ *      Execute `count` pipelined PINGs with a single upfront TX MR reservation
+ *      when all `14 * count` wire bytes fit contiguously (falling back to
+ *      per-PING batching on wrap/overflow). PING is never session-tracking.
+ */
 int32_t valkey_rdma_batch_ping_exec(valkey_rdma_engine_t *eng, int32_t count) {
     if (UNLIKELY(!eng || count <= 0)) return VALKEY_RDMA_FFM_ERR;
     valkey_rdma_batch_reset(eng);
+    static const char ping_wire[] = "*1\r\n$4\r\nPING\r\n";
+    uint64_t total = (uint64_t)(uint32_t)count * 14ULL;
+    uint8_t *dst = try_reserve_tx(eng, total);
+    if (LIKELY(dst != NULL)) {
+        for (int32_t i = 0; i < count; i++) {
+            memcpy(dst + (size_t)i * 14U, ping_wire, 14);
+        }
+        eng->batch_tx_bytes += (uint32_t)total;
+        eng->batch_count += (uint32_t)count;
+        return valkey_rdma_batch_exec(eng, NULL, 0);
+    }
     for (int32_t i = 0; i < count; i++) {
         int32_t rc = valkey_rdma_batch_add_ping(eng);
         if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;

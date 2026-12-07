@@ -11,6 +11,7 @@
 //! - C-backed Pub/Sub (`PubSub`) and Sentinel master discovery (`Sentinel`)
 
 mod ffi;
+mod util;
 
 pub mod cluster;
 pub mod connection;
@@ -20,7 +21,7 @@ pub mod options;
 pub mod pubsub;
 pub mod value;
 
-pub use cluster::{key_slot, ClusterBatch, ClusterClient};
+pub use cluster::{key_slot, ClusterBatch, ClusterBytes, ClusterClient};
 pub use connection::{
     Batch, Client, Connection, GeoPoint, HScanResult, Metrics, Pool, PooledConnection, ScanResult,
     ZScanResult,
@@ -37,7 +38,7 @@ pub use pubsub::{
     HostPort, MasterReplicaPool, PubSub, PubSubKind, PubSubMessage, Sentinel, SentinelPool,
     SentinelWatcher,
 };
-pub use value::Value;
+pub use value::{ReplyRef, Value};
 
 /// Probe whether `librdmacm.so.1` and `libibverbs.so.1` are available on this host.
 pub fn is_available() -> bool {
@@ -72,5 +73,14 @@ mod tests {
         assert!(def.auto_reconnect);
         let ll = RdmaOptions::low_latency();
         assert!(ll.busy_poll);
+    }
+
+    #[test]
+    fn connection_layout_is_compact() {
+        assert!(
+            std::mem::size_of::<Connection>() <= 32,
+            "Connection grew to {} bytes; keep cold metadata boxed",
+            std::mem::size_of::<Connection>()
+        );
     }
 }

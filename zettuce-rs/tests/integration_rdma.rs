@@ -1841,3 +1841,274 @@ fn server_operational_errors_and_tls_faults() {
 
     let _ = std::fs::remove_dir_all(&cert_dir);
 }
+
+#[test]
+fn zero_copy_and_fast_path_optimizations() {
+    let (_srv, port) = start_fake_resp_server();
+    let opts = RdmaOptions::tcp().io_timeout_ms(2000);
+    let client = Client::with_options("127.0.0.1", port, opts.clone());
+    let mut c = client.connect().unwrap();
+
+    // 1. Zero-copy Connection::get_ref, get_str_ref, get_into, hget_ref, hget_str_ref
+    c.set_bytes(b"zc:bin", b"\x00\xff\xfehello").unwrap();
+    c.set("zc:empty", "").unwrap();
+    c.set("zc:str", "world-zero-copy").unwrap();
+    assert_eq!(c.get_ref(b"zc:bin").unwrap(), Some(b"\x00\xff\xfehello".as_slice()));
+    assert_eq!(c.get_ref(b"zc:empty").unwrap(), Some(b"".as_slice()));
+    assert_eq!(c.get_ref(b"zc:missing").unwrap(), None);
+    assert_eq!(c.get_str_ref("zc:str").unwrap(), Some("world-zero-copy"));
+    assert_eq!(c.get_str_ref("zc:missing").unwrap(), None);
+    assert!(matches!(c.get_str_ref("zc:bin"), Err(Error::InvalidArg(_))));
+
+    let mut reuse_buf = Vec::with_capacity(64);
+    let orig_ptr = reuse_buf.as_ptr();
+    assert!(c.get_into(b"zc:str", &mut reuse_buf).unwrap());
+    assert_eq!(reuse_buf.as_slice(), b"world-zero-copy");
+    assert_eq!(reuse_buf.as_ptr(), orig_ptr, "get_into should reuse capacity");
+    assert!(!c.get_into(b"zc:missing", &mut reuse_buf).unwrap());
+    assert!(reuse_buf.is_empty());
+
+    c.hset("zc:hash", "f1", "v1").unwrap();
+    assert_eq!(c.hget_ref(b"zc:hash", b"f1").unwrap(), Some(b"v1".as_slice()));
+    assert_eq!(c.hget_str_ref("zc:hash", "f1").unwrap(), Some("v1"));
+    assert_eq!(c.hget_ref(b"zc:hash", b"missing").unwrap(), None);
+
+    // WRONGTYPE on get_ref returns Error::Server without disconnecting
+    c.lpush("zc:list", &["item"]).unwrap();
+    assert!(matches!(c.get_ref(b"zc:list"), Err(Error::Server(_))));
+    assert!(c.is_connected());
+    assert_eq!(c.get_str_ref("zc:str").unwrap(), Some("world-zero-copy"));
+
+    // 2. Stack-spill (>16 args) on execute, mset, mget, and Batch::command
+    let big_keys: Vec<String> = (0..22).map(|i| format!("zc:big:{i}")).collect();
+    let big_vals: Vec<String> = (0..22).map(|i| format!("val-{i}")).collect();
+    let pairs: Vec<(&str, &str)> = big_keys
+        .iter()
+        .zip(big_vals.iter())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    c.mset(&pairs).unwrap();
+    let key_refs: Vec<&str> = big_keys.iter().map(String::as_str).collect();
+    let got_mget = c.mget(&key_refs).unwrap();
+    assert_eq!(got_mget.len(), 22);
+    for (i, v) in got_mget.iter().enumerate() {
+        assert_eq!(v.as_deref(), Some(big_vals[i].as_str()));
+    }
+
+    // 3. Batch::execute_for_each (both <=64 stack path and >64 heap spill path) + ReplyRef
+    {
+        let mut b = c.batch().unwrap();
+        b.set_bytes(b"zc:b1", b"one")
+            .unwrap()
+            .get_bytes(b"zc:b1")
+            .unwrap()
+            .get_bytes(b"zc:missing")
+            .unwrap()
+            .command_bytes(&[b"INCR", b"zc:cnt"])
+            .unwrap()
+            .command(&["GET", "zc:list"])
+            .unwrap();
+        let mut seen = Vec::new();
+        let n = b
+            .execute_for_each(|r| {
+                if r.is_nil() {
+                    seen.push("NIL".to_string());
+                } else if let Some(err) = r.as_error() {
+                    seen.push(format!("ERR:{err}"));
+                } else if let Some(i) = r.as_i64() {
+                    seen.push(format!("INT:{i}"));
+                } else if let Some(s) = r.as_str() {
+                    seen.push(format!("STR:{s}"));
+                }
+            })
+            .unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(seen[0], "STR:OK");
+        assert_eq!(seen[1], "STR:one");
+        assert_eq!(seen[2], "NIL");
+        assert_eq!(seen[3], "INT:1");
+        assert!(seen[4].starts_with("ERR:"), "expected WRONGTYPE error, got {}", seen[4]);
+    }
+
+    // Large batch (>64 commands) exercises heap-spill path in both execute and execute_for_each
+    {
+        let mut b = c.batch().unwrap();
+        for i in 0..80 {
+            b.get_bytes(big_keys[i % 22].as_bytes()).unwrap();
+        }
+        let mut count = 0usize;
+        let n = b
+            .execute_for_each(|r| {
+                assert_eq!(r.as_str(), Some(big_vals[count % 22].as_str()));
+                count += 1;
+            })
+            .unwrap();
+        assert_eq!(n, 80);
+        assert_eq!(count, 80);
+    }
+
+    // 4. Cached maybe_in_tx stays accurate when MULTI is sent via Batch::command
+    {
+        let mut b = c.batch().unwrap();
+        b.command(&["MULTI"]).unwrap().set("zc:tx", "42").unwrap();
+        let _ = b.execute().unwrap();
+        assert!(c.in_transaction());
+        let exec_res = c.exec().unwrap();
+        assert_eq!(exec_res.len(), 1);
+        assert!(!c.in_transaction());
+        assert_eq!(c.get_str_ref("zc:tx").unwrap(), Some("42"));
+    }
+
+    // 5. Pool optimizations: zero idle timeout, waiter wakeup under contention, idle eviction
+    let pool_zero_idle = zettuce::Pool::with_timeouts(
+        client.clone(),
+        1,
+        Duration::from_secs(2),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(
+        pool_zero_idle
+            .execute(|conn| Ok(conn.get_str_ref("zc:str")?.map(str::to_owned)))
+            .unwrap()
+            .as_deref(),
+        Some("world-zero-copy")
+    );
+    // Contention test on max_size=1 verifies waiters > 0 wakes blocked thread promptly
+    let p_arc = std::sync::Arc::new(pool_zero_idle);
+    let held = p_arc.get().unwrap();
+    let p_bg = std::sync::Arc::clone(&p_arc);
+    let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        tx_ready.send(()).unwrap();
+        p_bg.execute(|conn| conn.ping()).unwrap();
+    });
+    rx_ready.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    drop(held);
+    waiter.join().unwrap();
+
+    // Idle eviction test: verify the expired connection is actually replaced (fresh commands_total == 1)
+    let pool_short_idle = zettuce::Pool::with_timeouts(
+        client.clone(),
+        1,
+        Duration::from_secs(2),
+        Duration::from_millis(25),
+    )
+    .unwrap();
+    let c1 = pool_short_idle
+        .execute(|conn| {
+            conn.ping()?;
+            conn.ping()?;
+            Ok(conn.metrics()?.commands_total)
+        })
+        .unwrap();
+    assert_eq!(c1, 2);
+    std::thread::sleep(Duration::from_millis(45));
+    let c2 = pool_short_idle
+        .execute(|conn| {
+            conn.ping()?;
+            Ok(conn.metrics()?.commands_total)
+        })
+        .unwrap();
+    assert_eq!(c2, 1, "expired idle connection should have been evicted and replaced");
+
+    // 6. ClusterClient fast C entry points + ClusterBytes + ClusterBatch::execute_for_each
+    let port_s = port.to_string();
+    c.execute(&["FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", &port_s]).unwrap();
+    let cl = ClusterClient::connect_with_options("127.0.0.1", port, opts.clone()).unwrap();
+    cl.set_bytes(b"zc:cl:k", b"cluster-fast").unwrap();
+    cl.set_bytes(b"zc:cl:empty", b"").unwrap();
+    let raw = cl.get_raw(b"zc:cl:k").unwrap().unwrap();
+    assert_eq!(raw.as_slice(), b"cluster-fast");
+    assert_eq!(raw.as_str().unwrap(), "cluster-fast");
+    assert_eq!(&*raw, b"cluster-fast");
+    let raw_empty = cl.get_raw(b"zc:cl:empty").unwrap().unwrap();
+    assert!(raw_empty.is_empty());
+    assert_eq!(raw_empty.as_slice(), b"");
+    assert!(cl.get_raw(b"zc:cl:missing").unwrap().is_none());
+
+    let mut cl_buf = Vec::with_capacity(64);
+    let cl_ptr = cl_buf.as_ptr();
+    assert!(cl.get_into(b"zc:cl:k", &mut cl_buf).unwrap());
+    assert_eq!(cl_buf.as_slice(), b"cluster-fast");
+    assert_eq!(cl_buf.as_ptr(), cl_ptr);
+    assert!(!cl.get_into(b"zc:cl:missing", &mut cl_buf).unwrap());
+    assert!(cl_buf.is_empty());
+
+    assert_eq!(cl.incr_by("zc:cl:num", 5).unwrap(), 5);
+    assert_eq!(cl.incr_by("zc:cl:num", -2).unwrap(), 3);
+    assert_eq!(cl.del("zc:cl:num").unwrap(), 1);
+    assert_eq!(cl.del("zc:cl:num").unwrap(), 0);
+    // WRONGTYPE on fast ClusterClient paths must return Error::Server
+    assert!(matches!(cl.get_raw(b"zc:list"), Err(Error::Server(_))));
+    assert!(matches!(cl.incr_by("zc:cl:k", 1), Err(Error::Server(_))));
+    assert_eq!(
+        cl.execute_bytes(b"zc:cl:k", &[b"GET", b"zc:cl:k"])
+            .unwrap()
+            .as_str(),
+        Some("cluster-fast")
+    );
+
+    // ClusterBatch::execute_for_each (both <=64 and >64)
+    let mut cb = cl.batch().unwrap();
+    cb.get_bytes(b"zc:cl:k")
+        .unwrap()
+        .get_bytes(b"zc:list")
+        .unwrap()
+        .get_bytes(b"zc:cl:missing")
+        .unwrap();
+    let mut cb_seen = Vec::new();
+    let cb_n = cb
+        .execute_for_each(|r| {
+            if r.is_nil() {
+                cb_seen.push("NIL".to_string());
+            } else if r.is_error() {
+                cb_seen.push("ERR".to_string());
+            } else if let Some(s) = r.as_str() {
+                cb_seen.push(format!("STR:{s}"));
+            }
+        })
+        .unwrap();
+    assert_eq!(cb_n, 3);
+    assert_eq!(cb_seen, vec!["STR:cluster-fast", "ERR", "NIL"]);
+
+    for _ in 0..72 {
+        cb.get_bytes(b"zc:cl:k").unwrap();
+    }
+    let mut cb_big = 0usize;
+    assert_eq!(
+        cb.execute_for_each(|r| {
+            assert_eq!(r.as_str(), Some("cluster-fast"));
+            cb_big += 1;
+        })
+        .unwrap(),
+        72
+    );
+    assert_eq!(cb_big, 72);
+
+    // 7. ClientCache::get_with zero-alloc cache hit
+    let cache = zettuce::ClientCache::connect(
+        p_arc,
+        "127.0.0.1",
+        port,
+        opts,
+        zettuce::ClientCacheConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(cache.get_with("zc:str", |s| s.len()).unwrap(), Some(15));
+    assert_eq!(cache.stats().misses, 1);
+    assert_eq!(cache.get_with("zc:str", |s| s.starts_with("world")).unwrap(), Some(true));
+    assert_eq!(cache.stats().hits, 1);
+    // Verify closure runs AFTER releasing the read lock (re-entrant invalidate cannot deadlock)
+    assert_eq!(
+        cache
+            .get_with("zc:str", |s| {
+                cache.invalidate("zc:str");
+                s.len()
+            })
+            .unwrap(),
+        Some(15)
+    );
+    assert_eq!(cache.get_with("zc:missing", |s| s.len()).unwrap(), None);
+}
