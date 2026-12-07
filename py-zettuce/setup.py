@@ -78,7 +78,7 @@ license_files = ["vendor/zettuce-c/LICENSE"] if (HERE / "vendor" / "zettuce-c" /
 
 setup(
     name="py-zettuce",
-    version="0.9.3",
+    version="0.9.4",
     packages=find_packages(),
     ext_modules=[ext],
     license_files=license_files,

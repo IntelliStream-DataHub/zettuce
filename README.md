@@ -108,19 +108,19 @@ Available on [Maven Central](https://central.sonatype.com/artifact/ai.intellistr
 <dependency>
     <groupId>ai.intellistream.zettuce</groupId>
     <artifactId>zettuce-java</artifactId>
-    <version>0.9.3</version>
+    <version>0.9.4</version>
 </dependency>
 ```
 
 ```kotlin
 // Gradle (Kotlin DSL)
-implementation("ai.intellistream.zettuce:zettuce-java:0.9.3")
+implementation("ai.intellistream.zettuce:zettuce-java:0.9.4")
 ```
 
 To restrict Panama FFM native access exclusively to Zettuce (instead of `ALL-UNNAMED`), place `zettuce-java` on the module path (`-p`):
 
 ```bash
-java -p /path/to/zettuce-java-0.9.3.jar --add-modules ai.intellistream.zettuce \
+java -p /path/to/zettuce-java-0.9.4.jar --add-modules ai.intellistream.zettuce \
   --enable-native-access=ai.intellistream.zettuce \
   -cp your-app.jar com.example.Main
 ```

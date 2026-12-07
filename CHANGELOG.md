@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased (1.0.0)
+## 0.9.4 — TLS/mTLS, ReadFrom & Sentinel Failover, Cluster Scaling, ClientCache, Spring/Micronaut & GraalVM 25
 
 ### Major Features
-- **TLS 1.2 / 1.3 & mTLS over TCP + Dynamic Credential Rotation**: Added `TlsOptions` (`FULL`/`CA_ONLY`/`NONE`, SNI & IP SAN verification, client certificates, `dlopen` OpenSSL in C/Rust/Python/Java-FFM + zero-dependency JSSE fallback in Java, refusing cleartext downgrade to RDMA/Unix) and `CredentialsProvider` / `valkey_rdma_cred_cb_t` dynamic credential rotation across standalone, pool, Cluster, Sentinel, and `asyncio`.
+- **TLS 1.2 / 1.3 & mTLS over TCP + Dynamic Credential Rotation**: Added `TlsOptions` (`FULL`/`CA_ONLY`/`NONE`, SNI & IP SAN verification, client certificates, `dlopen` OpenSSL 4.x/3.x/1.1 in C/Rust/Python/Java-FFM + zero-dependency JSSE fallback in Java, refusing cleartext downgrade to RDMA/Unix) and `CredentialsProvider` / `valkey_rdma_cred_cb_t` dynamic credential rotation across standalone, pool, Cluster, Sentinel, and `asyncio`.
 - **Read-from-Replicas & Live Sentinel Failover**: Added `ReadFrom` routing (`MASTER`, `MASTER_PREFERRED`, `REPLICA_PREFERRED`, `REPLICA`, `ANY`, `LOWEST_LATENCY` with EWMA RTT tracking & periodic re-probing) across Cluster (`READONLY`/`READWRITE`), standalone `MasterReplicaPool` (`INFO REPLICATION` discovery), and live `SentinelPool` backed by a native `+switch-master` Pub/Sub + polling watcher.
 - **Cluster Scaling**: Added per-node connection pooling (`connectionsPerNode` 1–16), shard-grouped Cluster pipelining (`cluster.batch()`) with transparent mid-batch `MOVED`/`ASK` retries, cross-slot scatter-gather `mget`/`mset`/`del`, periodic background topology refresh, and pure-Java `JavaClusterBackend` parity.
 - **Built-In Latency Histograms, Tracing SPI & RESP3 Client-Side Caching**: Added zero-dependency fixed-footprint `LatencyHistogram` across Java/Rust/Python, zero-overhead `CommandListener` SPI + `LatencyRecorder` in Java, `valkey_rdma_engine_poll_push` & `valkey_rdma_engine_send_ping`, and `ZettuceClientCache` / `ClientCache` (`CLIENT TRACKING ON BCAST`) with push-safe heartbeats, epoch guards, bounded eviction, and disconnect-flush safety. Also tuned TCP keepalive (`TCP_KEEPIDLE=30s`, `TCP_KEEPINTVL=10s`, `TCP_KEEPCNT=3`) in both the C11 engine and pure-Java fallback.

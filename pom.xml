@@ -6,7 +6,7 @@
 
     <groupId>ai.intellistream.zettuce</groupId>
     <artifactId>zettuce-reactor</artifactId>
-    <version>0.9.3</version>
+    <version>0.9.4</version>
     <packaging>pom</packaging>
 
     <name>Zettuce Multi-Module Java Reactor</name>

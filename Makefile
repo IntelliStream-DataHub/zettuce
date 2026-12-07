@@ -4,6 +4,9 @@ MVN    ?= mvn
 CARGO  ?= cargo
 PYTHON ?= python3
 JAVA   ?= java
+JAVA_VERSION := $(shell sed -n 's:.*<version>\([^<]*\)</version>.*:\1:p' zettuce-java/pom.xml | head -n 1)
+$(if $(JAVA_VERSION),,$(error Failed to extract version from zettuce-java/pom.xml))
+JAVA_JAR     := zettuce-java/target/zettuce-java-$(JAVA_VERSION).jar
 
 .PHONY: all c java rust python test test-harness test-c test-java test-rust test-python test-jepsen test-packaging clean
 
@@ -33,15 +36,15 @@ test-c:
 test-java: java
 	$(PYTHON) scripts/gen_graalvm_metadata.py --check
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
-		-cp zettuce-java/target/zettuce-java-0.9.3.jar:zettuce-java/target/test-classes \
+		-cp $(JAVA_JAR):zettuce-java/target/test-classes \
 		ai.intellistream.zettuce.ZettuceAccuracyTests
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
 		-Dzettuce.disable.rdma=true \
-		-cp zettuce-java/target/zettuce-java-0.9.3.jar:zettuce-java/target/test-classes \
+		-cp $(JAVA_JAR):zettuce-java/target/test-classes \
 		ai.intellistream.zettuce.ZettuceAccuracyTests
 	$(JAVA) --enable-native-access=ALL-UNNAMED \
 		-Dos.name="Mac OS X" \
-		-cp zettuce-java/target/zettuce-java-0.9.3.jar:zettuce-java/target/test-classes \
+		-cp $(JAVA_JAR):zettuce-java/target/test-classes \
 		ai.intellistream.zettuce.ZettuceAccuracyTests
 	$(MVN) -B test -pl zettuce-java,zettuce-observability,zettuce-spring,zettuce-micronaut
 
