@@ -29,6 +29,8 @@ package ai.intellistream.zettuce;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -44,6 +46,131 @@ import java.util.Map;
  */
 public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
+    private static final int LIFECYCLE_CLOSING = 0x8000_0000;
+
+    private static final VarHandle LIFECYCLE_STATE;
+
+    /** Precomputed 256-entry CRC16-CCITT (XMODEM, poly 0x1021) table matching C {@code valkey_rdma_key_slot}. */
+    private static final int[] CRC16_TABLE = new int[256];
+
+    static {
+        try {
+            LIFECYCLE_STATE = MethodHandles.lookup().findVarHandle(ValkeyRdmaClusterClient.class, "lifecycleState", int.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+        for (int i = 0; i < 256; i++) {
+            int crc = i << 8;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = ((crc & 0x8000) != 0) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+            }
+            CRC16_TABLE[i] = crc;
+        }
+    }
+
+    private static final int SCRATCH_INIT_ARG_BYTES = 16384;
+
+    private static final int SCRATCH_MAX_ARG_BYTES = 65536;
+
+    /** Max UTF-16 char count guaranteed to fit in SCRATCH_MAX_ARG_BYTES even at worst-case 3-byte UTF-8. */
+    private static final int SCRATCH_MAX_FAST_CHARS = 16384;
+
+    private static final int SCRATCH_MAX_ARGC = 64;
+
+    private static final int SCRATCH_MAX_BATCH_REPLIES = 256;
+
+    private static final int ASCII_BULK_COPY_THRESHOLD = 64;
+
+    /**
+     * Thread-local off-heap scratch segments backed by an auto-collected {@link Arena#ofAuto()} so hot cluster
+     * commands and shard batches avoid per-call {@link Arena#ofConfined()} and {@code byte[]} allocations.
+     */
+    private static final class ClusterScratch {
+
+        final Arena arena = Arena.ofAuto();
+
+        MemorySegment argBuf = arena.allocate(SCRATCH_INIT_ARG_BYTES, 8L);
+
+        final MemorySegment argvPtrs = arena.allocate(ValueLayout.ADDRESS, SCRATCH_MAX_ARGC);
+
+        final MemorySegment argvLens = arena.allocate(ValueLayout.JAVA_INT, SCRATCH_MAX_ARGC);
+
+        final MemorySegment replySlot = arena.allocate(RdmaEngineNative.REPLY_SIZE, 8L);
+
+        final MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
+
+        final MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+
+        final MemorySegment outLong = arena.allocate(ValueLayout.JAVA_LONG);
+
+        MemorySegment batchReplyBuf;
+
+        int batchReplyCap;
+
+        boolean inUse;
+
+        void ensureArgCapacity(long needed) {
+            if (argBuf.byteSize() < needed) {
+                long ncap = Math.min(SCRATCH_MAX_ARG_BYTES, Math.max(needed, argBuf.byteSize() * 2L));
+                argBuf = arena.allocate(ncap, 8L);
+            }
+        }
+
+        MemorySegment ensureBatchReplyBuf(int count) {
+            if (batchReplyBuf == null || batchReplyCap < count) {
+                int ncap = Math.min(SCRATCH_MAX_BATCH_REPLIES, Math.max(64, Math.max(count, batchReplyCap * 2)));
+                batchReplyBuf = arena.allocate(RdmaEngineNative.REPLY_SIZE * ncap, 8L);
+                batchReplyCap = ncap;
+            }
+            return batchReplyBuf;
+        }
+
+        int writeArgString(long offset, String s) {
+            int len = s.length();
+            if (len == 0) {
+                return 0;
+            }
+            if (len <= ASCII_BULK_COPY_THRESHOLD) {
+                for (int i = 0; i < len; i++) {
+                    char ch = s.charAt(i);
+                    if (ch >= 0x80) {
+                        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+                        MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
+                        return bytes.length;
+                    }
+                    argBuf.set(ValueLayout.JAVA_BYTE, offset + i, (byte) ch);
+                }
+                return len;
+            }
+            if (RdmaRespCodec.isAscii(s)) {
+                byte[] bytes = s.getBytes(StandardCharsets.ISO_8859_1);
+                MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
+                return bytes.length;
+            }
+            byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+            MemorySegment.copy(bytes, 0, argBuf, ValueLayout.JAVA_BYTE, offset, bytes.length);
+            return bytes.length;
+        }
+    }
+
+    private static final ThreadLocal<ClusterScratch> SCRATCH = ThreadLocal.withInitial(ClusterScratch::new);
+
+    /**
+     * Return the calling platform thread's reusable off-heap scratch, or {@code null} for virtual threads
+     * (so short-lived Loom virtual threads never allocate 16+ KiB of GC-reclaimed {@code Arena.ofAuto()} memory).
+     */
+    private static ClusterScratch borrowScratchIfPlatform() {
+        if (Thread.currentThread().isVirtual()) {
+            return null;
+        }
+        ClusterScratch s = SCRATCH.get();
+        if (s.inUse) {
+            return null;
+        }
+        s.inUse = true;
+        return s;
+    }
+
     private final Object lifecycleLock = new Object();
 
     private final JavaClusterBackend javaBackend;
@@ -54,13 +181,11 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
 
     private final int seedPort;
 
-    private MemorySegment clusterHandle;
+    private volatile MemorySegment clusterHandle;
 
     private Arena upcallArena;
 
-    private int inFlight;
-
-    private boolean closing;
+    private volatile int lifecycleState;
 
     private boolean destroyed;
 
@@ -112,22 +237,31 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     }
 
     /**
-     * Compute the Valkey Cluster hash slot (0..16383) via C CRC16-CCITT (or pure-Java fallback when native library is
-     * unavailable), respecting {@code {hash-tag}}.
+     * Compute the Valkey Cluster hash slot (0..16383) using CRC16-CCITT (XMODEM, poly 0x1021), respecting
+     * {@code {hash-tag}}. Pure zero-allocation fast path for ASCII keys, identical to C {@code valkey_rdma_key_slot}.
      */
     public static int keySlot(String key) {
         Preconditions.notNull(key, "Key must not be null");
-        byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
-        if (!RdmaNative.isNativeAvailable()) {
-            return keySlotJava(bytes);
-        }
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment seg = a.allocate(Math.max(1, bytes.length));
-            if (bytes.length > 0) {
-                MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, bytes.length);
+        int len = key.length();
+        int start = 0;
+        int end = len;
+        int open = key.indexOf('{');
+        if (open >= 0) {
+            int close = key.indexOf('}', open + 1);
+            if (close > open + 1) {
+                start = open + 1;
+                end = close;
             }
-            return RdmaEngineNative.keySlot(seg, bytes.length);
         }
+        int crc = 0;
+        for (int i = start; i < end; i++) {
+            char ch = key.charAt(i);
+            if (ch >= 0x80) {
+                return keySlotJava(key.getBytes(StandardCharsets.UTF_8));
+            }
+            crc = ((crc << 8) ^ CRC16_TABLE[((crc >>> 8) ^ ch) & 0xFF]) & 0xFFFF;
+        }
+        return crc & 0x3FFF;
     }
 
     static int keySlotJava(byte[] key) {
@@ -149,14 +283,7 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
         }
         int crc = 0;
         for (int i = start; i < end; i++) {
-            crc ^= (key[i] & 0xFF) << 8;
-            for (int bit = 0; bit < 8; bit++) {
-                if ((crc & 0x8000) != 0) {
-                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
-                } else {
-                    crc = (crc << 1) & 0xFFFF;
-                }
-            }
+            crc = ((crc << 8) ^ CRC16_TABLE[((crc >>> 8) ^ (key[i] & 0xFF)) & 0xFF]) & 0xFFFF;
         }
         return crc & 0x3FFF;
     }
@@ -368,72 +495,127 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             if (cBatch.equals(MemorySegment.NULL)) {
                 throw new RdmaException("Cluster batch create failed: " + RdmaEngineNative.clusterLastError(h));
             }
-            try (Arena a = Arena.ofConfined()) {
-                for (ValkeyRdmaClusterBatch.QueuedCommand q : commands) {
-                    byte[] rkBytes = q.routingKey() != null ? q.routingKey().getBytes(StandardCharsets.UTF_8) : null;
+            ClusterScratch s = borrowScratchIfPlatform();
+            boolean useScratch = (s != null);
+            try {
+                int n = commands.size();
+                for (int ci = 0; ci < n; ci++) {
+                    ValkeyRdmaClusterBatch.QueuedCommand q = commands.get(ci);
+                    String rk = q.routingKey();
                     String[] args = q.args();
-                    byte[][] argBytes = new byte[args.length][];
-                    long totalBytes = rkBytes != null ? rkBytes.length : 0L;
+                    boolean rkMatchesArg1 = (rk != null && args.length > 1 && rk == args[1]);
+                    long totalChars = (rk != null && !rkMatchesArg1) ? rk.length() : 0L;
                     for (int i = 0; i < args.length; i++) {
-                        argBytes[i] = args[i].getBytes(StandardCharsets.UTF_8);
-                        totalBytes += argBytes[i].length;
+                        totalChars += args[i].length();
                     }
-                    MemorySegment buf = a.allocate(Math.max(1L, totalBytes));
-                    MemorySegment argvPtrs = a.allocate(ValueLayout.ADDRESS, args.length);
-                    MemorySegment argvLens = a.allocate(ValueLayout.JAVA_INT, args.length);
-                    long off = 0L;
-                    MemorySegment rkSeg = MemorySegment.NULL;
-                    int rkLen = 0;
-                    if (rkBytes != null && rkBytes.length > 0) {
-                        MemorySegment.copy(rkBytes, 0, buf, ValueLayout.JAVA_BYTE, 0L, rkBytes.length);
-                        rkSeg = buf.asSlice(0L, rkBytes.length);
-                        rkLen = rkBytes.length;
-                        off = rkBytes.length;
-                    }
-                    for (int i = 0; i < args.length; i++) {
-                        byte[] b = argBytes[i];
-                        if (b.length > 0) {
-                            MemorySegment.copy(b, 0, buf, ValueLayout.JAVA_BYTE, off, b.length);
+                    int arc;
+                    if (useScratch && args.length <= SCRATCH_MAX_ARGC && totalChars <= SCRATCH_MAX_FAST_CHARS) {
+                        s.ensureArgCapacity(Math.max(1L, totalChars * 3L));
+                        MemorySegment buf = s.argBuf;
+                        long off = 0L;
+                        MemorySegment rkSeg = MemorySegment.NULL;
+                        int rkLen = 0;
+                        if (rk != null && !rkMatchesArg1 && !rk.isEmpty()) {
+                            rkLen = s.writeArgString(0L, rk);
+                            rkSeg = buf.asSlice(0L, rkLen);
+                            off = rkLen;
                         }
-                        argvPtrs.setAtIndex(ValueLayout.ADDRESS, i, b.length > 0 ? buf.asSlice(off, b.length) : buf.asSlice(0L, 0L));
-                        argvLens.setAtIndex(ValueLayout.JAVA_INT, i, b.length);
-                        off += b.length;
+                        for (int i = 0; i < args.length; i++) {
+                            int len = s.writeArgString(off, args[i]);
+                            MemorySegment slice = len > 0 ? buf.asSlice(off, len) : buf.asSlice(0L, 0L);
+                            s.argvPtrs.setAtIndex(ValueLayout.ADDRESS, i, slice);
+                            s.argvLens.setAtIndex(ValueLayout.JAVA_INT, i, len);
+                            if (rkMatchesArg1 && i == 1 && len > 0) {
+                                rkSeg = slice;
+                                rkLen = len;
+                            }
+                            off += len;
+                        }
+                        arc = RdmaEngineNative.clusterBatchAdd(cBatch, rkSeg, rkLen, args.length, s.argvPtrs, s.argvLens);
+                    } else {
+                        arc = addBatchCommandConfined(cBatch, rk, args);
                     }
-                    int arc = RdmaEngineNative.clusterBatchAdd(cBatch, rkSeg, rkLen, args.length, argvPtrs, argvLens);
                     if (arc != RdmaNative.OK) {
                         throw new RdmaException("Cluster batch add failed: " + RdmaEngineNative.clusterLastError(h));
                     }
                 }
-                int n = commands.size();
-                MemorySegment outReplies = a.allocate(RdmaEngineNative.REPLY_SIZE * n, 8L);
-                int got = RdmaEngineNative.clusterBatchExec(cBatch, outReplies, n);
-                if (got < 0) {
-                    throw new RdmaException("Cluster batch exec failed: " + RdmaEngineNative.clusterLastError(h));
+                if (useScratch && n <= SCRATCH_MAX_BATCH_REPLIES) {
+                    MemorySegment outReplies = s.ensureBatchReplyBuf(n);
+                    return execAndDecodeClusterBatch(h, cBatch, outReplies, n);
                 }
-                try {
-                    List<Object> results = new ArrayList<>(got);
-                    for (int i = 0; i < got; i++) {
-                        long off = (long) i * RdmaEngineNative.REPLY_SIZE;
-                        int type = outReplies.get(ValueLayout.JAVA_INT, off + RdmaEngineNative.REPLY_OFF_TYPE);
-                        if (type == RdmaEngineNative.REPLY_ERROR) {
-                            long errCode = outReplies.get(ValueLayout.JAVA_LONG, off + RdmaEngineNative.REPLY_OFF_INT);
-                            int len = outReplies.get(ValueLayout.JAVA_INT, off + RdmaEngineNative.REPLY_OFF_LEN);
-                            MemorySegment ptr = outReplies.get(ValueLayout.ADDRESS, off + RdmaEngineNative.REPLY_OFF_PTR);
-                            String msg = RdmaEngineNative.readString(ptr, len);
-                            results.add(errCode < 0L ? new RdmaException(msg) : new ValkeyCommandException(msg));
-                        } else {
-                            results.add(RdmaEngineNative.decodeReply(outReplies, off, false));
-                        }
-                    }
-                    return results;
-                } finally {
-                    RdmaEngineNative.clusterBatchFreeReplies(outReplies, got);
+                try (Arena a = Arena.ofConfined()) {
+                    MemorySegment outReplies = a.allocate(RdmaEngineNative.REPLY_SIZE * n, 8L);
+                    return execAndDecodeClusterBatch(h, cBatch, outReplies, n);
                 }
             } finally {
+                if (useScratch) {
+                    s.inUse = false;
+                }
                 RdmaEngineNative.clusterBatchFree(cBatch);
             }
         } finally {
             endCall();
+        }
+    }
+
+    private static int addBatchCommandConfined(MemorySegment cBatch, String rk, String[] args) {
+        try (Arena a = Arena.ofConfined()) {
+            byte[] rkBytes = rk != null ? rk.getBytes(StandardCharsets.UTF_8) : null;
+            byte[][] argBytes = new byte[args.length][];
+            long totalBytes = rkBytes != null ? rkBytes.length : 0L;
+            for (int i = 0; i < args.length; i++) {
+                argBytes[i] = args[i].getBytes(StandardCharsets.UTF_8);
+                totalBytes += argBytes[i].length;
+            }
+            MemorySegment buf = a.allocate(Math.max(1L, totalBytes));
+            MemorySegment argvPtrs = a.allocate(ValueLayout.ADDRESS, args.length);
+            MemorySegment argvLens = a.allocate(ValueLayout.JAVA_INT, args.length);
+            long off = 0L;
+            MemorySegment rkSeg = MemorySegment.NULL;
+            int rkLen = 0;
+            if (rkBytes != null && rkBytes.length > 0) {
+                MemorySegment.copy(rkBytes, 0, buf, ValueLayout.JAVA_BYTE, 0L, rkBytes.length);
+                rkSeg = buf.asSlice(0L, rkBytes.length);
+                rkLen = rkBytes.length;
+                off = rkBytes.length;
+            }
+            for (int i = 0; i < args.length; i++) {
+                byte[] b = argBytes[i];
+                if (b.length > 0) {
+                    MemorySegment.copy(b, 0, buf, ValueLayout.JAVA_BYTE, off, b.length);
+                }
+                argvPtrs.setAtIndex(ValueLayout.ADDRESS, i, b.length > 0 ? buf.asSlice(off, b.length) : buf.asSlice(0L, 0L));
+                argvLens.setAtIndex(ValueLayout.JAVA_INT, i, b.length);
+                off += b.length;
+            }
+            return RdmaEngineNative.clusterBatchAdd(cBatch, rkSeg, rkLen, args.length, argvPtrs, argvLens);
+        }
+    }
+
+    private static List<Object> execAndDecodeClusterBatch(MemorySegment h, MemorySegment cBatch, MemorySegment outReplies,
+            int n) {
+        int got = RdmaEngineNative.clusterBatchExec(cBatch, outReplies, n);
+        if (got < 0) {
+            throw new RdmaException("Cluster batch exec failed: " + RdmaEngineNative.clusterLastError(h));
+        }
+        try {
+            List<Object> results = new ArrayList<>(got);
+            for (int i = 0; i < got; i++) {
+                long off = (long) i * RdmaEngineNative.REPLY_SIZE;
+                int type = outReplies.get(ValueLayout.JAVA_INT, off + RdmaEngineNative.REPLY_OFF_TYPE);
+                if (type == RdmaEngineNative.REPLY_ERROR) {
+                    long errCode = outReplies.get(ValueLayout.JAVA_LONG, off + RdmaEngineNative.REPLY_OFF_INT);
+                    int len = outReplies.get(ValueLayout.JAVA_INT, off + RdmaEngineNative.REPLY_OFF_LEN);
+                    MemorySegment ptr = outReplies.get(ValueLayout.ADDRESS, off + RdmaEngineNative.REPLY_OFF_PTR);
+                    String msg = RdmaEngineNative.readString(ptr, len);
+                    results.add(errCode < 0L ? new RdmaException(msg) : new ValkeyCommandException(msg));
+                } else {
+                    results.add(RdmaEngineNative.decodeReply(outReplies, off, false));
+                }
+            }
+            return results;
+        } finally {
+            RdmaEngineNative.clusterBatchFreeReplies(outReplies, got);
         }
     }
 
@@ -490,28 +672,52 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             return v != null ? v.toString() : null;
         }
         MemorySegment h = beginCall();
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment replySlot = execIntoReply(a, h, key, new String[] { "GET", key }, "Cluster GET failed");
-            try {
-                int type = replySlot.get(ValueLayout.JAVA_INT, RdmaEngineNative.REPLY_OFF_TYPE);
-                if (type == RdmaEngineNative.REPLY_NIL) {
-                    return null;
+        try {
+            ClusterScratch s = (key.length() <= SCRATCH_MAX_FAST_CHARS) ? borrowScratchIfPlatform() : null;
+            if (s != null) {
+                try {
+                    s.ensureArgCapacity(Math.max(1L, key.length() * 3L));
+                    int klen = s.writeArgString(0L, key);
+                    int rc = RdmaEngineNative.clusterGet(h, s.argBuf, klen, s.outPtr, s.outLen);
+                    return finishClusterGet(h, rc, s.outPtr, s.outLen);
+                } finally {
+                    s.inUse = false;
                 }
-                if (type == RdmaEngineNative.REPLY_ERROR) {
-                    throw new ValkeyCommandException(RdmaEngineNative.readReplyError(replySlot));
+            }
+            try (Arena a = Arena.ofConfined()) {
+                byte[] kb = key.getBytes(StandardCharsets.UTF_8);
+                MemorySegment kseg = a.allocate(Math.max(1L, kb.length));
+                if (kb.length > 0) {
+                    MemorySegment.copy(kb, 0, kseg, ValueLayout.JAVA_BYTE, 0L, kb.length);
                 }
-                if (type != RdmaEngineNative.REPLY_STRING) {
-                    throw new RdmaException("Cluster GET failed: unexpected reply type " + type);
-                }
-                int len = replySlot.get(ValueLayout.JAVA_INT, RdmaEngineNative.REPLY_OFF_LEN);
-                MemorySegment ptr = replySlot.get(ValueLayout.ADDRESS, RdmaEngineNative.REPLY_OFF_PTR);
-                return RdmaEngineNative.readString(ptr, len);
-            } finally {
-                RdmaEngineNative.replyFree(replySlot);
+                MemorySegment outPtr = a.allocate(ValueLayout.ADDRESS);
+                MemorySegment outLen = a.allocate(ValueLayout.JAVA_INT);
+                int rc = RdmaEngineNative.clusterGet(h, kseg, kb.length, outPtr, outLen);
+                return finishClusterGet(h, rc, outPtr, outLen);
             }
         } finally {
             endCall();
         }
+    }
+
+    private static String finishClusterGet(MemorySegment h, int rc, MemorySegment outPtr, MemorySegment outLen) {
+        if (rc == 0) {
+            return null;
+        }
+        if (rc == 1) {
+            MemorySegment ptr = outPtr.get(ValueLayout.ADDRESS, 0L);
+            int len = outLen.get(ValueLayout.JAVA_INT, 0L);
+            try {
+                return RdmaEngineNative.readString(ptr, len);
+            } finally {
+                RdmaEngineNative.bufferFree(ptr);
+            }
+        }
+        String err = RdmaEngineNative.clusterLastError(h);
+        if (rc == RdmaNative.SERVER_ERR) {
+            throw new ValkeyCommandException(err);
+        }
+        throw new RdmaException("Cluster GET failed: " + err);
     }
 
     public String set(String key, String value) {
@@ -543,41 +749,74 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     }
 
     private boolean setCore(String key, String value, long pxMs, int setFlags) {
-        List<String> cmd = new ArrayList<>(6);
-        cmd.add("SET");
-        cmd.add(key);
-        cmd.add(value);
-        if (pxMs > 0) {
-            cmd.add("PX");
-            cmd.add(Long.toString(pxMs));
-        }
-        if (setFlags == RdmaEngineNative.SET_FLAG_NX) {
-            cmd.add("NX");
-        } else if (setFlags == RdmaEngineNative.SET_FLAG_XX) {
-            cmd.add("XX");
-        }
         if (javaBackend != null) {
+            List<String> cmd = new ArrayList<>(6);
+            cmd.add("SET");
+            cmd.add(key);
+            cmd.add(value);
+            if (pxMs > 0) {
+                cmd.add("PX");
+                cmd.add(Long.toString(pxMs));
+            }
+            if (setFlags == RdmaEngineNative.SET_FLAG_NX) {
+                cmd.add("NX");
+            } else if (setFlags == RdmaEngineNative.SET_FLAG_XX) {
+                cmd.add("XX");
+            }
             Object v = javaBackend.execute(key, cmd.toArray(new String[0]));
             return v != null;
         }
         MemorySegment h = beginCall();
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment replySlot = execIntoReply(a, h, key, cmd.toArray(new String[0]), "Cluster SET failed");
-            try {
-                int type = replySlot.get(ValueLayout.JAVA_INT, RdmaEngineNative.REPLY_OFF_TYPE);
-                if (type == RdmaEngineNative.REPLY_NIL) {
-                    return false;
+        try {
+            long totalChars = (long) key.length() + (long) value.length();
+            ClusterScratch s = (totalChars <= SCRATCH_MAX_FAST_CHARS) ? borrowScratchIfPlatform() : null;
+            if (s != null) {
+                try {
+                    s.ensureArgCapacity(Math.max(1L, totalChars * 3L));
+                    int klen = s.writeArgString(0L, key);
+                    int vlen = s.writeArgString(klen, value);
+                    MemorySegment vseg = vlen > 0 ? s.argBuf.asSlice(klen, vlen) : s.argBuf.asSlice(0L, 0L);
+                    int rc = RdmaEngineNative.clusterSet(h, s.argBuf, klen, vseg, vlen, pxMs, setFlags);
+                    return finishClusterSet(h, rc);
+                } finally {
+                    s.inUse = false;
                 }
-                if (type == RdmaEngineNative.REPLY_ERROR) {
-                    throw new ValkeyCommandException(RdmaEngineNative.readReplyError(replySlot));
+            }
+            try (Arena a = Arena.ofConfined()) {
+                byte[] kb = key.getBytes(StandardCharsets.UTF_8);
+                byte[] vb = value.getBytes(StandardCharsets.UTF_8);
+                long totalBytes = (long) kb.length + (long) vb.length;
+                if (totalBytes > ValkeyRdmaConnection.MAX_ARG_BUF_BYTES) {
+                    throw new IllegalArgumentException("Cluster SET arguments exceed maximum allowed size");
                 }
-                return true;
-            } finally {
-                RdmaEngineNative.replyFree(replySlot);
+                MemorySegment buf = a.allocate(Math.max(1L, totalBytes));
+                if (kb.length > 0) {
+                    MemorySegment.copy(kb, 0, buf, ValueLayout.JAVA_BYTE, 0L, kb.length);
+                }
+                if (vb.length > 0) {
+                    MemorySegment.copy(vb, 0, buf, ValueLayout.JAVA_BYTE, kb.length, vb.length);
+                }
+                MemorySegment vseg = vb.length > 0 ? buf.asSlice(kb.length, vb.length) : buf.asSlice(0L, 0L);
+                int rc = RdmaEngineNative.clusterSet(h, buf, kb.length, vseg, vb.length, pxMs, setFlags);
+                return finishClusterSet(h, rc);
             }
         } finally {
             endCall();
         }
+    }
+
+    private static boolean finishClusterSet(MemorySegment h, int rc) {
+        if (rc == 1) {
+            return true;
+        }
+        if (rc == 0) {
+            return false;
+        }
+        String err = RdmaEngineNative.clusterLastError(h);
+        if (rc == RdmaNative.SERVER_ERR) {
+            throw new ValkeyCommandException(err);
+        }
+        throw new RdmaException("Cluster SET failed: " + err);
     }
 
     public long del(String key) {
@@ -606,20 +845,41 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             return v instanceof Number n ? n.longValue() : 0L;
         }
         MemorySegment h = beginCall();
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment replySlot = execIntoReply(a, h, key, new String[] { "DEL", key }, "Cluster DEL failed");
-            try {
-                int type = replySlot.get(ValueLayout.JAVA_INT, RdmaEngineNative.REPLY_OFF_TYPE);
-                if (type == RdmaEngineNative.REPLY_ERROR) {
-                    throw new ValkeyCommandException(RdmaEngineNative.readReplyError(replySlot));
+        try {
+            ClusterScratch s = (key.length() <= SCRATCH_MAX_FAST_CHARS) ? borrowScratchIfPlatform() : null;
+            if (s != null) {
+                try {
+                    s.ensureArgCapacity(Math.max(1L, key.length() * 3L));
+                    int klen = s.writeArgString(0L, key);
+                    int rc = RdmaEngineNative.clusterDel(h, s.argBuf, klen);
+                    return finishClusterDel(h, rc);
+                } finally {
+                    s.inUse = false;
                 }
-                return replySlot.get(ValueLayout.JAVA_LONG, RdmaEngineNative.REPLY_OFF_INT);
-            } finally {
-                RdmaEngineNative.replyFree(replySlot);
+            }
+            try (Arena a = Arena.ofConfined()) {
+                byte[] kb = key.getBytes(StandardCharsets.UTF_8);
+                MemorySegment kseg = a.allocate(Math.max(1L, kb.length));
+                if (kb.length > 0) {
+                    MemorySegment.copy(kb, 0, kseg, ValueLayout.JAVA_BYTE, 0L, kb.length);
+                }
+                int rc = RdmaEngineNative.clusterDel(h, kseg, kb.length);
+                return finishClusterDel(h, rc);
             }
         } finally {
             endCall();
         }
+    }
+
+    private static long finishClusterDel(MemorySegment h, int rc) {
+        if (rc >= 0) {
+            return rc;
+        }
+        String err = RdmaEngineNative.clusterLastError(h);
+        if (rc == RdmaNative.SERVER_ERR) {
+            throw new ValkeyCommandException(err);
+        }
+        throw new RdmaException("Cluster DEL failed: " + err);
     }
 
     public long incrBy(String key, long delta) {
@@ -648,21 +908,42 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             return v instanceof Number n ? n.longValue() : 0L;
         }
         MemorySegment h = beginCall();
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment replySlot = execIntoReply(a, h, key, new String[] { "INCRBY", key, Long.toString(delta) },
-                    "Cluster INCRBY failed");
-            try {
-                int type = replySlot.get(ValueLayout.JAVA_INT, RdmaEngineNative.REPLY_OFF_TYPE);
-                if (type == RdmaEngineNative.REPLY_ERROR) {
-                    throw new ValkeyCommandException(RdmaEngineNative.readReplyError(replySlot));
+        try {
+            ClusterScratch s = (key.length() <= SCRATCH_MAX_FAST_CHARS) ? borrowScratchIfPlatform() : null;
+            if (s != null) {
+                try {
+                    s.ensureArgCapacity(Math.max(1L, key.length() * 3L));
+                    int klen = s.writeArgString(0L, key);
+                    int rc = RdmaEngineNative.clusterIncrBy(h, s.argBuf, klen, delta, s.outLong);
+                    return finishClusterIncrBy(h, rc, s.outLong);
+                } finally {
+                    s.inUse = false;
                 }
-                return replySlot.get(ValueLayout.JAVA_LONG, RdmaEngineNative.REPLY_OFF_INT);
-            } finally {
-                RdmaEngineNative.replyFree(replySlot);
+            }
+            try (Arena a = Arena.ofConfined()) {
+                byte[] kb = key.getBytes(StandardCharsets.UTF_8);
+                MemorySegment kseg = a.allocate(Math.max(1L, kb.length));
+                if (kb.length > 0) {
+                    MemorySegment.copy(kb, 0, kseg, ValueLayout.JAVA_BYTE, 0L, kb.length);
+                }
+                MemorySegment outVal = a.allocate(ValueLayout.JAVA_LONG);
+                int rc = RdmaEngineNative.clusterIncrBy(h, kseg, kb.length, delta, outVal);
+                return finishClusterIncrBy(h, rc, outVal);
             }
         } finally {
             endCall();
         }
+    }
+
+    private static long finishClusterIncrBy(MemorySegment h, int rc, MemorySegment outVal) {
+        if (rc == RdmaNative.OK) {
+            return outVal.get(ValueLayout.JAVA_LONG, 0L);
+        }
+        String err = RdmaEngineNative.clusterLastError(h);
+        if (rc == RdmaNative.SERVER_ERR) {
+            throw new ValkeyCommandException(err);
+        }
+        throw new RdmaException("Cluster INCRBY failed: " + err);
     }
 
     public Object execute(String routingKey, String... args) {
@@ -691,12 +972,57 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             return javaBackend.execute(routingKey, args);
         }
         MemorySegment h = beginCall();
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment replySlot = execIntoReply(a, h, routingKey, args, "Cluster exec failed");
-            try {
-                return RdmaEngineNative.decodeReply(replySlot, 0L, false);
-            } finally {
-                RdmaEngineNative.replyFree(replySlot);
+        try {
+            long totalChars = routingKey != null ? routingKey.length() : 0L;
+            for (int i = 0; i < args.length; i++) {
+                Preconditions.notNull(args[i], "Command argument must not be null");
+                totalChars += args[i].length();
+            }
+            ClusterScratch s = (args.length <= SCRATCH_MAX_ARGC && totalChars <= SCRATCH_MAX_FAST_CHARS)
+                    ? borrowScratchIfPlatform()
+                    : null;
+            if (s != null) {
+                try {
+                    s.ensureArgCapacity(Math.max(1L, totalChars * 3L));
+                    MemorySegment buf = s.argBuf;
+                    long off = 0L;
+                    MemorySegment rkSeg = MemorySegment.NULL;
+                    int rkLen = 0;
+                    if (routingKey != null && !routingKey.isEmpty()) {
+                        rkLen = s.writeArgString(0L, routingKey);
+                        rkSeg = buf.asSlice(0L, rkLen);
+                        off = rkLen;
+                    }
+                    for (int i = 0; i < args.length; i++) {
+                        int len = s.writeArgString(off, args[i]);
+                        s.argvPtrs.setAtIndex(ValueLayout.ADDRESS, i, len > 0 ? buf.asSlice(off, len) : buf.asSlice(0L, 0L));
+                        s.argvLens.setAtIndex(ValueLayout.JAVA_INT, i, len);
+                        off += len;
+                    }
+                    int rc = RdmaEngineNative.clusterExec(h, rkSeg, rkLen, args.length, s.argvPtrs, s.argvLens, s.replySlot);
+                    try {
+                        if (rc != RdmaNative.OK) {
+                            String msg = RdmaEngineNative.readReplyError(s.replySlot);
+                            if (msg == null || msg.isEmpty()) {
+                                msg = RdmaEngineNative.clusterLastError(h);
+                            }
+                            throw new RdmaException("Cluster exec failed: " + msg);
+                        }
+                        return RdmaEngineNative.decodeReply(s.replySlot, 0L, false);
+                    } finally {
+                        RdmaEngineNative.replyFree(s.replySlot);
+                    }
+                } finally {
+                    s.inUse = false;
+                }
+            }
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment replySlot = execIntoReply(a, h, routingKey, args, "Cluster exec failed");
+                try {
+                    return RdmaEngineNative.decodeReply(replySlot, 0L, false);
+                } finally {
+                    RdmaEngineNative.replyFree(replySlot);
+                }
             }
         } finally {
             endCall();
@@ -758,27 +1084,41 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
     }
 
     private MemorySegment beginCall() {
-        synchronized (lifecycleLock) {
-            if (closing || destroyed || clusterHandle == null) {
+        for (;;) {
+            int s = lifecycleState;
+            if (s < 0) {
                 throw new RdmaException("ValkeyRdmaClusterClient is closed");
             }
-            inFlight++;
-            return clusterHandle;
+            if (LIFECYCLE_STATE.compareAndSet(this, s, s + 1)) {
+                MemorySegment h = clusterHandle;
+                if (h == null) {
+                    endCall();
+                    throw new RdmaException("ValkeyRdmaClusterClient is closed");
+                }
+                return h;
+            }
         }
     }
 
     private void endCall() {
-        MemorySegment toClose = null;
-        Arena arenaToClose = null;
+        int after = ((int) LIFECYCLE_STATE.getAndAdd(this, -1)) - 1;
+        if (after == LIFECYCLE_CLOSING) {
+            finalizeDestroy();
+        }
+    }
+
+    private void finalizeDestroy() {
+        MemorySegment toClose;
+        Arena arenaToClose;
         synchronized (lifecycleLock) {
-            inFlight--;
-            if (closing && inFlight == 0 && !destroyed) {
-                destroyed = true;
-                toClose = clusterHandle;
-                clusterHandle = null;
-                arenaToClose = upcallArena;
-                upcallArena = null;
+            if (destroyed) {
+                return;
             }
+            destroyed = true;
+            toClose = clusterHandle;
+            clusterHandle = null;
+            arenaToClose = upcallArena;
+            upcallArena = null;
         }
         if (toClose != null) {
             RdmaEngineNative.clusterClose(toClose);
@@ -794,29 +1134,19 @@ public final class ValkeyRdmaClusterClient implements AutoCloseable {
             javaBackend.close();
             return;
         }
-        MemorySegment toClose = null;
-        Arena arenaToClose = null;
-        synchronized (lifecycleLock) {
-            if (closing) {
-                return;
-            }
-            closing = true;
-            if (inFlight == 0 && !destroyed) {
-                destroyed = true;
-                toClose = clusterHandle;
-                clusterHandle = null;
-                arenaToClose = upcallArena;
-                upcallArena = null;
-            } else if (!destroyed && clusterHandle != null) {
-                /* Interrupt while holding lifecycleLock so endCall() cannot free clusterHandle concurrently. */
-                RdmaEngineNative.clusterInterrupt(clusterHandle);
-            }
+        int prev = (int) LIFECYCLE_STATE.getAndBitwiseOr(this, LIFECYCLE_CLOSING);
+        if (prev < 0) {
+            return;
         }
-        if (toClose != null) {
-            RdmaEngineNative.clusterClose(toClose);
-        }
-        if (arenaToClose != null) {
-            arenaToClose.close();
+        if (prev == 0) {
+            finalizeDestroy();
+        } else {
+            /* Interrupt while holding lifecycleLock so finalizeDestroy() cannot free clusterHandle concurrently. */
+            synchronized (lifecycleLock) {
+                if (!destroyed && clusterHandle != null) {
+                    RdmaEngineNative.clusterInterrupt(clusterHandle);
+                }
+            }
         }
     }
 

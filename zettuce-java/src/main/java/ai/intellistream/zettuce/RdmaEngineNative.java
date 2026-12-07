@@ -371,7 +371,7 @@ public final class RdmaEngineNative {
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_ENG_IS_TLS = bind(linker, lookup, "valkey_rdma_engine_is_tls",
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
         MH_ENG_SET_CRED_CB = bind(linker, lookup, "valkey_rdma_engine_set_cred_cb",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         MH_ENG_REPLAY_SESSION = bind(linker, lookup, "valkey_rdma_engine_replay_session",
@@ -477,11 +477,11 @@ public final class RdmaEngineNative {
         MH_CLUSTER_SET_READ_FROM = bind(linker, lookup, "valkey_rdma_cluster_set_read_from",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CLUSTER_GET_READ_FROM = bind(linker, lookup, "valkey_rdma_cluster_get_read_from",
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
         MH_CLUSTER_SET_CONNS_PER_NODE = bind(linker, lookup, "valkey_rdma_cluster_set_connections_per_node",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CLUSTER_GET_CONNS_PER_NODE = bind(linker, lookup, "valkey_rdma_cluster_get_connections_per_node",
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
         MH_CLUSTER_SET_TOPO_REFRESH_MS = bind(linker, lookup, "valkey_rdma_cluster_set_topology_refresh_ms",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         MH_CLUSTER_BATCH_CREATE = bind(linker, lookup, "valkey_rdma_cluster_batch_create",
@@ -491,7 +491,7 @@ public final class RdmaEngineNative {
         MH_CLUSTER_BATCH_RESET = bind(linker, lookup, "valkey_rdma_cluster_batch_reset",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         MH_CLUSTER_BATCH_COUNT = bind(linker, lookup, "valkey_rdma_cluster_batch_count",
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), critical);
         MH_CLUSTER_BATCH_ADD = bind(linker, lookup, "valkey_rdma_cluster_batch_add",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
                         ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));

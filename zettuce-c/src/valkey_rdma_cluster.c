@@ -31,8 +31,9 @@
  *                           by the background thread itself)
  *   1. `cl->refresh_lock` — serializes CLUSTER SLOTS topology refreshes
  *   2. `slot->io_lock`    — serializes I/O on one connection slot (at most one held)
- *   3. `cl->lock`         — protects `nodes[]`, `slot_to_node[]`, `retry_policy`
- *                           (never held across network I/O or sleeps)
+ *   3. `cl->lock`         — protects `nodes[]` and `slot_to_node[]`
+ *                           (never held across network I/O or sleeps;
+ *                           `retry_policy` is `_Atomic` and read lock-free)
  *   4. `node->eng_mu` / `cl->int_mu` — tiny leaf locks for `interrupt()` & `last_error`
  *
  * Because a node engine's reply arena is overwritten on the next call to that
@@ -411,7 +412,7 @@ struct valkey_rdma_cluster {
     int32_t has_auth;
     valkey_rdma_cred_cb_t cred_cb;
     void *cred_ctx;
-    int32_t retry_policy;
+    _Atomic int32_t retry_policy;
 
     char last_error[256];
 };
@@ -719,20 +720,23 @@ static int32_t find_or_add_node_locked(valkey_rdma_cluster_t *cl, const char *ho
     return idx;
 }
 
-/* Retain the node currently mapped to `slot` under cl->lock honoring ReadFrom policy (nanoseconds, no I/O). */
-static cluster_node_t *cluster_retain_node_for_slot_ex(valkey_rdma_cluster_t *cl,
-                                                       uint16_t slot,
-                                                       int is_read_cmd,
-                                                       int force_master,
-                                                       int prefer_replica_override,
-                                                       int32_t *out_retry_policy,
-                                                       int *out_is_replica,
-                                                       int *out_no_replica_err) {
+/*
+ * cluster_retain_node_for_slot_locked
+ *      Caller MUST hold `cl->lock`. Selects and retains the target node for
+ *      `slot` honoring `read_from` and transaction pinning.
+ */
+static cluster_node_t *cluster_retain_node_for_slot_locked(valkey_rdma_cluster_t *cl,
+                                                           uint16_t slot,
+                                                           int is_read_cmd,
+                                                           int force_master,
+                                                           int prefer_replica_override,
+                                                           int32_t *out_retry_policy,
+                                                           int *out_is_replica,
+                                                           int *out_no_replica_err) {
     if (out_is_replica) *out_is_replica = 0;
     if (out_no_replica_err) *out_no_replica_err = 0;
-    pthread_mutex_lock(&cl->lock);
     if (out_retry_policy) {
-        *out_retry_policy = cl->retry_policy;
+        *out_retry_policy = atomic_load_explicit(&cl->retry_policy, memory_order_relaxed);
     }
     cluster_node_t *node = NULL;
     if (cl->node_count > 0) {
@@ -769,7 +773,6 @@ static cluster_node_t *cluster_retain_node_for_slot_ex(valkey_rdma_cluster_t *cl
             } else if (rf == VK_READ_FROM_REPLICA) {
                 if (rcnt == 0) {
                     if (out_no_replica_err) *out_no_replica_err = 1;
-                    pthread_mutex_unlock(&cl->lock);
                     return NULL;
                 }
                 uint64_t rr = atomic_fetch_add_explicit(&cl->rr_counter, 1ULL, memory_order_relaxed);
@@ -779,7 +782,6 @@ static cluster_node_t *cluster_retain_node_for_slot_ex(valkey_rdma_cluster_t *cl
                     picked_rep = 1;
                 } else {
                     if (out_no_replica_err) *out_no_replica_err = 1;
-                    pthread_mutex_unlock(&cl->lock);
                     return NULL;
                 }
             } else if (rf == VK_READ_FROM_ANY && rcnt > 0) {
@@ -842,6 +844,21 @@ static cluster_node_t *cluster_retain_node_for_slot_ex(valkey_rdma_cluster_t *cl
         cluster_node_retain(node);
         if (out_is_replica) *out_is_replica = picked_rep;
     }
+    return node;
+}
+
+static cluster_node_t *cluster_retain_node_for_slot_ex(valkey_rdma_cluster_t *cl,
+                                                       uint16_t slot,
+                                                       int is_read_cmd,
+                                                       int force_master,
+                                                       int prefer_replica_override,
+                                                       int32_t *out_retry_policy,
+                                                       int *out_is_replica,
+                                                       int *out_no_replica_err) {
+    pthread_mutex_lock(&cl->lock);
+    cluster_node_t *node = cluster_retain_node_for_slot_locked(
+        cl, slot, is_read_cmd, force_master, prefer_replica_override,
+        out_retry_policy, out_is_replica, out_no_replica_err);
     pthread_mutex_unlock(&cl->lock);
     return node;
 }
@@ -1698,7 +1715,7 @@ valkey_rdma_cluster_t *valkey_rdma_cluster_connect_tls(const char *seed_endpoint
     cl->spin_us = spin_us;
     cl->transport = transport;
     cl->rdma_port_offset = rdma_port_offset;
-    cl->retry_policy = VK_RETRY_SAFE_ONLY;
+    atomic_init(&cl->retry_policy, VK_RETRY_SAFE_ONLY);
     cl->cred_cb = cred_cb;
     cl->cred_ctx = cred_ctx;
     if (vk_tls_owned_copy(&cl->tls, tls_cfg) != 0) {
@@ -2066,9 +2083,7 @@ int32_t valkey_rdma_cluster_set_retry_policy(valkey_rdma_cluster_t *cl, int32_t 
         cluster_set_error(NULL, "invalid cluster retry policy");
         return VALKEY_RDMA_FFM_ERR;
     }
-    pthread_mutex_lock(&cl->lock);
-    cl->retry_policy = policy;
-    pthread_mutex_unlock(&cl->lock);
+    atomic_store_explicit(&cl->retry_policy, policy, memory_order_release);
     return VALKEY_RDMA_FFM_OK;
 }
 
@@ -2180,6 +2195,7 @@ static int32_t cluster_exec_with_hint(valkey_rdma_cluster_t *cl,
                                       int32_t init_port,
                                       uint16_t init_slot,
                                       uint64_t batch_seen_gen,
+                                      int skip_str_payload,
                                       valkey_rdma_reply_t *out_reply) {
     cluster_clear_tls_error();
     if (out_reply) {
@@ -2194,9 +2210,7 @@ static int32_t cluster_exec_with_hint(valkey_rdma_cluster_t *cl,
     uint16_t slot = (routing_key && routing_key_len > 0)
                         ? valkey_rdma_key_slot(routing_key, routing_key_len)
                         : 0;
-    pthread_mutex_lock(&cl->lock);
-    int32_t retry_policy = cl->retry_policy;
-    pthread_mutex_unlock(&cl->lock);
+    int32_t retry_policy = atomic_load_explicit(&cl->retry_policy, memory_order_acquire);
     int is_read_cmd = is_cluster_cmd_replica_routable(argc, argv, argv_lens);
     int force_master = 0;
     int prefer_replica_override = 0;
@@ -2467,7 +2481,13 @@ static int32_t cluster_exec_with_hint(valkey_rdma_cluster_t *cl,
             /* CL-1 (D1): deep-copy reply into caller-owned heap block BEFORE releasing slot io_lock. */
             int clone_rc = 0;
             if (out_reply) {
-                clone_rc = cluster_reply_clone(&rep, out_reply);
+                if (skip_str_payload && rep.type == VK_REPLY_STRING) {
+                    /* Caller only inspects reply type (e.g. SET +OK); skip heap clone. */
+                    memset(out_reply, 0, sizeof(*out_reply));
+                    out_reply->type = VK_REPLY_STRING;
+                } else {
+                    clone_rc = cluster_reply_clone(&rep, out_reply);
+                }
             }
             pthread_mutex_unlock(&node->slots[cslot].io_lock);
             cluster_node_release(cl, node);
@@ -2592,7 +2612,7 @@ int32_t valkey_rdma_cluster_exec(valkey_rdma_cluster_t *cl,
                                  const uint32_t *argv_lens,
                                  valkey_rdma_reply_t *out_reply) {
     return cluster_exec_with_hint(cl, routing_key, routing_key_len, argc, argv, argv_lens,
-                                  0, NULL, 0, 0, 0ULL, out_reply);
+                                  0, NULL, 0, 0, 0ULL, 0, out_reply);
 }
 
 int32_t valkey_rdma_cluster_get(valkey_rdma_cluster_t *cl,
@@ -2662,7 +2682,8 @@ int32_t valkey_rdma_cluster_set(valkey_rdma_cluster_t *cl,
         argv[argc] = "XX"; lens[argc] = 2; argc++;
     }
     valkey_rdma_reply_t rep;
-    int32_t rc = valkey_rdma_cluster_exec(cl, key, key_len, argc, argv, lens, &rep);
+    int32_t rc = cluster_exec_with_hint(cl, key, key_len, argc, argv, lens,
+                                        0, NULL, 0, 0, 0ULL, 1, &rep);
     if (rc != VALKEY_RDMA_FFM_OK) {
         valkey_rdma_reply_free(&rep);
         return rc;
@@ -2729,6 +2750,21 @@ int32_t valkey_rdma_cluster_incrby(valkey_rdma_cluster_t *cl,
  *-------------------------------------------------------------------------
  */
 
+/*
+ * Reusable pointer-stable slab bump arena for valkey_rdma_cluster_batch_t.
+ * Eliminates 4 malloc/free calls per queued command on steady-state batches;
+ * reset keeps the head slab allocated and frees any overflow tail slabs.
+ */
+#define CLUSTER_BATCH_ARENA_INIT 16384U
+#define CLUSTER_BATCH_STACK_N    64
+
+typedef struct cluster_batch_slab {
+    struct cluster_batch_slab *next;
+    size_t cap;
+    size_t used;
+    uint8_t data[];
+} cluster_batch_slab_t;
+
 typedef struct cluster_batch_item {
     uint8_t *routing_key;
     uint32_t routing_key_len;
@@ -2737,7 +2773,6 @@ typedef struct cluster_batch_item {
     int32_t argc;
     const void **argv;
     uint32_t *argv_lens;
-    uint8_t *blob; /* Single contiguous copy of all argument bytes */
 } cluster_batch_item_t;
 
 struct valkey_rdma_cluster_batch {
@@ -2745,15 +2780,51 @@ struct valkey_rdma_cluster_batch {
     cluster_batch_item_t *items;
     int32_t count;
     int32_t capacity;
+    cluster_batch_slab_t *arena_head;
+    cluster_batch_slab_t *arena_cur;
 };
 
-static void cluster_batch_item_free(cluster_batch_item_t *it) {
-    if (!it) return;
-    free(it->routing_key);
-    free(it->argv);
-    free(it->argv_lens);
-    free(it->blob);
-    memset(it, 0, sizeof(*it));
+static cluster_batch_slab_t *cluster_batch_slab_new(size_t cap) {
+    cluster_batch_slab_t *s = (cluster_batch_slab_t *)malloc(sizeof(*s) + cap);
+    if (!s) return NULL;
+    s->next = NULL;
+    s->cap = cap;
+    s->used = 0;
+    return s;
+}
+
+static void cluster_batch_slabs_free(cluster_batch_slab_t *s) {
+    while (s) {
+        cluster_batch_slab_t *next = s->next;
+        free(s);
+        s = next;
+    }
+}
+
+static void *cluster_batch_arena_alloc(valkey_rdma_cluster_batch_t *b, size_t size, size_t align) {
+    if (!b->arena_cur) {
+        size_t init_cap = CLUSTER_BATCH_ARENA_INIT;
+        if (init_cap < size + align) init_cap = size + align;
+        b->arena_head = cluster_batch_slab_new(init_cap);
+        b->arena_cur = b->arena_head;
+        if (!b->arena_cur) return NULL;
+    }
+    cluster_batch_slab_t *c = b->arena_cur;
+    size_t aligned = (c->used + (align - 1U)) & ~(align - 1U);
+    if (aligned > c->cap || size > c->cap - aligned) {
+        size_t ncap = c->cap <= SIZE_MAX / 2U ? c->cap * 2U : c->cap;
+        if (ncap < CLUSTER_BATCH_ARENA_INIT) ncap = CLUSTER_BATCH_ARENA_INIT;
+        if (ncap < size + align) ncap = size + align;
+        cluster_batch_slab_t *ns = cluster_batch_slab_new(ncap);
+        if (!ns) return NULL;
+        c->next = ns;
+        b->arena_cur = ns;
+        c = ns;
+        aligned = 0;
+    }
+    void *ptr = c->data + aligned;
+    c->used = aligned + size;
+    return ptr;
 }
 
 valkey_rdma_cluster_batch_t *valkey_rdma_cluster_batch_create(valkey_rdma_cluster_t *cluster) {
@@ -2773,15 +2844,22 @@ valkey_rdma_cluster_batch_t *valkey_rdma_cluster_batch_create(valkey_rdma_cluste
 
 void valkey_rdma_cluster_batch_reset(valkey_rdma_cluster_batch_t *batch) {
     if (!batch) return;
-    for (int32_t i = 0; i < batch->count; i++) {
-        cluster_batch_item_free(&batch->items[i]);
-    }
     batch->count = 0;
+    if (batch->arena_head) {
+        if (batch->arena_head->next) {
+            cluster_batch_slabs_free(batch->arena_head->next);
+            batch->arena_head->next = NULL;
+        }
+        batch->arena_head->used = 0;
+        batch->arena_cur = batch->arena_head;
+    }
 }
 
 void valkey_rdma_cluster_batch_free(valkey_rdma_cluster_batch_t *batch) {
     if (!batch) return;
-    valkey_rdma_cluster_batch_reset(batch);
+    cluster_batch_slabs_free(batch->arena_head);
+    batch->arena_head = NULL;
+    batch->arena_cur = NULL;
     free(batch->items);
     free(batch);
 }
@@ -2815,7 +2893,7 @@ int32_t valkey_rdma_cluster_batch_add(valkey_rdma_cluster_batch_t *batch,
         return VALKEY_RDMA_FFM_ERR;
     }
     if (batch->count >= batch->capacity) {
-        int32_t new_cap = batch->capacity == 0 ? 16 : batch->capacity * 2;
+        int32_t new_cap = batch->capacity == 0 ? 64 : batch->capacity * 2;
         if (new_cap < batch->count + 1) {
             cluster_set_error(batch->cl, "cluster batch capacity overflow");
             return VALKEY_RDMA_FFM_ERR;
@@ -2843,33 +2921,41 @@ int32_t valkey_rdma_cluster_batch_add(valkey_rdma_cluster_batch_t *batch,
         total_bytes += (size_t)argv_lens[i] + 1U;
     }
 
-    cluster_batch_item_t it;
-    memset(&it, 0, sizeof(it));
-    it.argc = argc;
-    it.argv = (const void **)malloc((size_t)argc * sizeof(const void *));
-    it.argv_lens = (uint32_t *)malloc((size_t)argc * sizeof(uint32_t));
-    it.blob = (uint8_t *)malloc(total_bytes > 0 ? total_bytes : 1U);
-    if (!it.argv || !it.argv_lens || !it.blob) {
-        cluster_batch_item_free(&it);
+    size_t ptrs_sz = (size_t)argc * sizeof(const void *);
+    size_t lens_sz = (size_t)argc * sizeof(uint32_t);
+    size_t rk_sz = (routing_key && routing_key_len > 0) ? ((size_t)routing_key_len + 1U) : 0U;
+    size_t payload_sz = total_bytes > 0 ? total_bytes : 1U;
+    if (lens_sz > SIZE_MAX - ptrs_sz ||
+        rk_sz > SIZE_MAX - (ptrs_sz + lens_sz) ||
+        payload_sz > SIZE_MAX - (ptrs_sz + lens_sz + rk_sz)) {
+        cluster_set_error(batch->cl, "cluster batch: argument size overflow");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    size_t block_sz = ptrs_sz + lens_sz + rk_sz + payload_sz;
+    uint8_t *block = (uint8_t *)cluster_batch_arena_alloc(batch, block_sz, sizeof(void *));
+    if (!block) {
         cluster_set_error(batch->cl, "cluster batch: out of memory");
         return VALKEY_RDMA_FFM_ERR;
     }
-    if (routing_key && routing_key_len > 0) {
-        it.routing_key = (uint8_t *)malloc((size_t)routing_key_len + 1U);
-        if (!it.routing_key) {
-            cluster_batch_item_free(&it);
-            cluster_set_error(batch->cl, "cluster batch: out of memory");
-            return VALKEY_RDMA_FFM_ERR;
-        }
-        memcpy(it.routing_key, routing_key, routing_key_len);
-        it.routing_key[routing_key_len] = '\0';
+
+    cluster_batch_item_t it;
+    it.argc = argc;
+    it.argv = (const void **)block;
+    it.argv_lens = (uint32_t *)(block + ptrs_sz);
+    uint8_t *cur = block + ptrs_sz + lens_sz;
+    if (rk_sz > 0) {
+        it.routing_key = cur;
+        memcpy(cur, routing_key, routing_key_len);
+        cur[routing_key_len] = '\0';
         it.routing_key_len = routing_key_len;
         it.slot = valkey_rdma_key_slot(routing_key, routing_key_len);
+        cur += rk_sz;
     } else {
+        it.routing_key = NULL;
+        it.routing_key_len = 0;
         it.slot = 0;
     }
 
-    uint8_t *cur = it.blob;
     for (int32_t i = 0; i < argc; i++) {
         if (argv_lens[i] > 0) {
             memcpy(cur, argv[i], argv_lens[i]);
@@ -2937,47 +3023,87 @@ int32_t valkey_rdma_cluster_batch_exec(valkey_rdma_cluster_batch_t *batch,
 
     valkey_rdma_cluster_t *cl = batch->cl;
     uint64_t batch_seen_gen = atomic_load_explicit(&cl->topo_gen, memory_order_acquire);
-    cluster_node_t **item_nodes = (cluster_node_t **)calloc((size_t)n, sizeof(*item_nodes));
-    uint8_t *item_is_rep = (uint8_t *)calloc((size_t)n, sizeof(*item_is_rep));
-    uint8_t *retry_mask = (uint8_t *)calloc((size_t)n, sizeof(*retry_mask));
-    int *retry_kind = (int *)calloc((size_t)n, sizeof(*retry_kind));
-    char **retry_host = (char **)calloc((size_t)n, sizeof(*retry_host));
-    int32_t *retry_port = (int32_t *)calloc((size_t)n, sizeof(*retry_port));
-    uint16_t *retry_slot = (uint16_t *)calloc((size_t)n, sizeof(*retry_slot));
-    uint8_t *done_mask = (uint8_t *)calloc((size_t)n, sizeof(*done_mask));
-    int32_t *group_idxs = (int32_t *)malloc((size_t)n * sizeof(*group_idxs));
-    valkey_rdma_reply_t *tmp_reps = (valkey_rdma_reply_t *)malloc((size_t)n * sizeof(*tmp_reps));
-    if (!item_nodes || !item_is_rep || !retry_mask || !retry_kind || !retry_host ||
-        !retry_port || !retry_slot || !done_mask || !group_idxs || !tmp_reps) {
-        free(item_nodes);
-        free(item_is_rep);
-        free(retry_mask);
-        free(retry_kind);
-        free(retry_host);
-        free(retry_port);
-        free(retry_slot);
-        free(done_mask);
-        free(group_idxs);
-        free(tmp_reps);
-        cluster_set_error(cl, "cluster batch: out of memory");
-        return VALKEY_RDMA_FFM_ERR;
+
+    /* Stack-backed scratch arrays for <= 64-command batches (zero heap allocs on steady state). */
+    cluster_node_t *s_item_nodes[CLUSTER_BATCH_STACK_N];
+    uint8_t s_item_is_rep[CLUSTER_BATCH_STACK_N];
+    uint8_t s_retry_mask[CLUSTER_BATCH_STACK_N];
+    int s_retry_kind[CLUSTER_BATCH_STACK_N];
+    char *s_retry_host[CLUSTER_BATCH_STACK_N];
+    int32_t s_retry_port[CLUSTER_BATCH_STACK_N];
+    uint16_t s_retry_slot[CLUSTER_BATCH_STACK_N];
+    uint8_t s_done_mask[CLUSTER_BATCH_STACK_N];
+    int32_t s_group_idxs[CLUSTER_BATCH_STACK_N];
+    valkey_rdma_reply_t s_tmp_reps[CLUSTER_BATCH_STACK_N];
+
+    int use_heap = (n > CLUSTER_BATCH_STACK_N);
+    cluster_node_t **item_nodes = s_item_nodes;
+    uint8_t *item_is_rep = s_item_is_rep;
+    uint8_t *retry_mask = s_retry_mask;
+    int *retry_kind = s_retry_kind;
+    char **retry_host = s_retry_host;
+    int32_t *retry_port = s_retry_port;
+    uint16_t *retry_slot = s_retry_slot;
+    uint8_t *done_mask = s_done_mask;
+    int32_t *group_idxs = s_group_idxs;
+    valkey_rdma_reply_t *tmp_reps = s_tmp_reps;
+
+    if (!use_heap) {
+        memset(s_item_nodes, 0, (size_t)n * sizeof(*s_item_nodes));
+        memset(s_item_is_rep, 0, (size_t)n * sizeof(*s_item_is_rep));
+        memset(s_retry_mask, 0, (size_t)n * sizeof(*s_retry_mask));
+        memset(s_retry_kind, 0, (size_t)n * sizeof(*s_retry_kind));
+        memset(s_retry_host, 0, (size_t)n * sizeof(*s_retry_host));
+        memset(s_retry_port, 0, (size_t)n * sizeof(*s_retry_port));
+        memset(s_retry_slot, 0, (size_t)n * sizeof(*s_retry_slot));
+        memset(s_done_mask, 0, (size_t)n * sizeof(*s_done_mask));
+    } else {
+        item_nodes = (cluster_node_t **)calloc((size_t)n, sizeof(*item_nodes));
+        item_is_rep = (uint8_t *)calloc((size_t)n, sizeof(*item_is_rep));
+        retry_mask = (uint8_t *)calloc((size_t)n, sizeof(*retry_mask));
+        retry_kind = (int *)calloc((size_t)n, sizeof(*retry_kind));
+        retry_host = (char **)calloc((size_t)n, sizeof(*retry_host));
+        retry_port = (int32_t *)calloc((size_t)n, sizeof(*retry_port));
+        retry_slot = (uint16_t *)calloc((size_t)n, sizeof(*retry_slot));
+        done_mask = (uint8_t *)calloc((size_t)n, sizeof(*done_mask));
+        group_idxs = (int32_t *)malloc((size_t)n * sizeof(*group_idxs));
+        tmp_reps = (valkey_rdma_reply_t *)malloc((size_t)n * sizeof(*tmp_reps));
+        if (!item_nodes || !item_is_rep || !retry_mask || !retry_kind || !retry_host ||
+            !retry_port || !retry_slot || !done_mask || !group_idxs || !tmp_reps) {
+            free(item_nodes);
+            free(item_is_rep);
+            free(retry_mask);
+            free(retry_kind);
+            free(retry_host);
+            free(retry_port);
+            free(retry_slot);
+            free(done_mask);
+            free(group_idxs);
+            free(tmp_reps);
+            cluster_set_error(cl, "cluster batch: out of memory");
+            return VALKEY_RDMA_FFM_ERR;
+        }
     }
 
-    int32_t retry_policy = VK_RETRY_SAFE_ONLY;
+    int32_t retry_policy = atomic_load_explicit(&cl->retry_policy, memory_order_acquire);
+    int any_retry = 0;
+    pthread_mutex_lock(&cl->lock);
     for (int32_t i = 0; i < n; i++) {
         int picked_rep = 0;
         int no_rep_err = 0;
-        cluster_node_t *nd = cluster_retain_node_for_slot_ex(
+        cluster_node_t *nd = cluster_retain_node_for_slot_locked(
             cl, batch->items[i].slot, batch->items[i].is_read_cmd, 0, 0,
-            &retry_policy, &picked_rep, &no_rep_err);
+            NULL, &picked_rep, &no_rep_err);
         if (!nd) {
             retry_mask[i] = 1;
             done_mask[i] = 1;
+            any_retry = 1;
         } else {
             item_nodes[i] = nd;
             item_is_rep[i] = (uint8_t)picked_rep;
         }
     }
+    pthread_mutex_unlock(&cl->lock);
 
     /* Group by target cluster_node_t* and flush one pipelined batch per shard. */
     for (int32_t i = 0; i < n; i++) {
@@ -3000,6 +3126,7 @@ int32_t valkey_rdma_cluster_batch_exec(valkey_rdma_cluster_batch_t *batch,
             for (int32_t k = 0; k < gcnt; k++) {
                 retry_mask[group_idxs[k]] = 1;
             }
+            any_retry = 1;
             continue;
         }
 
@@ -3036,9 +3163,11 @@ int32_t valkey_rdma_cluster_batch_exec(valkey_rdma_cluster_batch_t *batch,
                 } else if (still_conn || k > failed_at) {
                     /* Nothing for this item was ever transmitted: safe to run individually. */
                     retry_mask[orig] = 1;
+                    any_retry = 1;
                 } else if (!cluster_is_interrupted(cl) &&
                            cluster_can_retry_after_send(retry_policy, it->argc, it->argv, it->argv_lens)) {
                     retry_mask[orig] = 1;
+                    any_retry = 1;
                 } else {
                     cluster_populate_error_reply(&out_replies[orig], local_err);
                 }
@@ -3062,6 +3191,7 @@ int32_t valkey_rdma_cluster_batch_exec(valkey_rdma_cluster_batch_t *batch,
                 if (!still_conn && !was_in_tx && !cluster_is_interrupted(cl) &&
                     cluster_can_retry_after_send(retry_policy, it->argc, it->argv, it->argv_lens)) {
                     retry_mask[orig] = 1;
+                    any_retry = 1;
                 } else {
                     cluster_populate_error_reply(&out_replies[orig], local_err);
                 }
@@ -3074,6 +3204,7 @@ int32_t valkey_rdma_cluster_batch_exec(valkey_rdma_cluster_batch_t *batch,
             int32_t orig = group_idxs[k];
             if (cluster_reply_needs_retry(&tmp_reps[k], item_is_rep[orig])) {
                 retry_mask[orig] = 1;
+                any_retry = 1;
                 if (tmp_reps[k].type == VK_REPLY_ERROR && tmp_reps[k].ptr) {
                     char *rh = NULL;
                     int32_t rp = 0;
@@ -3099,45 +3230,48 @@ int32_t valkey_rdma_cluster_batch_exec(valkey_rdma_cluster_batch_t *batch,
 
     /*
      * Retry any MOVED / ASK / TRYAGAIN / CLUSTERDOWN / replica-fallback items
-     * directly using redirect hints. Keep `item_nodes[]` retained across the
-     * retry pass so we can short-circuit repeated dead-shard connect backoff
-     * when a shard remains unreachable at the same topology generation.
+     * directly using redirect hints. Only allocate dead_errs when retries exist.
      */
-    cluster_node_t *dead_nodes[MAX_CLUSTER_NODES];
-    uint64_t dead_gens[MAX_CLUSTER_NODES];
-    char (*dead_errs)[256] = (char (*)[256])calloc(MAX_CLUSTER_NODES, sizeof(*dead_errs));
-    int32_t dead_count = 0;
+    if (any_retry) {
+        cluster_node_t *dead_nodes[MAX_CLUSTER_NODES];
+        uint64_t dead_gens[MAX_CLUSTER_NODES];
+        char (*dead_errs)[256] = (char (*)[256])calloc(MAX_CLUSTER_NODES, sizeof(*dead_errs));
+        int32_t dead_count = 0;
 
-    for (int32_t i = 0; i < n; i++) {
-        if (!retry_mask[i]) continue;
-        if (retry_kind[i] == 0 && item_nodes[i] != NULL && dead_errs != NULL) {
-            uint64_t cur_gen = atomic_load_explicit(&cl->topo_gen, memory_order_acquire);
-            int short_circuited = 0;
-            for (int32_t d = 0; d < dead_count; d++) {
-                if (dead_nodes[d] == item_nodes[i] && dead_gens[d] == cur_gen) {
-                    cluster_populate_error_reply(&out_replies[i], dead_errs[d]);
-                    short_circuited = 1;
-                    break;
+        for (int32_t i = 0; i < n; i++) {
+            if (!retry_mask[i]) continue;
+            if (retry_kind[i] == 0 && item_nodes[i] != NULL && dead_errs != NULL) {
+                uint64_t cur_gen = atomic_load_explicit(&cl->topo_gen, memory_order_acquire);
+                int short_circuited = 0;
+                for (int32_t d = 0; d < dead_count; d++) {
+                    if (dead_nodes[d] == item_nodes[i] && dead_gens[d] == cur_gen) {
+                        cluster_populate_error_reply(&out_replies[i], dead_errs[d]);
+                        short_circuited = 1;
+                        break;
+                    }
                 }
+                if (short_circuited) continue;
             }
-            if (short_circuited) continue;
+            cluster_batch_item_t *it = &batch->items[i];
+            int32_t rrc = cluster_exec_with_hint(
+                cl, it->routing_key, it->routing_key_len,
+                it->argc, it->argv, it->argv_lens,
+                retry_kind[i], retry_host[i], retry_port[i], retry_slot[i],
+                batch_seen_gen, 0, &out_replies[i]);
+            if (rrc != VALKEY_RDMA_FFM_OK && retry_kind[i] == 0 &&
+                item_nodes[i] != NULL && dead_errs != NULL && dead_count < MAX_CLUSTER_NODES) {
+                dead_nodes[dead_count] = item_nodes[i];
+                dead_gens[dead_count] = atomic_load_explicit(&cl->topo_gen, memory_order_acquire);
+                snprintf(dead_errs[dead_count], sizeof(dead_errs[dead_count]), "%s",
+                         g_cluster_tls_error[0] ? g_cluster_tls_error : "cluster node unreachable");
+                dead_count++;
+            }
         }
-        cluster_batch_item_t *it = &batch->items[i];
-        int32_t rrc = cluster_exec_with_hint(
-            cl, it->routing_key, it->routing_key_len,
-            it->argc, it->argv, it->argv_lens,
-            retry_kind[i], retry_host[i], retry_port[i], retry_slot[i],
-            batch_seen_gen, &out_replies[i]);
-        if (rrc != VALKEY_RDMA_FFM_OK && retry_kind[i] == 0 &&
-            item_nodes[i] != NULL && dead_errs != NULL && dead_count < MAX_CLUSTER_NODES) {
-            dead_nodes[dead_count] = item_nodes[i];
-            dead_gens[dead_count] = atomic_load_explicit(&cl->topo_gen, memory_order_acquire);
-            snprintf(dead_errs[dead_count], sizeof(dead_errs[dead_count]), "%s",
-                     g_cluster_tls_error[0] ? g_cluster_tls_error : "cluster node unreachable");
-            dead_count++;
+        free(dead_errs);
+        for (int32_t i = 0; i < n; i++) {
+            free(retry_host[i]);
         }
     }
-    free(dead_errs);
 
     for (int32_t i = 0; i < n; i++) {
         if (item_nodes[i]) {
@@ -3145,19 +3279,18 @@ int32_t valkey_rdma_cluster_batch_exec(valkey_rdma_cluster_batch_t *batch,
         }
     }
 
-    for (int32_t i = 0; i < n; i++) {
-        free(retry_host[i]);
+    if (use_heap) {
+        free(item_nodes);
+        free(item_is_rep);
+        free(retry_mask);
+        free(retry_kind);
+        free(retry_host);
+        free(retry_port);
+        free(retry_slot);
+        free(done_mask);
+        free(group_idxs);
+        free(tmp_reps);
     }
-    free(item_nodes);
-    free(item_is_rep);
-    free(retry_mask);
-    free(retry_kind);
-    free(retry_host);
-    free(retry_port);
-    free(retry_slot);
-    free(done_mask);
-    free(group_idxs);
-    free(tmp_reps);
     valkey_rdma_cluster_batch_reset(batch);
     return n;
 }

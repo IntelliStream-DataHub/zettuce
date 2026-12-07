@@ -822,7 +822,21 @@ final class JavaTcpRespBackend implements AutoCloseable {
         }
     }
 
+    void batchAddRaw(byte[]... args) {
+        try {
+            writeCommandToBuffer(batchBuffer, args);
+            batchCommands.add(args);
+            batchCount++;
+        } catch (IOException e) {
+            throw new RdmaException("Failed to encode raw batch command", e);
+        }
+    }
+
     List<Object> batchExec(boolean discard) {
+        return batchExec(discard, false);
+    }
+
+    List<Object> batchExec(boolean discard, boolean rawBytes) {
         if (closed || !open) {
             throw new RdmaException("ValkeyRdmaConnection is not connected");
         }
@@ -844,7 +858,7 @@ final class JavaTcpRespBackend implements AutoCloseable {
             txOps++;
             List<Object> results = discard ? null : new ArrayList<>(n);
             for (readIdx = 0; readIdx < n; readIdx++) {
-                Object r = readReplyAllowError();
+                Object r = readReplyAllowError(rawBytes);
                 if (readIdx < cmds.size()) {
                     byte[][] argv = cmds.get(readIdx);
                     String c0 = argv.length > 0 && argv[0] != null
@@ -949,14 +963,14 @@ final class JavaTcpRespBackend implements AutoCloseable {
         }
     }
 
-    private Object readReplyAllowError() throws IOException {
+    private Object readReplyAllowError(boolean rawBytes) throws IOException {
         for (;;) {
             int prefix = readByte();
             if (prefix == '>') {
                 readArray(false, 1);
                 continue;
             }
-            return parseByPrefix(prefix, false, false, 0);
+            return parseByPrefix(prefix, rawBytes, false, 0);
         }
     }
 

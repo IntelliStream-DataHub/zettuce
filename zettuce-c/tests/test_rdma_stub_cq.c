@@ -363,6 +363,58 @@ static void test_stub_cq_pf1_pf2_linear_boundary_and_large_array(void) {
     }
 }
 
+static void test_stub_cq_lazy_batch_exact_wrap(void) {
+    /*
+     * Lazy zero-copy batch RX regression on RDMA:
+     * Four pipelined bulk replies (17 + 15 = 32 == rx_cap, then 17 + 15 = 32 == rx_cap)
+     * trigger two exact recv_offset == recv_length RegisterXferMemory wraps while earlier
+     * replies in the same batch initially pointed directly into conn->recv_buf.
+     * Verify earlier replies are persisted into the arena before recv_buf is overwritten.
+     */
+    const uint32_t rx_cap = 32;
+    rdma_stub_ctx_t ctx;
+    CHECK(rdma_stub_init(&ctx, rx_cap, 5000) == 0, "rdma_stub_init lazy batch wrap");
+
+    uint8_t tx_buf[4096];
+    memset(tx_buf, 0, sizeof(tx_buf));
+    ctx.conn->send_buf = tx_buf;
+    ctx.conn->send_mr = &ctx.send_mr;
+    ctx.conn->state.tx_length = sizeof(tx_buf);
+    ctx.conn->remote_tx_addr = 0x100000ULL;
+    ctx.conn->tx_rkey = 1U;
+    init_tx_wr_template(ctx.conn);
+
+    const char *wire =
+        "$10\r\nAAAAAAAAAA\r\n"  /* 17 bytes: [0..17) */
+        "$9\r\nBBBBBBBBB\r\n"    /* 15 bytes: [17..32) -> exact wrap #1 */
+        "$10\r\nCCCCCCCCCC\r\n"  /* 17 bytes: overwrites [0..17) */
+        "$9\r\nDDDDDDDDD\r\n";   /* 15 bytes: overwrites [17..32) -> exact wrap #2 */
+    CHECK(strlen(wire) == 64U, "lazy batch wire length == 64");
+    rdma_stub_set_stream(&ctx, (const uint8_t *)wire, 64U, rx_cap);
+
+    valkey_rdma_batch_reset(ctx.eng);
+    for (int i = 0; i < 4; i++) {
+        CHECK(valkey_rdma_batch_add_get(ctx.eng, "k", 1) == VALKEY_RDMA_FFM_OK, "lazy batch add get");
+    }
+    valkey_rdma_reply_t reps[4];
+    int32_t got = valkey_rdma_batch_exec(ctx.eng, reps, 4);
+    CHECK(got == 4, "lazy batch exec returned 4 replies");
+    CHECK(ctx.register_xfer_calls == 2, "two exact RegisterXferMemory wraps emitted");
+    CHECK(reps[0].type == VK_REPLY_STRING && reps[0].str_len == 10 && memcmp(reps[0].ptr, "AAAAAAAAAA", 10) == 0,
+          "reply 0 persisted before wrap #1 overwrite");
+    CHECK(reps[1].type == VK_REPLY_STRING && reps[1].str_len == 9 && memcmp(reps[1].ptr, "BBBBBBBBB", 9) == 0,
+          "reply 1 persisted before wrap #1 overwrite");
+    CHECK(reps[2].type == VK_REPLY_STRING && reps[2].str_len == 10 && memcmp(reps[2].ptr, "CCCCCCCCCC", 10) == 0,
+          "reply 2 persisted before wrap #2");
+    CHECK(reps[3].type == VK_REPLY_STRING && reps[3].str_len == 9 && memcmp(reps[3].ptr, "DDDDDDDDD", 9) == 0,
+          "reply 3 intact after wrap #2");
+
+    ctx.conn->send_buf = NULL;
+    ctx.conn->send_mr = NULL;
+    rdma_stub_destroy(&ctx);
+    printf("  [PASS] test_stub_cq_lazy_batch_exact_wrap (2 exact RegisterXferMemory wraps, all 4 replies preserved)\n");
+}
+
 int main(void) {
     printf("=== Zettuce RDMA Stub CQ Read-Path Test Suite (TH-2) ===\n");
     test_stub_cq_tiny_chunks_and_wraps();
@@ -375,6 +427,7 @@ int main(void) {
     test_stub_cq_interrupt_wakes_rx_wait_lc1();
     test_stub_cq_poll_zero_timeout_cb2();
     test_stub_cq_pf1_pf2_linear_boundary_and_large_array();
+    test_stub_cq_lazy_batch_exact_wrap();
     printf("=== RDMA STUB CQ SUITE PASSED ===\n");
     return 0;
 }

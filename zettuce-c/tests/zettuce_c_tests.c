@@ -2035,6 +2035,102 @@ static void test_phase7_client_bugs_cb1_cb2_cb3(int port) {
     printf("  [PASS] test_phase7_client_bugs_cb1_cb2_cb3\n");
 }
 
+static void test_c_optimization_regressions(int port) {
+    char err[256] = {0};
+
+    /* 1. Direct TX MR fast paths: SET+px_ms, INCRBY (0, neg, pos), DEL, HSET, HGET */
+    valkey_rdma_engine_t *eng = valkey_rdma_engine_connect_ex(
+        "127.0.0.1", port, NULL, 4096, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, err, sizeof(err));
+    CHECK(eng != NULL, err);
+    const char *reset_cmd[] = {"FAKE", "RESET"};
+    fake_cmd(eng, 2, reset_cmd);
+
+    CHECK(valkey_rdma_cmd_set(eng, "opt:px", 6, "v-px", 4, 60000, VK_SET_FLAG_NONE) == 1, "cmd_set px_ms");
+    const void *gp = NULL;
+    uint32_t gl = 0;
+    CHECK(valkey_rdma_cmd_get(eng, "opt:px", 6, &gp, &gl) == 1 && gl == 4 && memcmp(gp, "v-px", 4) == 0,
+          "cmd_get after px_ms");
+
+    int64_t iv = 0;
+    CHECK(valkey_rdma_cmd_incrby(eng, "opt:cnt", 7, 10, &iv) == VALKEY_RDMA_FFM_OK && iv == 10, "incrby +10");
+    CHECK(valkey_rdma_cmd_incrby(eng, "opt:cnt", 7, -15, &iv) == VALKEY_RDMA_FFM_OK && iv == -5, "incrby -15");
+    CHECK(valkey_rdma_cmd_incrby(eng, "opt:cnt", 7, 0, &iv) == VALKEY_RDMA_FFM_OK && iv == -5, "incrby 0");
+    CHECK(valkey_rdma_cmd_del(eng, "opt:cnt", 7) == 1, "cmd_del existing");
+    CHECK(valkey_rdma_cmd_del(eng, "opt:cnt", 7) == 0, "cmd_del missing");
+
+    CHECK(valkey_rdma_cmd_hset(eng, "opt:h", 5, "f1", 2, "hv1", 3) == 1, "cmd_hset new");
+    CHECK(valkey_rdma_cmd_hget(eng, "opt:h", 5, "f1", 2, &gp, &gl) == 1 && gl == 3 && memcmp(gp, "hv1", 3) == 0,
+          "cmd_hget hit");
+    CHECK(valkey_rdma_cmd_hget(eng, "opt:h", 5, "missing", 7, &gp, &gl) == 0, "cmd_hget miss");
+
+    /* 2. Lazy batch RX across multiple recv_buf wraps (4 KiB rx_buf, 64 x 256B = 16 KiB replies) */
+    char v256[256];
+    for (int i = 0; i < 64; i++) {
+        char k[32];
+        int kn = snprintf(k, sizeof(k), "opt:wrap:%02d", i);
+        memset(v256, 'A' + (i % 26), sizeof(v256));
+        v256[0] = (char)('0' + (i / 10));
+        v256[1] = (char)('0' + (i % 10));
+        CHECK(valkey_rdma_cmd_set(eng, k, (uint32_t)kn, v256, sizeof(v256), 0, VK_SET_FLAG_NONE) == 1,
+              "seed wrap key");
+    }
+    valkey_rdma_batch_reset(eng);
+    for (int i = 0; i < 64; i++) {
+        char k[32];
+        int kn = snprintf(k, sizeof(k), "opt:wrap:%02d", i);
+        CHECK(valkey_rdma_batch_add_get(eng, k, (uint32_t)kn) == VALKEY_RDMA_FFM_OK, "batch_add_get wrap");
+    }
+    valkey_rdma_reply_t wr[64];
+    CHECK(valkey_rdma_batch_exec(eng, wr, 64) == 64, "lazy batch exec across rx_buf wrap");
+    for (int i = 0; i < 64; i++) {
+        CHECK(wr[i].type == VK_REPLY_STRING && wr[i].str_len == 256, "wrap reply type/len");
+        const char *s = (const char *)wr[i].ptr;
+        CHECK(s[0] == (char)('0' + (i / 10)) && s[1] == (char)('0' + (i % 10)) && s[255] == (char)('A' + (i % 26)),
+              "wrap reply content preserved intact");
+    }
+
+    /* 3. Cluster batch > CLUSTER_BATCH_STACK_N (64) + >16 KiB slab growth + reset reuse */
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%d", port);
+    const char *slot_cmd[] = {"FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", pstr};
+    fake_cmd(eng, 6, slot_cmd);
+
+    char seed[64];
+    snprintf(seed, sizeof(seed), "127.0.0.1:%d", port);
+    valkey_rdma_cluster_t *cl = valkey_rdma_cluster_connect_ex(
+        seed, 65536, 2000, 2000, 0, 0, VALKEY_TRANSPORT_TCP, 0, NULL, NULL, err, sizeof(err));
+    CHECK(cl != NULL, err);
+    valkey_rdma_cluster_batch_t *cb = valkey_rdma_cluster_batch_create(cl);
+    CHECK(cb != NULL, "cluster_batch_create");
+
+    for (int round = 0; round < 2; round++) {
+        valkey_rdma_cluster_batch_reset(cb);
+        for (int i = 0; i < 100; i++) {
+            char k[32];
+            int kn = snprintf(k, sizeof(k), "opt:wrap:%02d", i % 64);
+            const void *argv[2] = {"GET", k};
+            uint32_t lens[2] = {3, (uint32_t)kn};
+            CHECK(valkey_rdma_cluster_batch_add(cb, k, (uint32_t)kn, 2, argv, lens) == VALKEY_RDMA_FFM_OK,
+                  "cluster_batch_add 100");
+        }
+        valkey_rdma_reply_t creps[100];
+        int32_t got = valkey_rdma_cluster_batch_exec(cb, creps, 100);
+        CHECK(got == 100, "cluster_batch_exec 100 (>64 stack fallback)");
+        for (int i = 0; i < 100; i++) {
+            int idx = i % 64;
+            CHECK(creps[i].type == VK_REPLY_STRING && creps[i].str_len == 256, "cb100 type/len");
+            const char *s = (const char *)creps[i].ptr;
+            CHECK(s[0] == (char)('0' + (idx / 10)) && s[1] == (char)('0' + (idx % 10)), "cb100 content");
+        }
+        valkey_rdma_cluster_batch_free_replies(creps, got);
+    }
+
+    valkey_rdma_cluster_batch_free(cb);
+    valkey_rdma_cluster_close(cl);
+    valkey_rdma_engine_close(eng);
+    printf("  [PASS] test_c_optimization_regressions (TX MR fast paths, lazy batch RX wrap, cluster batch >64 + slab reset)\n");
+}
+
 typedef struct {
     valkey_rdma_cluster_t *cl;
     const char *key;
@@ -3663,6 +3759,7 @@ int main(void) {
     test_lc1_interrupt_wakes_blocking_calls(fake_port);
     test_se4_se6_expiry_and_sentinel_auth(fake_port);
     test_phase7_client_bugs_cb1_cb2_cb3(fake_port);
+    test_c_optimization_regressions(fake_port);
     kill(fake_srv, SIGTERM);
     waitpid(fake_srv, NULL, 0);
 

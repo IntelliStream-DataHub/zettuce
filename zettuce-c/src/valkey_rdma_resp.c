@@ -153,6 +153,9 @@ struct valkey_rdma_engine {
     uint32_t batch_tx_bytes;
     int32_t batch_flushed;
     tracked_cmd_list_t batch_tracked;
+    valkey_rdma_reply_t *batch_replies_out;
+    uint32_t batch_replies_parsed;
+    uint32_t batch_replies_copied;
 
     /* Reconnect endpoint & transport configuration (heap-owned, no silent truncation). */
     char *host;
@@ -381,6 +384,25 @@ static inline uint8_t *write_u32(uint8_t *p, uint32_t v) {
         v /= 10U;
     } while (v > 0);
     return end;
+}
+
+static inline uint32_t format_i64_buf(char buf[24], int64_t v) {
+    int neg = v < 0;
+    uint64_t u = neg ? ((uint64_t)(-(v + 1)) + 1ULL) : (uint64_t)v;
+    char tmp[24];
+    uint32_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (u % 10ULL));
+        u /= 10ULL;
+    } while (u > 0);
+    uint32_t pos = 0;
+    if (neg) {
+        buf[pos++] = '-';
+    }
+    while (n > 0) {
+        buf[pos++] = tmp[--n];
+    }
+    return pos;
 }
 
 static void resp_secure_wipe_free(char **ptr, size_t *len) {
@@ -700,6 +722,14 @@ static inline const uint8_t *find_crlf(const uint8_t *buf, size_t start, size_t 
     }
     const uint8_t *p = buf + start;
     const uint8_t *end = buf + limit - 1;
+    /* Fast inline scan for short RESP headers/simple strings (+OK, +PONG, :1, $64). */
+    const uint8_t *short_end = (size_t)(end - p) > 12U ? (p + 12U) : end;
+    while (p < short_end) {
+        if (*p == '\r' && p[1] == '\n') {
+            return p;
+        }
+        p++;
+    }
     while (p < end) {
         const uint8_t *cr = memchr(p, '\r', (size_t)(end - p));
         if (!cr) {
@@ -786,6 +816,25 @@ static int arena_deep_copy_reply_strings(valkey_rdma_engine_t *eng, valkey_rdma_
             }
         }
     }
+    return VALKEY_RDMA_FFM_OK;
+}
+
+/*
+ * batch_persist_replies_to_arena
+ *      Deep-copy any already-parsed batch replies whose string slices still
+ *      point directly into `recv_buf` into the engine arena BEFORE a second
+ *      network read or `valkey_rdma_rx_consume()` can reset/overwrite `recv_buf`.
+ */
+static int batch_persist_replies_to_arena(valkey_rdma_engine_t *eng) {
+    if (LIKELY(!eng->batch_replies_out || eng->batch_replies_copied >= eng->batch_replies_parsed)) {
+        return VALKEY_RDMA_FFM_OK;
+    }
+    for (uint32_t i = eng->batch_replies_copied; i < eng->batch_replies_parsed; i++) {
+        if (UNLIKELY(arena_deep_copy_reply_strings(eng, &eng->batch_replies_out[i], 0) != VALKEY_RDMA_FFM_OK)) {
+            return VALKEY_RDMA_FFM_ERR;
+        }
+    }
+    eng->batch_replies_copied = eng->batch_replies_parsed;
     return VALKEY_RDMA_FFM_OK;
 }
 
@@ -1370,6 +1419,10 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
                 return (int32_t)next;
             }
 
+            if (UNLIKELY(batch_persist_replies_to_arena(eng) != VALKEY_RDMA_FFM_OK)) {
+                valkey_rdma_mark_disconnected(c);
+                return VALKEY_RDMA_FFM_ERR;
+            }
             int32_t rem_tmo = 0;
             if (eff_tmo > 0) {
                 int64_t now = resp_monotonic_ms();
@@ -1399,6 +1452,14 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
         uint32_t rx_pos = st->recv_offset;
         uint32_t rx_end = st->rx_offset;
         if (rx_pos == rx_end) {
+            /*
+             * Reading more bytes when recv_offset == rx_offset may reset recv_buf
+             * (on TCP) or follow an RDMA wrap; persist any uncopied batch slices first.
+             */
+            if (UNLIKELY(batch_persist_replies_to_arena(eng) != VALKEY_RDMA_FFM_OK)) {
+                valkey_rdma_mark_disconnected(c);
+                return VALKEY_RDMA_FFM_ERR;
+            }
             int32_t rem_tmo = 0;
             if (eff_tmo > 0) {
                 int64_t now = resp_monotonic_ms();
@@ -1417,8 +1478,12 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
             rx_end = st->rx_offset;
         }
 
-        /* Copy strings only when out_reply is requested and we are in a multi-reply batch. */
-        int copy_strs = (eng->batch_count > 1 && out_reply != NULL) ? 1 : 0;
+        /*
+         * Zero-copy fast path: keep string pointers directly in recv_buf even
+         * inside batches; prior batch replies are lazily deep-copied into the
+         * arena only if a subsequent read or RX wrap occurs before batch_exec returns.
+         */
+        int copy_strs = 0;
         ssize_t next;
         if (UNLIKELY(sc.active)) {
             next = resp_scan_advance(eng, &sc, rx_base, rx_pos, rx_end);
@@ -1442,9 +1507,13 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
                 /*
                  * Consuming this reply hits recv_length and triggers
                  * RegisterXferMemory (resetting recv_buf for server writes).
-                 * Deep-copy all string payloads (scalar or nested inside
-                 * arrays/maps/push frames) into the arena first (CE-10).
+                 * Deep-copy all prior batch replies AND the current reply
+                 * into the arena first (CE-10).
                  */
+                if (UNLIKELY(batch_persist_replies_to_arena(eng) != VALKEY_RDMA_FFM_OK)) {
+                    valkey_rdma_mark_disconnected(c);
+                    return VALKEY_RDMA_FFM_ERR;
+                }
                 if (out_reply && !copy_strs) {
                     if (UNLIKELY(arena_deep_copy_reply_strings(eng, out_reply, 0) != VALKEY_RDMA_FFM_OK)) {
                         valkey_rdma_mark_disconnected(c);
@@ -1464,6 +1533,10 @@ int32_t valkey_rdma_engine_read_one_reply(valkey_rdma_engine_t *eng,
         }
 
         if (rx_end == rx_cap) {
+            if (UNLIKELY(batch_persist_replies_to_arena(eng) != VALKEY_RDMA_FFM_OK)) {
+                valkey_rdma_mark_disconnected(c);
+                return VALKEY_RDMA_FFM_ERR;
+            }
             uint32_t partial = rx_end - rx_pos;
             eng->rx_boundary_pos = 0;
             eng->rx_boundary_len = 0;
@@ -2527,6 +2600,7 @@ static int32_t read_command_reply(valkey_rdma_engine_t *eng,
     valkey_rdma_reply_t *dst = out ? out : &tmp;
     for (;;) {
         arena_mark_t saved = arena_save(eng);
+        uint32_t saved_copied = eng->batch_replies_copied;
         int32_t rc = valkey_rdma_engine_read_one_reply(eng, timeout_ms, dst);
         if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
             if (eng->conn) {
@@ -2553,7 +2627,9 @@ static int32_t read_command_reply(valkey_rdma_engine_t *eng,
                     }
                 }
             }
-            arena_restore(eng, saved);
+            if (eng->batch_replies_copied == saved_copied) {
+                arena_restore(eng, saved);
+            }
             continue;
         }
         return VALKEY_RDMA_FFM_OK;
@@ -2572,12 +2648,15 @@ int32_t valkey_rdma_engine_read_cmd_reply(valkey_rdma_engine_t *eng,
     return read_command_reply(eng, timeout_ms, allow_push, out);
 }
 
-static int is_pubsub_control_cmd(int32_t argc, const void *const *argv, const uint32_t *argv_lens) {
-    if (argc <= 0 || !argv || !argv[0] || !argv_lens) {
+static inline int is_pubsub_control_cmd(int32_t argc, const void *const *argv, const uint32_t *argv_lens) {
+    if (UNLIKELY(argc <= 0 || !argv || !argv[0] || !argv_lens)) {
+        return 0;
+    }
+    uint32_t n = argv_lens[0];
+    if (LIKELY(n < 9U || n > 12U)) {
         return 0;
     }
     const char *c = (const char *)argv[0];
-    uint32_t n = argv_lens[0];
     return (n == 9  && strncasecmp(c, "SUBSCRIBE", 9) == 0) ||
            (n == 10 && strncasecmp(c, "PSUBSCRIBE", 10) == 0) ||
            (n == 10 && strncasecmp(c, "SSUBSCRIBE", 10) == 0) ||
@@ -2722,11 +2801,30 @@ static void sniff_session_command(valkey_rdma_engine_t *eng,
                                   const void *const *argv,
                                   const uint32_t *argv_lens,
                                   const valkey_rdma_reply_t *rep) {
-    if (!eng || argc <= 0 || !argv || !argv[0] || !argv_lens) {
+    if (UNLIKELY(!eng || argc <= 0 || !argv || !argv[0] || !argv_lens)) {
         return;
     }
     const char *cmd = (const char *)argv[0];
     uint32_t clen = argv_lens[0];
+
+    /*
+     * Fast-exit for common non-session commands when not inside MULTI:
+     * all session/tx commands have length in [4..12] and start with one of
+     * {A, C, D, E, H, M, P, R, S, U, W}.
+     */
+    if (LIKELY(!eng->in_transaction)) {
+        if (LIKELY(clen < 4U || clen > 12U)) {
+            return;
+        }
+        unsigned char c0 = (unsigned char)cmd[0] | 0x20U;
+        if (LIKELY(c0 != 'a' && c0 != 'c' && c0 != 'd' && c0 != 'e' && c0 != 'h' &&
+                   c0 != 'm' && c0 != 'p' && c0 != 'r' && c0 != 's' && c0 != 'u' && c0 != 'w')) {
+            return;
+        }
+        if (rep && rep->type == VK_REPLY_ERROR && !(clen == 4 && c0 == 'e') && !(clen == 5 && c0 == 'r')) {
+            return;
+        }
+    }
 
     /*
      * EXEC ends any active transaction regardless of whether the server
@@ -2942,11 +3040,11 @@ int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
     argv[0] = "SET"; lens[0] = 3;
     argv[1] = key;   lens[1] = key_len;
     argv[2] = val;   lens[2] = val_len;
-    char px_buf[32];
+    char px_buf[24];
     if (px_ms > 0) {
-        int n = snprintf(px_buf, sizeof(px_buf), "%lld", (long long)px_ms);
+        uint32_t n = format_i64_buf(px_buf, px_ms);
         argv[argc] = "PX";    lens[argc] = 2; argc++;
-        argv[argc] = px_buf;  lens[argc] = (uint32_t)n; argc++;
+        argv[argc] = px_buf;  lens[argc] = n; argc++;
     }
     if (set_flags == VK_SET_FLAG_NX) {
         argv[argc] = "NX"; lens[argc] = 2; argc++;
@@ -2964,11 +3062,38 @@ int32_t valkey_rdma_cmd_set(valkey_rdma_engine_t *eng,
     return 1;
 }
 
+/*
+ * valkey_rdma_cmd_del
+ *      Fast-path single-key DEL directly into TX MR (DEL is never session-tracking).
+ */
 int32_t valkey_rdma_cmd_del(valkey_rdma_engine_t *eng, const void *key, uint32_t key_len) {
+    if (UNLIKELY(!eng || (!key && key_len > 0))) {
+        eng_set_error(eng, "RESP: invalid command arguments");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    valkey_rdma_engine_reset_arena(eng);
+    discard_pending_batch(eng);
+
+    static const char del_hdr[] = "*2\r\n$3\r\nDEL\r\n";
+    uint64_t total = 13ULL + bulk_encoded_len(key_len);
+    uint8_t *dst = LIKELY(total <= MAX_CMD_BYTES) ? try_reserve_tx(eng, total) : NULL;
+    valkey_rdma_reply_t rep;
+    int32_t rc;
+    if (LIKELY(dst != NULL)) {
+        memcpy(dst, del_hdr, 13);
+        write_bulk(dst + 13, key, key_len);
+        rc = commit_and_read(eng, (uint32_t)total, &rep);
+        if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;
+        if (UNLIKELY(rep.type == VK_REPLY_ERROR)) {
+            eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
+            return VALKEY_RDMA_FFM_SERVER_ERR;
+        }
+        if (UNLIKELY(eng->in_transaction)) eng->tx_queued_count++;
+        return (int32_t)rep.integer;
+    }
     const void *argv[2] = {"DEL", key};
     uint32_t lens[2] = {3, key_len};
-    valkey_rdma_reply_t rep;
-    int32_t rc = valkey_rdma_cmd_exec(eng, 2, argv, lens, &rep);
+    rc = valkey_rdma_cmd_exec(eng, 2, argv, lens, &rep);
     if (rc != VALKEY_RDMA_FFM_OK) return rc;
     if (rep.type == VK_REPLY_ERROR) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
@@ -2977,29 +3102,69 @@ int32_t valkey_rdma_cmd_del(valkey_rdma_engine_t *eng, const void *key, uint32_t
     return (int32_t)rep.integer;
 }
 
+/*
+ * valkey_rdma_cmd_incrby
+ *      Fast-path INCR / INCRBY directly into TX MR using stack decimal formatting
+ *      (no snprintf). Never session-tracking.
+ */
 int32_t valkey_rdma_cmd_incrby(valkey_rdma_engine_t *eng,
                                const void *key,
                                uint32_t key_len,
                                int64_t delta,
                                int64_t *out_val) {
-    char dbuf[32];
-    int n = snprintf(dbuf, sizeof(dbuf), "%lld", (long long)delta);
-    const void *argv[3] = {"INCRBY", key, dbuf};
-    uint32_t lens[3] = {6, key_len, (uint32_t)n};
-    if (delta == 1) {
-        argv[0] = "INCR"; lens[0] = 4;
-        valkey_rdma_reply_t rep;
-        int32_t rc = valkey_rdma_cmd_exec(eng, 2, argv, lens, &rep);
-        if (rc != VALKEY_RDMA_FFM_OK) return rc;
-        if (rep.type == VK_REPLY_ERROR) {
-            eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
-            return VALKEY_RDMA_FFM_SERVER_ERR;
-        }
-        if (out_val) *out_val = rep.integer;
-        return VALKEY_RDMA_FFM_OK;
+    if (UNLIKELY(!eng || (!key && key_len > 0))) {
+        eng_set_error(eng, "RESP: invalid command arguments");
+        return VALKEY_RDMA_FFM_ERR;
     }
+    valkey_rdma_engine_reset_arena(eng);
+    discard_pending_batch(eng);
+
     valkey_rdma_reply_t rep;
-    int32_t rc = valkey_rdma_cmd_exec(eng, 3, argv, lens, &rep);
+    int32_t rc;
+    if (delta == 1) {
+        static const char incr_hdr[] = "*2\r\n$4\r\nINCR\r\n";
+        uint64_t total = 14ULL + bulk_encoded_len(key_len);
+        uint8_t *dst = LIKELY(total <= MAX_CMD_BYTES) ? try_reserve_tx(eng, total) : NULL;
+        if (LIKELY(dst != NULL)) {
+            memcpy(dst, incr_hdr, 14);
+            write_bulk(dst + 14, key, key_len);
+            rc = commit_and_read(eng, (uint32_t)total, &rep);
+            if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;
+            if (UNLIKELY(rep.type == VK_REPLY_ERROR)) {
+                eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
+                return VALKEY_RDMA_FFM_SERVER_ERR;
+            }
+            if (UNLIKELY(eng->in_transaction)) eng->tx_queued_count++;
+            if (out_val) *out_val = rep.integer;
+            return VALKEY_RDMA_FFM_OK;
+        }
+        const void *argv[2] = {"INCR", key};
+        uint32_t lens[2] = {4, key_len};
+        rc = valkey_rdma_cmd_exec(eng, 2, argv, lens, &rep);
+    } else {
+        char dbuf[24];
+        uint32_t dlen = format_i64_buf(dbuf, delta);
+        static const char incrby_hdr[] = "*3\r\n$6\r\nINCRBY\r\n";
+        uint64_t total = 16ULL + bulk_encoded_len(key_len) + bulk_encoded_len(dlen);
+        uint8_t *dst = LIKELY(total <= MAX_CMD_BYTES) ? try_reserve_tx(eng, total) : NULL;
+        if (LIKELY(dst != NULL)) {
+            memcpy(dst, incrby_hdr, 16);
+            uint8_t *p = write_bulk(dst + 16, key, key_len);
+            write_bulk(p, dbuf, dlen);
+            rc = commit_and_read(eng, (uint32_t)total, &rep);
+            if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;
+            if (UNLIKELY(rep.type == VK_REPLY_ERROR)) {
+                eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
+                return VALKEY_RDMA_FFM_SERVER_ERR;
+            }
+            if (UNLIKELY(eng->in_transaction)) eng->tx_queued_count++;
+            if (out_val) *out_val = rep.integer;
+            return VALKEY_RDMA_FFM_OK;
+        }
+        const void *argv[3] = {"INCRBY", key, dbuf};
+        uint32_t lens[3] = {6, key_len, dlen};
+        rc = valkey_rdma_cmd_exec(eng, 3, argv, lens, &rep);
+    }
     if (rc != VALKEY_RDMA_FFM_OK) return rc;
     if (rep.type == VK_REPLY_ERROR) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
@@ -3009,6 +3174,10 @@ int32_t valkey_rdma_cmd_incrby(valkey_rdma_engine_t *eng,
     return VALKEY_RDMA_FFM_OK;
 }
 
+/*
+ * valkey_rdma_cmd_hget
+ *      Fast-path HGET directly into TX MR (HGET is never session-tracking).
+ */
 int32_t valkey_rdma_cmd_hget(valkey_rdma_engine_t *eng,
                              const void *key,
                              uint32_t key_len,
@@ -3016,10 +3185,42 @@ int32_t valkey_rdma_cmd_hget(valkey_rdma_engine_t *eng,
                              uint32_t field_len,
                              const void **out_ptr,
                              uint32_t *out_len) {
+    if (UNLIKELY(!eng || (!key && key_len > 0) || (!field && field_len > 0))) {
+        eng_set_error(eng, "RESP: invalid command arguments");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    valkey_rdma_engine_reset_arena(eng);
+    discard_pending_batch(eng);
+
+    static const char hget_hdr[] = "*3\r\n$4\r\nHGET\r\n";
+    uint64_t total = 14ULL + bulk_encoded_len(key_len) + bulk_encoded_len(field_len);
+    uint8_t *dst = LIKELY(total <= MAX_CMD_BYTES) ? try_reserve_tx(eng, total) : NULL;
+    valkey_rdma_reply_t rep;
+    int32_t rc;
+    if (LIKELY(dst != NULL)) {
+        memcpy(dst, hget_hdr, 14);
+        uint8_t *p = write_bulk(dst + 14, key, key_len);
+        write_bulk(p, field, field_len);
+        rc = commit_and_read(eng, (uint32_t)total, &rep);
+        if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;
+        if (rep.type == VK_REPLY_NIL) {
+            if (UNLIKELY(eng->in_transaction)) eng->tx_queued_count++;
+            if (out_ptr) *out_ptr = NULL;
+            if (out_len) *out_len = 0;
+            return 0;
+        }
+        if (UNLIKELY(rep.type == VK_REPLY_ERROR)) {
+            eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
+            return VALKEY_RDMA_FFM_SERVER_ERR;
+        }
+        if (UNLIKELY(eng->in_transaction)) eng->tx_queued_count++;
+        if (out_ptr) *out_ptr = rep.ptr;
+        if (out_len) *out_len = rep.str_len;
+        return 1;
+    }
     const void *argv[3] = {"HGET", key, field};
     uint32_t lens[3] = {4, key_len, field_len};
-    valkey_rdma_reply_t rep;
-    int32_t rc = valkey_rdma_cmd_exec(eng, 3, argv, lens, &rep);
+    rc = valkey_rdma_cmd_exec(eng, 3, argv, lens, &rep);
     if (rc != VALKEY_RDMA_FFM_OK) return rc;
     if (rep.type == VK_REPLY_NIL) {
         if (out_ptr) *out_ptr = NULL;
@@ -3035,6 +3236,10 @@ int32_t valkey_rdma_cmd_hget(valkey_rdma_engine_t *eng,
     return 1;
 }
 
+/*
+ * valkey_rdma_cmd_hset
+ *      Fast-path HSET directly into TX MR (HSET is never session-tracking).
+ */
 int32_t valkey_rdma_cmd_hset(valkey_rdma_engine_t *eng,
                              const void *key,
                              uint32_t key_len,
@@ -3042,10 +3247,35 @@ int32_t valkey_rdma_cmd_hset(valkey_rdma_engine_t *eng,
                              uint32_t field_len,
                              const void *val,
                              uint32_t val_len) {
+    if (UNLIKELY(!eng || (!key && key_len > 0) || (!field && field_len > 0) || (!val && val_len > 0))) {
+        eng_set_error(eng, "RESP: invalid command arguments");
+        return VALKEY_RDMA_FFM_ERR;
+    }
+    valkey_rdma_engine_reset_arena(eng);
+    discard_pending_batch(eng);
+
+    static const char hset_hdr[] = "*4\r\n$4\r\nHSET\r\n";
+    uint64_t total = 14ULL + bulk_encoded_len(key_len) + bulk_encoded_len(field_len) + bulk_encoded_len(val_len);
+    uint8_t *dst = LIKELY(total <= MAX_CMD_BYTES) ? try_reserve_tx(eng, total) : NULL;
+    valkey_rdma_reply_t rep;
+    int32_t rc;
+    if (LIKELY(dst != NULL)) {
+        memcpy(dst, hset_hdr, 14);
+        uint8_t *p = write_bulk(dst + 14, key, key_len);
+        p = write_bulk(p, field, field_len);
+        write_bulk(p, val, val_len);
+        rc = commit_and_read(eng, (uint32_t)total, &rep);
+        if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) return rc;
+        if (UNLIKELY(rep.type == VK_REPLY_ERROR)) {
+            eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
+            return VALKEY_RDMA_FFM_SERVER_ERR;
+        }
+        if (UNLIKELY(eng->in_transaction)) eng->tx_queued_count++;
+        return (int32_t)rep.integer;
+    }
     const void *argv[4] = {"HSET", key, field, val};
     uint32_t lens[4] = {4, key_len, field_len, val_len};
-    valkey_rdma_reply_t rep;
-    int32_t rc = valkey_rdma_cmd_exec(eng, 4, argv, lens, &rep);
+    rc = valkey_rdma_cmd_exec(eng, 4, argv, lens, &rep);
     if (rc != VALKEY_RDMA_FFM_OK) return rc;
     if (rep.type == VK_REPLY_ERROR) {
         eng_set_error(eng, "%.*s", (int)rep.str_len, (const char *)rep.ptr);
@@ -3319,6 +3549,10 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
         }
     }
 
+    eng->batch_replies_out = (out_replies && max_replies > 0) ? out_replies : NULL;
+    eng->batch_replies_parsed = 0;
+    eng->batch_replies_copied = 0;
+
     size_t track_pos = 0;
     for (uint32_t i = 0; i < count; i++) {
         const tracked_cmd_t *tc = NULL;
@@ -3328,9 +3562,13 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
         }
         int allow_push = tc ? is_pubsub_control_cmd(tc->argc, (const void *const *)tc->argv, tc->lens) : 0;
         valkey_rdma_reply_t local_rep;
-        valkey_rdma_reply_t *slot = (out_replies && (int32_t)i < max_replies) ? &out_replies[i] : &local_rep;
+        int store_out = (out_replies && (int32_t)i < max_replies);
+        valkey_rdma_reply_t *slot = store_out ? &out_replies[i] : &local_rep;
         int32_t rc = read_command_reply(eng, eng->io_timeout_ms, allow_push, slot);
         if (UNLIKELY(rc != VALKEY_RDMA_FFM_OK)) {
+            eng->batch_replies_out = NULL;
+            eng->batch_replies_parsed = 0;
+            eng->batch_replies_copied = 0;
             if (batch_tracked_has_tx_end_from(eng, cur_track_pos)) {
                 valkey_rdma_engine_clear_tx_state(eng);
             }
@@ -3343,6 +3581,9 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
             }
             return rc;
         }
+        if (store_out) {
+            eng->batch_replies_parsed = i + 1U;
+        }
         if (UNLIKELY(tc != NULL)) {
             sniff_session_command(eng, tc->argc, (const void *const *)tc->argv, tc->lens, slot);
         } else if (UNLIKELY(eng->in_transaction && slot->type != VK_REPLY_ERROR)) {
@@ -3350,6 +3591,9 @@ int32_t valkey_rdma_batch_exec(valkey_rdma_engine_t *eng,
         }
     }
 
+    eng->batch_replies_out = NULL;
+    eng->batch_replies_parsed = 0;
+    eng->batch_replies_copied = 0;
     eng->batch_count = 0;
     eng->batch_flushed = 0;
     tracked_list_clear(&eng->batch_tracked);

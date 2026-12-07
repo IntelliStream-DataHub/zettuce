@@ -37,9 +37,26 @@ public final class ValkeyRdmaBatch {
         return this;
     }
 
+    public ValkeyRdmaBatch getBytes(byte[] key) {
+        Preconditions.notNull(key, "Key must not be null");
+        connection.assertBatchGeneration(generation);
+        connection.batchAddGetBytes(key);
+        count++;
+        return this;
+    }
+
     public ValkeyRdmaBatch set(String key, String value) {
         connection.assertBatchGeneration(generation);
         connection.batchAddSet(key, value);
+        count++;
+        return this;
+    }
+
+    public ValkeyRdmaBatch setBytes(byte[] key, byte[] value) {
+        Preconditions.notNull(key, "Key must not be null");
+        Preconditions.notNull(value, "Value must not be null");
+        connection.assertBatchGeneration(generation);
+        connection.batchAddSetBytes(key, value);
         count++;
         return this;
     }
@@ -59,7 +76,15 @@ public final class ValkeyRdmaBatch {
         connection.assertBatchGeneration(generation);
         int n = count;
         count = 0;
-        return connection.batchExec(n, generation);
+        return connection.batchExec(n, generation, false);
+    }
+
+    /** Flush all queued commands in one RDMA doorbell and return bulk/string replies as raw {@code byte[]}. */
+    public List<Object> executeBytes() {
+        connection.assertBatchGeneration(generation);
+        int n = count;
+        count = 0;
+        return connection.batchExec(n, generation, true);
     }
 
     public int executeAndDiscard() {

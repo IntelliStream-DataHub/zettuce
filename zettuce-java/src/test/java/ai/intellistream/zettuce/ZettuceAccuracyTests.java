@@ -57,6 +57,7 @@ public class ZettuceAccuracyTests {
         testPhase4ObservabilityAndClientCache();
         testPhase5CommandsAndCodecs();
         testServerOperationalErrorsAndFaultResilience();
+        testOptimizationRegressions();
 
         if (!Zettuce.isAvailable()) {
             System.out.println("  [SKIP] Live RDMA tests (RDMA unavailable)");
@@ -106,7 +107,22 @@ public class ZettuceAccuracyTests {
         check("java hash-tag parity",
                 ValkeyRdmaClusterClient.keySlotJava("u:{42}:a".getBytes(StandardCharsets.UTF_8))
                         == ValkeyRdmaClusterClient.keySlotJava("u:{42}:b".getBytes(StandardCharsets.UTF_8)));
-        System.out.println("  [PASS] testCrc16Exhaustive (all 16,384 slots + pure-Java parity covered)");
+        if (RdmaNative.isNativeAvailable()) {
+            String[] edgeKeys = { "", "{}", "a{}b", "{a}b", "a{b", "a}b", "{tag}", "pre:{tag}:post",
+                    "é{tag}", "{é}", "prefix:{🔥}:suffix", "café", "日本語:{鍵}:テスト" };
+            try (java.lang.foreign.Arena a = java.lang.foreign.Arena.ofConfined()) {
+                for (String ek : edgeKeys) {
+                    byte[] eb = ek.getBytes(StandardCharsets.UTF_8);
+                    java.lang.foreign.MemorySegment seg = a.allocate(Math.max(1, eb.length));
+                    if (eb.length > 0) {
+                        java.lang.foreign.MemorySegment.copy(eb, 0, seg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0, eb.length);
+                    }
+                    int cSlot = RdmaEngineNative.keySlot(seg, eb.length);
+                    check("C vs Java keySlot parity for '" + ek + "'", ValkeyRdmaClusterClient.keySlot(ek) == cSlot);
+                }
+            }
+        }
+        System.out.println("  [PASS] testCrc16Exhaustive (all 16,384 slots + C/Java Unicode & hash-tag parity covered)");
     }
 
     private static void testTcpAndAutoMode(int port) {
@@ -3196,6 +3212,175 @@ public class ZettuceAccuracyTests {
             }
         }
         System.out.println("  [PASS] testServerOperationalErrorsAndFaultResilience (OOM/MISCONF/BUSY/MAXCLIENTS/MASTERDOWN/CROSSSLOT, CLUSTERDOWN, RESP3 push-interleave, TLS stall/drop)");
+    }
+
+    private static void testOptimizationRegressions() throws Exception {
+        int[] portBox = new int[1];
+        Process srv = startFakeRespServer(portBox);
+        try {
+            int port = portBox[0];
+            RdmaConnectionOptions opts = RdmaConnectionOptions.builder()
+                    .transport(RdmaConnectionOptions.Transport.TCP)
+                    .ioTimeout(Duration.ofSeconds(3))
+                    .build();
+
+            // 1. ValkeyRdmaBatch.getBytes / setBytes / executeBytes (binary NUL/0xFF, empty, nil, mixed)
+            try (ValkeyRdmaConnection c = ValkeyRdmaClient.create("127.0.0.1", port, opts).connect()) {
+                c.execute("FAKE", "RESET");
+                byte[] binKey = new byte[] { 'b', 'k', 0, (byte) 0xFF, 1 };
+                byte[] binVal = new byte[] { 0, 1, 2, (byte) 0xFE, (byte) 0xFF, 0, 'Z' };
+                byte[] emptyKey = "opt:empty".getBytes(StandardCharsets.UTF_8);
+                byte[] missKey = "opt:missing".getBytes(StandardCharsets.UTF_8);
+
+                ValkeyRdmaBatch b = c.batch();
+                b.setBytes(binKey, binVal);
+                b.setBytes(emptyKey, new byte[0]);
+                b.getBytes(binKey);
+                b.getBytes(emptyKey);
+                b.getBytes(missKey);
+                b.ping();
+                b.command("INCRBY", "opt:bctr", "7");
+                List<Object> reps = b.executeBytes();
+                check("executeBytes reply count == 7", reps.size() == 7);
+                check("executeBytes setBytes OK", Arrays.equals("OK".getBytes(StandardCharsets.UTF_8), (byte[]) reps.get(0)));
+                check("executeBytes binary round-trip exact", Arrays.equals(binVal, (byte[]) reps.get(2)));
+                check("executeBytes empty value exact", reps.get(3) instanceof byte[] eb && eb.length == 0);
+                check("executeBytes nil value == null", reps.get(4) == null);
+                check("executeBytes ping == PONG bytes", Arrays.equals("PONG".getBytes(StandardCharsets.UTF_8), (byte[]) reps.get(5)));
+                check("executeBytes incrBy == 7L", Long.valueOf(7L).equals(reps.get(6)));
+            }
+
+            // 2. ValkeyRdmaPool: idleTimeout=0, maxIdle < maxTotal, and abandoned batchDirty cleanup on release
+            ValkeyRdmaClient client = ValkeyRdmaClient.create("127.0.0.1", port, opts);
+            try (ValkeyRdmaPool pool = new ValkeyRdmaPool(client, 4, 2, Duration.ofSeconds(2), Duration.ZERO)) {
+                ValkeyRdmaConnection c1 = pool.borrow();
+                ValkeyRdmaConnection c2 = pool.borrow();
+                ValkeyRdmaConnection c3 = pool.borrow();
+                ValkeyRdmaConnection c4 = pool.borrow();
+                // Leave an unexecuted batch on c1 to verify batchDirty triggers reset on release
+                c1.batch().ping();
+                check("pool active == 4", pool.metrics().active() == 4);
+                pool.release(c1);
+                pool.release(c2);
+                pool.release(c3);
+                pool.release(c4);
+                ValkeyRdmaPool.PoolMetrics m = pool.metrics();
+                check("pool idle capped at maxIdle=2 (got " + m.idle() + ")", m.idle() == 2);
+                check("pool evicted == 2 (got " + m.evictedTotal() + ")", m.evictedTotal() == 2);
+                check("pool active == 0", m.active() == 0);
+                // Re-borrow & run PING to confirm abandoned batch was cleanly reset
+                check("re-borrowed pooled conn clean after abandoned batch",
+                        "PONG".equals(pool.execute(ValkeyRdmaConnection::ping)));
+                check("pool idle still == 2 with idleTimeout=0", pool.metrics().idle() == 2);
+            }
+
+            // 3. ValkeyRdmaClusterClient fast paths, ValkeyCommandException, >64 KiB scratch fallback, >256 batch fallback
+            try (ValkeyRdmaConnection ctl = client.connect()) {
+                ctl.execute("FAKE", "SET_CLUSTER_SLOTS", "0", "16383", "127.0.0.1", Integer.toString(port));
+                try (ValkeyRdmaClusterClient cl = ValkeyRdmaClusterClient.connect("127.0.0.1", port, opts)) {
+                    check("cluster fast set", "OK".equals(cl.set("opt:cl:k", "v1")));
+                    check("cluster fast get", "v1".equals(cl.get("opt:cl:k")));
+                    check("cluster fast set NX miss returns false", !cl.set("opt:cl:k", "v2", 5000L, RdmaEngineNative.SET_FLAG_NX));
+                    check("cluster fast set XX hit returns true", cl.set("opt:cl:k", "v2", 5000L, RdmaEngineNative.SET_FLAG_XX));
+                    check("cluster fast get updated", "v2".equals(cl.get("opt:cl:k")));
+                    check("cluster fast del hit", cl.del("opt:cl:k") == 1L);
+                    check("cluster fast del miss", cl.del("opt:cl:k") == 0L);
+                    check("cluster fast incrBy", cl.incrBy("opt:cl:cnt", 42L) == 42L);
+                    check("cluster fast incrBy neg", cl.incrBy("opt:cl:cnt", -2L) == 40L);
+
+                    // Server error surfaced as ValkeyCommandException on fast clusterGet/Set/IncrBy
+                    ctl.execute("FAKE", "REDIRECT", "WRONGTYPE Operation against a key holding the wrong kind of value", "GET", "1");
+                    boolean sawWrongType = false;
+                    try {
+                        cl.get("opt:cl:cnt");
+                    } catch (ValkeyCommandException expected) {
+                        sawWrongType = expected.getMessage() != null && expected.getMessage().contains("WRONGTYPE");
+                    }
+                    check("cluster fast get surfaces ValkeyCommandException", sawWrongType);
+
+                    // UTF-8 multibyte key/value
+                    check("cluster utf8 set", "OK".equals(cl.set("opt:日本語:{🔥}", "héllo-🌍")));
+                    check("cluster utf8 get", "héllo-🌍".equals(cl.get("opt:日本語:{🔥}")));
+
+                    // > 64 KiB payload fallback (exceeds ClusterScratch SCRATCH_MAX_ARG_BYTES)
+                    String bigVal = "X".repeat(80_000);
+                    check("cluster >64KB set fallback", "OK".equals(cl.set("opt:cl:big", bigVal)));
+                    check("cluster >64KB get fallback", bigVal.equals(cl.get("opt:cl:big")));
+                    check("cluster >64KB execute fallback", bigVal.equals(cl.execute("opt:cl:big", "GET", "opt:cl:big")));
+
+                    // > 256 commands batch fallback + large command inside batch
+                    ValkeyRdmaClusterBatch cb = cl.batch();
+                    cb.set("opt:cl:big2", bigVal);
+                    cb.get("opt:cl:big2");
+                    for (int i = 0; i < 298; i++) {
+                        cb.get("opt:cl:cnt");
+                    }
+                    List<Object> breps = cb.execute();
+                    check("cluster batch 300 replies (>256 fallback)", breps.size() == 300);
+                    check("cluster batch >64KB command round-trip", bigVal.equals(breps.get(1)));
+                    check("cluster batch tail reply == 40", "40".equals(breps.get(299)));
+
+                    // Virtual thread uses confined arena (never ThreadLocal ClusterScratch) cleanly
+                    AtomicInteger vtOk = new AtomicInteger();
+                    Thread vt = Thread.ofVirtual().start(() -> {
+                        if ("40".equals(cl.get("opt:cl:cnt")) && "OK".equals(cl.set("opt:cl:vt", "ok"))) {
+                            vtOk.set(1);
+                        }
+                    });
+                    vt.join();
+                    check("cluster virtual-thread get/set succeeded cleanly", vtOk.get() == 1);
+                }
+
+                // 4. ValkeyRdmaConnection maybeInTx & connectedCached state transitions under drop
+                RdmaConnectionOptions safeOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .retryPolicy(RdmaConnectionOptions.RetryPolicy.SAFE_ONLY)
+                        .maxRetries(2)
+                        .retryBackoff(Duration.ofMillis(10))
+                        .build();
+                try (ValkeyRdmaConnection txConn = ValkeyRdmaClient.create("127.0.0.1", port, safeOpts).connect()) {
+                    txConn.execute("MULTI");
+                    ctl.execute("FAKE", "DROP_NEXT", "GET", "1");
+                    boolean txDropped = false;
+                    try {
+                        txConn.get("opt:cl:cnt");
+                    } catch (RdmaException expected) {
+                        txDropped = true;
+                    }
+                    check("maybeInTx blocks silent retry on GET after execute(MULTI) + drop", txDropped);
+                    boolean blockedReconnect = false;
+                    try {
+                        txConn.set("opt:after-tx-drop", "nope");
+                    } catch (RdmaException expected) {
+                        blockedReconnect = expected.getMessage() != null && expected.getMessage().contains("MULTI/WATCH");
+                    }
+                    check("maybeInTx blocks silent auto-reconnect after MULTI drop until explicit reconnect()",
+                            blockedReconnect);
+                }
+                RdmaConnectionOptions noRetryOpts = RdmaConnectionOptions.builder()
+                        .transport(RdmaConnectionOptions.Transport.TCP)
+                        .ioTimeout(Duration.ofSeconds(2))
+                        .retryPolicy(RdmaConnectionOptions.RetryPolicy.NONE)
+                        .build();
+                try (ValkeyRdmaConnection dropConn = ValkeyRdmaClient.create("127.0.0.1", port, noRetryOpts).connect()) {
+                    ctl.execute("FAKE", "DROP_NEXT", "GET", "1");
+                    boolean sawDrop = false;
+                    try {
+                        dropConn.get("opt:cl:cnt");
+                    } catch (RdmaException expected) {
+                        sawDrop = true;
+                    }
+                    check("failed GET under RetryPolicy.NONE surfaces drop", sawDrop);
+                    check("connectedCached cleared after drop, next SET auto-reconnects cleanly",
+                            "OK".equals(dropConn.set("opt:after-drop", "reconnected"))
+                                    && "reconnected".equals(dropConn.get("opt:after-drop")));
+                }
+            }
+        } finally {
+            stopServer(srv);
+        }
+        System.out.println("  [PASS] testOptimizationRegressions (Batch raw bytes, Pool idleCount/maxIdle/batchDirty, Cluster scratch/VT/fallback, maybeInTx/connectedCached)");
     }
 
     private static void check(String name, boolean cond) {

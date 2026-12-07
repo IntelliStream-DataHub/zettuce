@@ -54,9 +54,6 @@ public final class ValkeyRdmaPool implements AutoCloseable {
             long timeoutsTotal) {
     }
 
-    private record PooledEntry(ValkeyRdmaConnection conn, long lastUsedNanos) {
-    }
-
     private final ValkeyRdmaClient client;
 
     private final int maxTotal;
@@ -69,7 +66,9 @@ public final class ValkeyRdmaPool implements AutoCloseable {
 
     private final Semaphore permits;
 
-    private final ConcurrentLinkedDeque<PooledEntry> idle = new ConcurrentLinkedDeque<>();
+    private final ConcurrentLinkedDeque<ValkeyRdmaConnection> idle = new ConcurrentLinkedDeque<>();
+
+    private final AtomicInteger idleCount = new AtomicInteger();
 
     private final AtomicInteger activeCount = new AtomicInteger();
 
@@ -102,13 +101,31 @@ public final class ValkeyRdmaPool implements AutoCloseable {
     }
 
     public ValkeyRdmaConnection borrow() {
-        return borrowWithDeadline(System.nanoTime() + borrowTimeoutNanos, false);
+        if (closed) {
+            throw new RdmaException("ValkeyRdmaPool is closed");
+        }
+        // Uncontended fast path: skip System.nanoTime() when a permit is immediately available.
+        if (permits.tryAcquire()) {
+            return acquireConnectionAfterPermit();
+        }
+        return borrowSlow(System.nanoTime() + borrowTimeoutNanos, false);
     }
 
     private ValkeyRdmaConnection borrowWithDeadline(long deadlineNanos, boolean queued) {
         if (closed) {
             throw new RdmaException("ValkeyRdmaPool is closed");
         }
+        if (queued && borrowTimeoutNanos > 0L && (deadlineNanos - System.nanoTime()) <= 0L) {
+            timeoutsTotal.incrementAndGet();
+            throw new RdmaException("ValkeyRdmaPool exhausted (maxTotal=" + maxTotal + "): borrow timeout");
+        }
+        if (permits.tryAcquire()) {
+            return acquireConnectionAfterPermit();
+        }
+        return borrowSlow(deadlineNanos, queued);
+    }
+
+    private ValkeyRdmaConnection borrowSlow(long deadlineNanos, boolean queued) {
         long remainingNanos = deadlineNanos - System.nanoTime();
         boolean acquired;
         if (queued && borrowTimeoutNanos > 0L && remainingNanos <= 0L) {
@@ -128,16 +145,20 @@ public final class ValkeyRdmaPool implements AutoCloseable {
             timeoutsTotal.incrementAndGet();
             throw new RdmaException("ValkeyRdmaPool exhausted (maxTotal=" + maxTotal + "): borrow timeout");
         }
+        return acquireConnectionAfterPermit();
+    }
 
+    private ValkeyRdmaConnection acquireConnectionAfterPermit() {
         if (closed) {
             permits.release();
             throw new RdmaException("ValkeyRdmaPool is closed");
         }
 
-        long now = System.nanoTime();
+        boolean hasNow = false;
+        long now = 0L;
         try {
             for (;;) {
-                PooledEntry entry = idle.pollFirst();
+                ValkeyRdmaConnection entry = idle.pollFirst();
                 if (entry == null) {
                     ValkeyRdmaConnection fresh = client.connect();
                     if (closed) {
@@ -148,14 +169,23 @@ public final class ValkeyRdmaPool implements AutoCloseable {
                     borrowedTotal.incrementAndGet();
                     return ValkeyRdmaConnection.leaseFrom(this, fresh);
                 }
-                boolean expired = idleTimeoutNanos > 0 && (now - entry.lastUsedNanos()) > idleTimeoutNanos;
-                if (!expired && entry.conn().isOpen() && !entry.conn().sessionChanged()) {
+                idleCount.decrementAndGet();
+                boolean expired = false;
+                if (idleTimeoutNanos > 0L) {
+                    if (!hasNow) {
+                        now = System.nanoTime();
+                        hasNow = true;
+                    }
+                    expired = (now - entry.poolLastUsedNanos) > idleTimeoutNanos;
+                }
+                // Connections in idle were already validated by release() via isPoolReusableUnshared().
+                if (!expired) {
                     activeCount.incrementAndGet();
                     borrowedTotal.incrementAndGet();
-                    return ValkeyRdmaConnection.leaseFrom(this, entry.conn());
+                    return ValkeyRdmaConnection.leaseFrom(this, entry);
                 }
                 evictedTotal.incrementAndGet();
-                entry.conn().close();
+                entry.close();
             }
         } catch (Throwable t) {
             permits.release();
@@ -168,26 +198,44 @@ public final class ValkeyRdmaPool implements AutoCloseable {
             return;
         }
         // PL-2: Detach lease once; double-release or try-with-resources + release is a safe no-op.
-        ValkeyRdmaConnection.DetachResult detached = conn.detachForPool(this);
-        if (detached.alreadyReleased()) {
+        ValkeyRdmaConnection backing = conn.detachForPool(this);
+        if (backing == ValkeyRdmaConnection.DETACH_ALREADY_RELEASED) {
             return;
         }
         activeCount.decrementAndGet();
         try {
-            if (detached.evictedInFlight()) {
+            if (backing == ValkeyRdmaConnection.DETACH_EVICTED_IN_FLIGHT) {
                 evictedTotal.incrementAndGet();
                 return;
             }
-            ValkeyRdmaConnection backing = detached.backing();
-            if (!closed) {
+            if (!closed && backing.hasActiveBatch()) {
                 backing.batchResetQuietly();
             }
             // PL-1 (D3): Close any connection whose session state changed (SELECT/AUTH/HELLO/CLIENT SETNAME/WATCH/MULTI/SUBSCRIBE).
-            if (closed || !backing.isOpen() || backing.sessionChanged() || idle.size() >= maxIdle) {
+            boolean keep = false;
+            if (!closed && backing.isPoolReusableUnshared()) {
+                if (maxIdle == maxTotal) {
+                    idleCount.incrementAndGet();
+                    keep = true;
+                } else {
+                    for (;;) {
+                        int cur = idleCount.get();
+                        if (cur >= maxIdle) {
+                            break;
+                        }
+                        if (idleCount.compareAndSet(cur, cur + 1)) {
+                            keep = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!keep) {
                 evictedTotal.incrementAndGet();
                 backing.close();
             } else {
-                idle.offerFirst(new PooledEntry(backing, System.nanoTime()));
+                backing.poolLastUsedNanos = (idleTimeoutNanos > 0L) ? System.nanoTime() : 0L;
+                idle.offerFirst(backing);
                 // PL-2: Re-check closed after offerFirst so concurrent close() cannot miss this entry.
                 if (closed) {
                     drainIdle();
@@ -199,9 +247,10 @@ public final class ValkeyRdmaPool implements AutoCloseable {
     }
 
     private void drainIdle() {
-        PooledEntry entry;
+        ValkeyRdmaConnection entry;
         while ((entry = idle.pollFirst()) != null) {
-            entry.conn().close();
+            idleCount.decrementAndGet();
+            entry.close();
         }
     }
 
@@ -377,8 +426,8 @@ public final class ValkeyRdmaPool implements AutoCloseable {
     }
 
     public PoolMetrics metrics() {
-        return new PoolMetrics(activeCount.get(), idle.size(), maxTotal, maxIdle, borrowedTotal.get(), evictedTotal.get(),
-                timeoutsTotal.get());
+        return new PoolMetrics(activeCount.get(), Math.max(0, idleCount.get()), maxTotal, maxIdle, borrowedTotal.get(),
+                evictedTotal.get(), timeoutsTotal.get());
     }
 
     /** Create a non-owning typed view over this pool using {@code codec}. */
